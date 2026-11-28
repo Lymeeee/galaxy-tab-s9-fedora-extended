@@ -1540,6 +1540,52 @@ static void samsung_pogo_remove(struct i2c_client *client)
 	device_init_wakeup(&client->dev, false);
 }
 
+static int samsung_pogo_suspend(struct device *dev)
+{
+	struct samsung_pogo *pogo = dev_get_drvdata(dev);
+
+	cancel_delayed_work_sync(&pogo->connection_work);
+	cancel_delayed_work_sync(&pogo->application_work);
+	samsung_pogo_set_data_irq(pogo, false);
+
+	mutex_lock(&pogo->lock);
+	samsung_pogo_release_keys(pogo);
+	samsung_pogo_release_touchpad(pogo);
+	samsung_pogo_power_off(pogo);
+	mutex_unlock(&pogo->lock);
+
+	return 0;
+}
+
+static int samsung_pogo_resume(struct device *dev)
+{
+	struct samsung_pogo *pogo = dev_get_drvdata(dev);
+	bool connected = gpiod_get_value_cansleep(pogo->connected) > 0;
+	int ret;
+
+	mutex_lock(&pogo->lock);
+	if (connected && pogo->attached) {
+		ret = samsung_pogo_enable_power(pogo);
+		if (!ret) {
+			msleep(50);
+			samsung_pogo_set_data_irq(pogo, true);
+		} else {
+			dev_err(dev, "cannot restore keyboard power on resume: %d\n",
+				ret);
+			mod_delayed_work(system_dfl_wq, &pogo->connection_work,
+					 msecs_to_jiffies(200));
+		}
+	} else if (connected != pogo->attached) {
+		mod_delayed_work(system_dfl_wq, &pogo->connection_work, 0);
+	}
+	mutex_unlock(&pogo->lock);
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(samsung_pogo_pm_ops,
+				samsung_pogo_suspend, samsung_pogo_resume);
+
 static const struct of_device_id samsung_pogo_of_match[] = {
 	{ .compatible = "samsung,gts9u-stm32-pogo" },
 	{ }
@@ -1551,6 +1597,7 @@ static struct i2c_driver samsung_pogo_driver = {
 	.driver = {
 		.name = "samsung-gts9u-stm32-pogo",
 		.of_match_table = samsung_pogo_of_match,
+		.pm = pm_sleep_ptr(&samsung_pogo_pm_ops),
 	},
 	.probe = samsung_pogo_probe,
 	.remove = samsung_pogo_remove,
