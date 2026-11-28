@@ -42,6 +42,7 @@ module_param(pen_x_max, int, 0644);
 module_param(pen_y_min, int, 0644);
 module_param(pen_y_max, int, 0644);
 
+#define WEZ01_COM_SURVEY_SCAN		0x2b
 #define WEZ01_COM_SURVEY_EXIT		0x2d
 #define WEZ01_COM_SAMPLERATE_STOP	0x30
 #define WEZ01_COM_SAMPLERATE_START	0x31
@@ -834,11 +835,19 @@ static int wacom_wez01_suspend(struct device *dev)
 	cancel_delayed_work_sync(&w->charge_work);
 	timer_shutdown_sync(&w->prox_timer);
 	wacom_wez01_leave_range(w);
+
 	/*
-	 * Keep the digitiser sampling and its data IRQ armed: the keyboard
-	 * folio's lid notification that wakes the tablet is read from this
-	 * IRQ.  The reference port runs deep sleep the same way.
+	 * Stop S Pen wireless charging and drop the EMR array from full-rate
+	 * active scanning into low-power survey mode while keeping avdd and
+	 * the data IRQ armed for keyboard folio lid-open wake notifications.
 	 */
+	if (READ_ONCE(w->docked) || w->charge_stage) {
+		wacom_wez01_send(w, WEZ01_CMD_BLE_CHARGE_KEEP_OFF);
+		w->charge_stage = 0;
+	}
+	wacom_wez01_send(w, WEZ01_COM_SAMPLERATE_STOP);
+	usleep_range(20000, 25000);
+	wacom_wez01_send(w, WEZ01_COM_SURVEY_SCAN);
 
 	return 0;
 }

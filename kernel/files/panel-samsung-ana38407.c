@@ -136,12 +136,14 @@ struct ana38407 {
 };
 
 /*
- * gts9 panel rails (from the stock DTS): vddio 1.8 V (l12b), vdd 1.2 V,
- * vci 3.0 V (l13b) and the AMOLED ELVDD "avdd" ~5.5 V behind a GPIO load switch.
- * All four must be up before the DDIC will light.
+ * gts9 panel rails (from the stock DTS): vddio 1.8 V (l12b), panel-ldo 1.8 V
+ * (TLMM187 load switch), vdd 1.1 V (l11b), vci 3.0 V (l13b) and the AMOLED
+ * ELVDD "avdd" ~5.5 V behind a GPIO load switch.  All five must be up before
+ * the DDIC will light.
  */
 static const struct regulator_bulk_data ana38407_supplies[] = {
 	{ .supply = "vddio" },
+	{ .supply = "panel-ldo" },
 	{ .supply = "vdd" },
 	{ .supply = "vci" },
 	{ .supply = "avdd" },

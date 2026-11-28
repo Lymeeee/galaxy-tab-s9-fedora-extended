@@ -277,7 +277,6 @@
 		regulator-name = "speaker_vdd";
 		gpio = <&tlmm 19 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
-		regulator-always-on;
 		regulator-boot-on;
 	};
 
@@ -386,6 +385,15 @@
 	sound {
 		compatible = "qcom,sm8550-sndcard", "qcom,sm8450-sndcard";
 		model = "Samsung-Galaxy-Tab-S9";
+		audio-routing =
+			"VA DMIC0", "vdd-micb",
+			"VA DMIC1", "vdd-micb",
+			"VA DMIC2", "vdd-micb",
+			"VA DMIC3", "vdd-micb",
+			"VA DMIC4", "vdd-micb",
+			"VA DMIC5", "vdd-micb",
+			"VA DMIC6", "vdd-micb",
+			"VA DMIC7", "vdd-micb";
 		pinctrl-names = "default";
 		pinctrl-0 = <&tdm0_clk_active>, <&tdm0_ws_active>,
 			    <&tdm0_din_active>, <&tdm0_dout_active>;
@@ -487,7 +495,10 @@
 			regulator-name = "vreg_l1b_1p8";
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1800000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_LPM>;
+			regulator-allow-set-load;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
 			regulator-always-on;
 		};
 
@@ -535,15 +546,6 @@
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1800000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
-			/*
-			 * The VA macro declares vdd-micb as a DAPM regulator
-			 * supply but never puts it in a route, so the widget is
-			 * never powered and the rail stays off even with a
-			 * capture running - the microphones then sit unpowered
-			 * and return digital silence.  Until the driver wires
-			 * that supply into the DMIC paths, keep the rail up.
-			 */
-			regulator-always-on;
 		};
 
 		/*
@@ -602,7 +604,10 @@
 			regulator-name = "vreg_l16b_3p0";
 			regulator-min-microvolt = <3000000>;
 			regulator-max-microvolt = <3000000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_LPM>;
+			regulator-allow-set-load;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
 			regulator-always-on;
 		};
 
@@ -1624,9 +1629,8 @@
 	};
 
 	/*
-	 * DDIC 1.8 V rail behind a GPIO switch (tlmm 187); the stock panel
-	 * supply list enables it as panel_ldo_en 11 ms before the DSI on
-	 * commands.  Keep it always on until the hand-off is characterised.
+	 * DDIC 1.8 V rail behind a GPIO switch (tlmm 187); managed by the
+	 * ana38407 panel driver so it powers down when the display is off.
 	 */
 	panel_ldo: regulator-panel-ldo {
 		compatible = "regulator-fixed";
@@ -1636,7 +1640,6 @@
 		gpio = <&tlmm 187 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 		regulator-boot-on;
-		regulator-always-on;
 	};
 };
 
@@ -1653,6 +1656,7 @@
 		reg = <0>;
 
 		vddio-supply = <&vreg_l12b_1p8>;
+		panel-ldo-supply = <&panel_ldo>;
 		vdd-supply = <&vreg_l11b_1p1>;
 		vci-supply = <&vreg_l13b_3p0>;
 		avdd-supply = <&display_avdd>;
