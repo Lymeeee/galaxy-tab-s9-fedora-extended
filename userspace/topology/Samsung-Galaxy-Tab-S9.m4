@@ -37,10 +37,12 @@ STREAM_SG_PCM_ADD(audioreach/subgraph-stream-vol-playback.m4, FRONTEND_DAI_MULTI
 	`S16_LE', 48000, 48000, 2, 2,
 	0x0000400b, 0x0000400b, 0x000060A0, `110000')
 
-dnl Primary MI2S Playback (2-channel stereo speaker path)
+dnl Primary MI2S Playback (2-channel stereo speaker path; Tab S9 wires
+dnl tdm0_dout / CS35L45 ASP_DIN to GPIO128 = i2s0_data1 = SD1, while
+dnl GPIO127 = i2s0_data0 = SD0 is tdm0_din).
 DEVICE_SG_ADD(audioreach/subgraph-device-i2s-playback.m4, `Primary', PRIMARY_MI2S_RX,
 	`S16_LE', 48000, 48000, 2, 2,
-	LPAIF_INTF_TYPE_LPAIF, I2S_INTF_TYPE_PRIMARY, SD_LINE_IDX_I2S_SD0, DATA_FORMAT_FIXED_POINT,
+	LPAIF_INTF_TYPE_LPAIF, I2S_INTF_TYPE_PRIMARY, SD_LINE_IDX_I2S_SD1, DATA_FORMAT_FIXED_POINT,
 	0x00004006, 0x00004006, 0x00006060, `PRIMARY_MI2S_RX')
 
 dnl VA Capture (internal DMICs)
