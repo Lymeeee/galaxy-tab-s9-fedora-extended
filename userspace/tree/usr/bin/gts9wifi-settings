@@ -26,6 +26,7 @@ IME = '/usr/libexec/gts9wifi-ime'
 ZH_TRANSLATIONS = '/usr/libexec/gts9wifi-zh-translations'
 OFFICE = '/usr/libexec/gts9wifi-office'
 LIBREPODS = '/usr/libexec/gts9wifi-librepods'
+WIDEVINE = '/usr/libexec/gts9wifi-widevine'
 POWERKEY = '/usr/libexec/gts9wifi-powerkey-mode'
 SPEN_BUTTON = '/usr/libexec/gts9wifi-spen-button'
 SPEN_BUTTON_CONF = '/etc/gts9wifi/spen-button'
@@ -438,6 +439,10 @@ class Settings(Adw.Application):
             '从本仓库 GitHub Releases 安装 aarch64 版 LibrePods，并配置 BlueZ Apple DeviceID'
             '（支持降噪切换、电量显示与入耳检测）。',
             '安装', self.install_librepods)
+        self.action_row(applications, 'Widevine DRM 修补',
+            '从 Google Chrome 官方 aarch64 RPM 提取原生 Widevine CDM，'
+            '供 Firefox / Chromium 播放 Apple Music 等受保护内容（约 140 MB）。',
+            '安装/更新', self.install_widevine)
         page.add(applications)
 
         calibration = Adw.PreferencesGroup(
@@ -746,6 +751,14 @@ class Settings(Adw.Application):
             '将从 GitHub Releases 下载并安装 aarch64 版 LibrePods（Linux Rust），'
             '并在 /etc/bluetooth/main.conf 中配置 Apple DeviceID 后重启蓝牙服务。',
             lambda: self.open_terminal([LIBREPODS]))
+
+    def install_widevine(self):
+        self.confirm_simple(
+            '安装 / 更新 Widevine DRM？',
+            '将从 Google Chrome 官方 aarch64 RPM（约 140 MB）中仅提取原生 '
+            'libwidevinecdm.so，安装到 /var/lib/widevine 并配置 Firefox / Chromium。'
+            '完成后注销并重新登录桌面即可在 Firefox 中播放 Apple Music 等 DRM 内容。',
+            lambda: self.open_terminal([WIDEVINE]))
 
     def install_rime(self):
         self.confirm_simple(
