@@ -71,8 +71,6 @@ jobs:
               cp -a /work/userspace/selinux "/tmp/src/gts9wifi-userspace-$VERSION/"
               rm -rf /tmp/audioreach-topology
               git clone --depth 1 https://github.com/linux-msm/audioreach-topology.git /tmp/audioreach-topology
-              cp /work/userspace/topology/module_tdm.m4 /tmp/audioreach-topology/audioreach/
-              cp /work/userspace/topology/subgraph-device-tdm-playback.m4 /tmp/audioreach-topology/audioreach/
               cp /work/userspace/topology/Samsung-Galaxy-Tab-S9.m4 /tmp/audioreach-topology/
               (cd /tmp/audioreach-topology && m4 -I . Samsung-Galaxy-Tab-S9.m4 > Samsung-Galaxy-Tab-S9.conf && alsatplg -v 1 -c Samsung-Galaxy-Tab-S9.conf -o Samsung-Galaxy-Tab-S9-tplg.bin)
               install -d "/tmp/src/gts9wifi-userspace-$VERSION/usr/lib/firmware/qcom/sm8550"
