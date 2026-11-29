@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.115
+Version:        0.17.116
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -21,6 +21,7 @@ Requires:       gnome-control-center
 Requires:       NetworkManager
 Requires:       wpa_supplicant
 Requires:       bash
+Requires:       cpio
 Requires:       curl
 Requires:       python3
 Requires:       python3-rpm
@@ -257,6 +258,7 @@ fi
 %{_libexecdir}/gts9wifi-mem-sleep
 %{_libexecdir}/gts9wifi-office
 %{_libexecdir}/gts9wifi-librepods
+%{_libexecdir}/gts9wifi-widevine
 %{_libexecdir}/gts9wifi-device-name
 %{_libexecdir}/gts9wifi-android-mounts
 %{_libexecdir}/gts9wifi-rtc-time
@@ -356,6 +358,13 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Sun Nov 29 2026 Lymeeee <mr_xunyu@163.com> - 0.17.116-1
+- Add one-click Widevine DRM installer (gts9wifi-widevine) to Tab9 Settings:
+  extracts the native Linux aarch64 libwidevinecdm.so from Google Chrome's
+  official aarch64 RPM, installs it under /var/lib/widevine for Firefox and
+  Chromium, updates the active user session MOZ_GMP_PATH, and labels it lib_t
+  in gts9wifi.fc for SELinux enforcing compatibility.
+
 * Sun Nov 29 2026 Lymeeee <mr_xunyu@163.com> - 0.17.115-1
 - Fix silent PRIMARY_MI2S_RX playback in Samsung-Galaxy-Tab-S9-tplg.bin:
   use SD_LINE_IDX_I2S_SD1 (GPIO128 / i2s0_data1 = tdm0_dout) instead of

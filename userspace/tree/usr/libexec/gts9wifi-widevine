@@ -1,0 +1,150 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Extract the native Linux aarch64 Widevine CDM from the official Google Chrome
+# RPM and configure Firefox and Chromium-based browsers to use it.
+set -eu
+
+CHROME_RPM_URL=${CHROME_RPM_URL:-https://dl.google.com/linux/direct/google-chrome-stable_current_aarch64.rpm}
+INSTALL_BASE=/var/lib/widevine
+GMP_DIR="$INSTALL_BASE/gmp-widevinecdm/system-installed"
+MOZ_PREF_DIR=/usr/lib64/firefox/defaults/pref
+CHROMIUM_DIR=/usr/lib64/chromium-browser
+ENV_DIR=/usr/lib/environment.d
+PROFILED_DIR=/etc/profile.d
+
+install_from_dir() {
+    src=$1
+    [ "$(id -u)" -eq 0 ] || { echo "gts9wifi-widevine: --install-from must run as root" >&2; exit 1; }
+
+    so="$src/_platform_specific/linux_arm64/libwidevinecdm.so"
+    manifest="$src/manifest.json"
+    license="$src/LICENSE"
+    [ -f "$so" ] || { echo "gts9wifi-widevine: missing $so" >&2; exit 1; }
+    [ -f "$manifest" ] || { echo "gts9wifi-widevine: missing $manifest" >&2; exit 1; }
+
+    install -d -m 0755 "$INSTALL_BASE"
+    install -p -m 0755 "$so" "$INSTALL_BASE/libwidevinecdm.so"
+    install -p -m 0644 "$manifest" "$INSTALL_BASE/manifest.json"
+    if [ -f "$license" ]; then
+        install -p -m 0644 "$license" "$INSTALL_BASE/LICENSE"
+    fi
+
+    # Firefox GMP layout
+    install -d -m 0755 "$GMP_DIR"
+    ln -sf ../../libwidevinecdm.so "$GMP_DIR/libwidevinecdm.so"
+    ln -sf ../../manifest.json "$GMP_DIR/manifest.json"
+
+    # Chromium-based browsers layout
+    install -d -m 0755 "$INSTALL_BASE/WidevineCdm/_platform_specific/linux_arm64"
+    ln -sf ../../../libwidevinecdm.so \
+        "$INSTALL_BASE/WidevineCdm/_platform_specific/linux_arm64/libwidevinecdm.so"
+    ln -sf ../manifest.json "$INSTALL_BASE/WidevineCdm/manifest.json"
+    install -d -m 0755 "$CHROMIUM_DIR"
+    ln -sfn "$INSTALL_BASE/WidevineCdm" "$CHROMIUM_DIR/WidevineCdm"
+
+    # Firefox preferences
+    install -d -m 0755 "$MOZ_PREF_DIR"
+    cat > "$MOZ_PREF_DIR/gmpwidevine.js" <<'EOF'
+pref("browser.eme.ui.enabled", true);
+pref("media.gmp-widevinecdm.version", "system-installed");
+pref("media.gmp-widevinecdm.visible", true);
+pref("media.gmp-widevinecdm.enabled", true);
+pref("media.gmp-widevinecdm.autoupdate", false);
+pref("media.eme.enabled", true);
+pref("media.eme.encrypted-media-encryption-scheme.enabled", true);
+EOF
+    chmod 0644 "$MOZ_PREF_DIR/gmpwidevine.js"
+
+    # Session & shell environment
+    install -d -m 0755 "$ENV_DIR"
+    cat > "$ENV_DIR/50-gmpwidevine.conf" <<'EOF'
+MOZ_GMP_PATH=$MOZ_GMP_PATH${MOZ_GMP_PATH:+:}/var/lib/widevine/gmp-widevinecdm/system-installed
+EOF
+    chmod 0644 "$ENV_DIR/50-gmpwidevine.conf"
+
+    install -d -m 0755 "$PROFILED_DIR"
+    cat > "$PROFILED_DIR/gmpwidevine.sh" <<'EOF'
+case ":${MOZ_GMP_PATH:-}:" in
+    *":/var/lib/widevine/gmp-widevinecdm/system-installed:"*) ;;
+    *)
+        MOZ_GMP_PATH="${MOZ_GMP_PATH:+${MOZ_GMP_PATH}:}/var/lib/widevine/gmp-widevinecdm/system-installed"
+        export MOZ_GMP_PATH
+        ;;
+esac
+EOF
+    chmod 0644 "$PROFILED_DIR/gmpwidevine.sh"
+
+    # SELinux label so Firefox/Chromium can mmap(PROT_EXEC) the CDM library
+    if command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled; then
+        chcon -t lib_t "$INSTALL_BASE/libwidevinecdm.so" 2>/dev/null || true
+    fi
+}
+
+update_user_session_env() {
+    command -v systemctl >/dev/null 2>&1 || return 0
+    cur=$(systemctl --user show-environment 2>/dev/null | sed -n 's/^MOZ_GMP_PATH=//p' | head -n 1 || true)
+    case ":$cur:" in
+        *":$GMP_DIR:"*) new="$cur" ;;
+        *) new="${cur:+${cur}:}$GMP_DIR" ;;
+    esac
+    systemctl --user set-environment "MOZ_GMP_PATH=$new" 2>/dev/null || true
+    if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+        MOZ_GMP_PATH="$new" dbus-update-activation-environment --systemd MOZ_GMP_PATH 2>/dev/null || true
+    fi
+}
+
+if [ "${1:-}" = "--install-from" ]; then
+    [ $# -ge 2 ] || { echo "usage: $0 --install-from <WidevineCdm-dir>" >&2; exit 2; }
+    install_from_dir "$2"
+    exit 0
+fi
+
+[ "$(uname -m)" = "aarch64" ] || { echo "gts9wifi-widevine: only aarch64 is supported" >&2; exit 1; }
+
+rpm_path=""
+if [ "${1:-}" = "--rpm" ]; then
+    [ $# -ge 2 ] || { echo "usage: $0 --rpm <chrome-aarch64.rpm>" >&2; exit 2; }
+    rpm_path=$2
+    [ -r "$rpm_path" ] || { echo "gts9wifi-widevine: cannot read $rpm_path" >&2; exit 1; }
+fi
+
+workdir=$(mktemp -d /tmp/gts9wifi-widevine.XXXXXX)
+cleanup() {
+    rm -rf "$workdir"
+}
+trap cleanup EXIT INT TERM
+
+if [ -z "$rpm_path" ]; then
+    rpm_path="$workdir/google-chrome-stable_current_aarch64.rpm"
+    echo "正在下载 Google Chrome (aarch64) 以提取原生 Widevine CDM..."
+    curl -fL --retry 3 -o "$rpm_path" "$CHROME_RPM_URL"
+fi
+
+echo "正在提取 WidevineCdm 模块..."
+mkdir -p "$workdir/extract"
+(
+    cd "$workdir/extract"
+    rpm2cpio "$rpm_path" | cpio -idmu --quiet '*WidevineCdm*'
+)
+
+cdm_dir="$workdir/extract/opt/google/chrome/WidevineCdm"
+if [ ! -f "$cdm_dir/_platform_specific/linux_arm64/libwidevinecdm.so" ] || \
+   [ ! -f "$cdm_dir/manifest.json" ]; then
+    echo "gts9wifi-widevine: 未在 RPM 中找到 linux_arm64 WidevineCdm" >&2
+    exit 1
+fi
+
+ver=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$cdm_dir/manifest.json" | head -n 1 || true)
+echo "已提取 Widevine CDM ${ver:-unknown}，正在安装到系统..."
+
+self_path=$(readlink -f "$0")
+if [ "$(id -u)" -eq 0 ]; then
+    install_from_dir "$cdm_dir"
+else
+    pkexec "$self_path" --install-from "$cdm_dir"
+    update_user_session_env
+fi
+
+echo
+echo "Widevine CDM ${ver:-} 安装完成！"
+echo "请注销并重新登录桌面后打开 Firefox（或关闭 Firefox 后在新终端中运行 firefox 立即测试）。"
