@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.114
+Version:        0.17.115
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -356,6 +356,11 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Sun Nov 29 2026 Lymeeee <mr_xunyu@163.com> - 0.17.115-1
+- Fix silent PRIMARY_MI2S_RX playback in Samsung-Galaxy-Tab-S9-tplg.bin:
+  use SD_LINE_IDX_I2S_SD1 (GPIO128 / i2s0_data1 = tdm0_dout) instead of
+  SD_LINE_IDX_I2S_SD0 (GPIO127 / i2s0_data0 = tdm0_din).
+
 * Sun Nov 29 2026 Lymeeee <mr_xunyu@163.com> - 0.17.114-1
 - Switch Samsung-Galaxy-Tab-S9-tplg.bin back to pure 2-channel PRIMARY_MI2S_RX
   stereo (remove PRIMARY_TDM_RX_0 and narrow MultiMedia1/2/5 back to 2 ch),
