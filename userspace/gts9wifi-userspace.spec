@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.113
+Version:        0.17.114
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -356,6 +356,11 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Sun Nov 29 2026 Lymeeee <mr_xunyu@163.com> - 0.17.114-1
+- Switch Samsung-Galaxy-Tab-S9-tplg.bin back to pure 2-channel PRIMARY_MI2S_RX
+  stereo (remove PRIMARY_TDM_RX_0 and narrow MultiMedia1/2/5 back to 2 ch),
+  and drop the stale PRIMARY_TDM_RX_0 mixer reset from HiFi.conf.
+
 * Fri Nov 27 2026 Lymeeee <mr_xunyu@163.com> - 0.17.113-1
 - Speed up deep-suspend wake and prevent black-screen-on-wake stalls:
   - Explicitly call Mutter DisplayConfig PowerSaveMode=0 in gts9wifi-power-key
