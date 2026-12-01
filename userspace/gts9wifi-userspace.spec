@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.116
+Version:        0.17.117
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -358,6 +358,12 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Tue Dec 01 2026 Lymeeee <mr_xunyu@163.com> - 0.17.117-1
+- Retune built-in PipeWire speaker EQ (90-gts9wifi-speaker-eq.conf):
+  replace 4x 48 Hz Q=0.5 HPF with 48 Hz LR4 (2x Q=0.7071, 24 dB/oct),
+  tighten Calf Bass Enhancer (level_out=0.501187, drive=6.5, blend=3.0,
+  freq=170 Hz, floor=50 Hz), tighten 145 Hz bass peak, and deepen mid cuts.
+
 * Sun Nov 29 2026 Lymeeee <mr_xunyu@163.com> - 0.17.116-1
 - Add one-click Widevine DRM installer (gts9wifi-widevine) to Tab9 Settings:
   extracts the native Linux aarch64 libwidevinecdm.so from Google Chrome's
