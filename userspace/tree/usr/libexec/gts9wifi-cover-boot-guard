@@ -19,7 +19,10 @@ CMDLINE = '/proc/cmdline'
 POGO_DIAG = '/sys/bus/i2c/devices/9-002a/diagnostics'
 BL_POWER = '/sys/class/backlight/ae94000.dsi.0/bl_power'
 EVENT = struct.Struct('llHHi')
-WAKE_TYPES = (1, 3)  # EV_KEY, EV_ABS
+EV_KEY = 1
+EV_SW = 5
+KEY_POWER = 116
+SW_LID = 0
 SETTLE_S = 3
 POLL_S = 0.1
 
@@ -90,8 +93,10 @@ def user_activity(fds, timeout):
         except OSError:
             continue
         for offset in range(0, len(data) - EVENT.size + 1, EVENT.size):
-            _, _, ev_type, _, ev_value = EVENT.unpack_from(data, offset)
-            if ev_type in WAKE_TYPES and ev_value != 0:
+            _, _, ev_type, ev_code, ev_value = EVENT.unpack_from(data, offset)
+            if ev_type == EV_KEY and ev_code == KEY_POWER and ev_value == 1:
+                active = True
+            elif ev_type == EV_SW and ev_code == SW_LID and ev_value == 0:
                 active = True
     return active
 
@@ -132,9 +137,14 @@ def main():
                 log('cover opened, restoring the panel')
                 return
             if time.monotonic() - start > SETTLE_S and user_activity(fds, POLL_S):
-                log('user input, restoring the panel')
+                log('power key or lid open, restoring the panel')
                 return
     finally:
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         write_bl_power(False)
 
 

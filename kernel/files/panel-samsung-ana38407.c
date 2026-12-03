@@ -215,11 +215,20 @@ static int ana38407_write_brightness_locked(struct ana38407 *ctx, u16 brightness
 	return ret;
 }
 
+static bool ana38407_is_dark(struct ana38407 *ctx)
+{
+	if (READ_ONCE(ctx->cover_closed))
+		return true;
+	if (ctx->panel.backlight && backlight_is_blank(ctx->panel.backlight))
+		return true;
+	return false;
+}
+
 static int ana38407_write_fod_locked(struct ana38407 *ctx, bool enable)
 {
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 	unsigned long mode_flags = ctx->dsi->mode_flags;
-	bool dark = READ_ONCE(ctx->cover_closed);
+	bool dark = ana38407_is_dark(ctx);
 	u8 brightness_hi = dark ? 0 : ctx->user_brightness >> 8;
 	u8 brightness_lo = dark ? 0 : ctx->user_brightness & 0xff;
 
@@ -271,7 +280,7 @@ static int ana38407_write_fod_circle_locked(struct ana38407 *ctx, bool enable)
 	int ret, lock_ret;
 
 	/* The folio cover must stay dark even if AOD/FOD is requested. */
-	if (enable && READ_ONCE(ctx->cover_closed))
+	if (enable && ana38407_is_dark(ctx))
 		return -EBUSY;
 
 	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
@@ -348,8 +357,8 @@ static int ana38407_on(struct ana38407 *ctx)
 	u16 brightness;
 	ssize_t module_info_len;
 
-	/* Resume with the cover closed must not light the panel even once. */
-	brightness = READ_ONCE(ctx->cover_closed) ? 0 : ctx->user_brightness;
+	/* Resume or modeset with the cover closed / bl_power blanked must stay dark. */
+	brightness = ana38407_is_dark(ctx) ? 0 : ctx->user_brightness;
 
 	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 
@@ -728,19 +737,18 @@ static u16 ana38407_dbv_from_raw(unsigned int raw)
 static int ana38407_bl_update(struct backlight_device *bl)
 {
 	struct ana38407 *ctx = bl_get_data(bl);
-	unsigned int raw = min_t(unsigned int, backlight_get_brightness(bl),
+	bool dark = READ_ONCE(ctx->cover_closed) || backlight_is_blank(bl);
+	unsigned int raw = min_t(unsigned int, bl->props.brightness,
 				 ANA38407_MAX_DBV);
-	bool cover_closed = READ_ONCE(ctx->cover_closed);
 	u16 dbv = ana38407_dbv_from_raw(raw);
 	int ret = 0;
 
 	mutex_lock(&ctx->lock);
-	/* Keep the user's brightness for the next open, but emit black now. */
-	if (!cover_closed)
+	/* Keep the user's brightness for the next open/unblank, but emit black now. */
+	if (!dark)
 		ctx->user_brightness = dbv;
 	if (ctx->prepared && !ctx->fod_mode)
-		ret = ana38407_write_brightness_locked(ctx,
-						       cover_closed ? 0 : dbv);
+		ret = ana38407_write_brightness_locked(ctx, dark ? 0 : dbv);
 	mutex_unlock(&ctx->lock);
 
 	return ret;
