@@ -74,6 +74,10 @@
 #define SM5440_MAX_RETRY_MS		30000
 #define SM5440_QUIET_RETRY_MS		300000
 #define SM5440_MAX_FAILS		5
+#define SM5440_RESUME_DELAY_MS		3000
+#define SM5440_AC_OFFLINE_GRACE_MS	4000
+#define SM5440_HOLD_START_GRACE_MS	12000
+#define SM5440_HOLD_NOPPS_MS		20000
 
 /*
  * TCPM answers -EAGAIN while its state machine is not in SNK_READY, or while the
@@ -163,6 +167,7 @@ MODULE_PARM_DESC(live_pps_refresh,
  */
 int sm5714_battery_set_direct_charge(bool active);
 bool sm5714_battery_fast_charge_enabled(void);
+int sm5714_usbpd_reset_cc_source(void);
 
 struct sm5440_direct {
 	struct device *dev;
@@ -180,10 +185,14 @@ struct sm5440_direct {
 	bool park_on_refresh;
 	bool suspending;
 	bool hold;
+	bool resume_cc_reset_pending;
 	unsigned long hold_since;
 	unsigned long hold_deadline;
 	unsigned long last_poll;
 	unsigned long last_active;
+	unsigned long resume_until;
+	unsigned long cc_reset_until;
+	unsigned long offline_since;
 	int cached_online;
 	int cached_capacity;
 	bool cached_fast_charge;
@@ -806,8 +815,16 @@ static void sm5440_hold_update(struct sm5440_direct *sm)
 	sm->last_poll = jiffies;
 
 	if (online == 0) {
-		sm->park_on_refresh = false;
-		sm->last_active = 0;
+		if (!sm->offline_since)
+			sm->offline_since = jiffies;
+		if (time_after_eq(jiffies, sm->offline_since +
+				  msecs_to_jiffies(SM5440_AC_OFFLINE_GRACE_MS))) {
+			sm->park_on_refresh = false;
+			sm->last_active = 0;
+			sm->resume_cc_reset_pending = false;
+		}
+	} else if (online > 0) {
+		sm->offline_since = 0;
 	}
 
 	if (!sm->hold)
@@ -821,18 +838,33 @@ static void sm5440_hold_update(struct sm5440_direct *sm)
 
 	sm->bad_polls = 0;
 
-	if (!online)
-		sm5440_hold_clear(sm, "ac");
-	else if (capacity >= 90)
+	if (!online) {
+		if (sm->offline_since &&
+		    time_after_eq(jiffies, sm->offline_since +
+				  msecs_to_jiffies(SM5440_AC_OFFLINE_GRACE_MS)))
+			sm5440_hold_clear(sm, "ac");
+	} else if (capacity >= 90) {
 		sm5440_hold_clear(sm, "cap");
-	else if (!sm->cached_fast_charge)
+	} else if (!sm->cached_fast_charge) {
 		sm5440_hold_clear(sm, "fast");
-	else if (time_after_eq(jiffies, sm->hold_deadline))
+	} else if (time_after_eq(jiffies, sm->hold_deadline)) {
 		sm5440_hold_clear(sm, "timeout");
+	} else if (!sm->active && !sm->last_active &&
+		   (!sm->resume_until || time_after_eq(jiffies, sm->resume_until)) &&
+		   (!sm->cc_reset_until || time_after_eq(jiffies, sm->cc_reset_until)) &&
+		   time_after_eq(jiffies, sm->hold_since +
+				 msecs_to_jiffies(SM5440_HOLD_NOPPS_MS))) {
+		sm5440_hold_clear(sm, "nopps");
+	}
 }
 
 static bool sm5440_hold_blocks_suspend(struct sm5440_direct *sm)
 {
+	bool in_settle = (sm->resume_until &&
+			  time_before(jiffies, sm->resume_until)) ||
+			 (sm->cc_reset_until &&
+			  time_before(jiffies, sm->cc_reset_until));
+
 	if (!sm->hold || sm->bad_polls >= SM5440_MAX_FAILS)
 		return false;
 	if (time_after(jiffies, sm->last_poll +
@@ -840,16 +872,17 @@ static bool sm5440_hold_blocks_suspend(struct sm5440_direct *sm)
 		return false;
 	if (time_after_eq(jiffies, sm->hold_deadline))
 		return false;
-	if (sm->cached_online <= 0 || sm->cached_capacity < 0 ||
+	if ((sm->cached_online <= 0 && !in_settle) || sm->cached_capacity < 0 ||
 	    sm->cached_capacity >= 90 || !sm->cached_fast_charge)
 		return false;
 	/*
-	 * Give the pump a moment to start (or recover from a brief fault)
-	 * before pinning the system, while still letting non-PPS chargers
-	 * suspend once the grace window passes.
+	 * Give the pump a moment to start (including post-resume settle and
+	 * one optional CC reset) before pinning the system, while still letting
+	 * non-PPS chargers suspend once the grace window passes.
 	 */
-	if (!sm->active &&
-	    time_after(jiffies, sm->hold_since + msecs_to_jiffies(5000)) &&
+	if (!sm->active && !in_settle &&
+	    time_after(jiffies, sm->hold_since +
+		       msecs_to_jiffies(SM5440_HOLD_START_GRACE_MS)) &&
 	    (!sm->last_active ||
 	     time_after(jiffies, sm->last_active + msecs_to_jiffies(15000))))
 		return false;
@@ -881,13 +914,34 @@ static void sm5440_work(struct work_struct *work)
 			delay = msecs_to_jiffies(SM5440_RETRY_MS);
 			goto out;
 		}
+		if (sm->resume_until && time_before(jiffies, sm->resume_until)) {
+			delay = msecs_to_jiffies(SM5440_POLL_MS);
+			goto out;
+		}
+		sm->resume_until = 0;
 		ret = sm5440_start(sm);
 		if (ret) {
 			dev_warn(sm->dev, "direct-charge start failed: %d\n", ret);
+			if (ret == -EOPNOTSUPP && sm->resume_cc_reset_pending) {
+				sm->resume_cc_reset_pending = false;
+				if (!sm5714_usbpd_reset_cc_source()) {
+					dev_info(sm->dev,
+						 "PPS unsupported after resume; triggered CC reset to re-negotiate PD\n");
+					sm->cc_reset_until =
+						jiffies + msecs_to_jiffies(4000);
+					sm->resume_until =
+						jiffies + msecs_to_jiffies(SM5440_RESUME_DELAY_MS);
+					sm->fails = 0;
+					delay = msecs_to_jiffies(SM5440_POLL_MS);
+					goto out;
+				}
+			}
 			delay = sm5440_backoff(sm);
 			goto out;
 		}
 		sm->fails = 0;
+		sm->resume_cc_reset_pending = false;
+		sm->cc_reset_until = 0;
 		goto out;
 	}
 
@@ -977,7 +1031,8 @@ out:
 	 * failing must retain its normal backoff instead of polling every second
 	 * for the whole hold window.
 	 */
-	if (sm->hold && delay > msecs_to_jiffies(SM5440_POLL_MS) &&
+	if (sm->hold && sm->fails < SM5440_MAX_FAILS &&
+	    delay > msecs_to_jiffies(SM5440_POLL_MS) &&
 	    time_before(jiffies,
 			sm->hold_since + msecs_to_jiffies(10000)))
 		delay = msecs_to_jiffies(SM5440_POLL_MS);
@@ -1036,6 +1091,12 @@ static int sm5440_pm_notify(struct notifier_block *nb, unsigned long action,
 		break;
 	case PM_POST_SUSPEND:
 		sm->suspending = false;
+		sm->resume_until = jiffies +
+				   msecs_to_jiffies(SM5440_RESUME_DELAY_MS);
+		sm->resume_cc_reset_pending = true;
+		sm->cc_reset_until = 0;
+		sm->offline_since = 0;
+		sm->fails = 0;
 		schedule_delayed_work(&sm->work,
 				      msecs_to_jiffies(SM5440_POLL_MS));
 		break;

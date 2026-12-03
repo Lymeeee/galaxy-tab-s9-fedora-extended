@@ -99,6 +99,9 @@ class ChargeMode:
         self.saved_gsd = None
         self.suspend_pending = 0
         self.sleep_asleep = None
+        self.inhibit_fd = None
+        self.wake_grace_until = 0.0
+        self.nopps_ac = False
         self.usbpd_irq = irq_for('7-0033')
 
         if os.path.exists(STATE_FILE):
@@ -163,6 +166,35 @@ class ChargeMode:
     def wake_irq(self):
         return read_int('/sys/power/pm_wakeup_irq')
 
+    def acquire_inhibit(self):
+        if self.inhibit_fd is not None:
+            return
+        try:
+            res, fd_list = self.system.call_with_unix_fd_list_sync(
+                'org.freedesktop.login1', '/org/freedesktop/login1',
+                'org.freedesktop.login1.Manager', 'Inhibit',
+                GLib.Variant('(ssss)', (
+                    'sleep:handle-lid-switch',
+                    'gts9wifi-charge-mode',
+                    'Keep PPS direct charging alive with screen off',
+                    'block',
+                )),
+                GLib.VariantType('(h)'),
+                Gio.DBusCallFlags.NONE, 1000, None, None)
+            if fd_list is not None:
+                self.inhibit_fd = fd_list.steal(res.unpack()[0])
+        except GLib.Error as e:
+            log(f'cannot acquire sleep inhibitor: {e.message}')
+
+    def release_inhibit(self):
+        fd = self.inhibit_fd
+        self.inhibit_fd = None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
     def blank(self):
         if not self.display_off():
             self.call(
@@ -224,12 +256,15 @@ class ChargeMode:
                 os.unlink(path)
             except OSError:
                 pass
+        self.release_inhibit()
+        self.wake_grace_until = 0.0
         self.engaged = False
         self.saved_fast = None
         self.saved_gsd = None
 
     def engage(self):
         if self.engaged:
+            self.acquire_inhibit()
             self.blank_if_locked_blank_screen()
             return
         fast = read_text(FAST)
@@ -241,6 +276,7 @@ class ChargeMode:
         if not write_text(HOLD, '1'):
             self.restore()
             return
+        self.acquire_inhibit()
         if write_text(GSD_RESTORE, gsd):
             try:
                 self.gsd.set_string(GSD_KEY, 'nothing')
@@ -306,11 +342,17 @@ class ChargeMode:
 
         online = read_int(USB + '/online')
         capacity = read_int(BAT + '/capacity')
+        in_wake_grace = time.monotonic() < self.wake_grace_until
         if online != 1 or capacity is None:
+            if in_wake_grace:
+                return True
+            self.nopps_ac = False
             if self.engaged:
                 self.release('AC offline')
-            elif read_text(HOLD) == '1':
-                write_text(HOLD, '0')
+            else:
+                self.release_inhibit()
+                if read_text(HOLD) == '1':
+                    write_text(HOLD, '0')
             return True
 
         locked = self.locked()
@@ -319,15 +361,24 @@ class ChargeMode:
         if capacity >= THRESHOLD:
             if self.engaged:
                 self.release('threshold', suspend=locked or display_off)
-            elif read_text(HOLD) == '1':
-                write_text(HOLD, '0')
+            else:
+                self.release_inhibit()
+                if read_text(HOLD) == '1':
+                    write_text(HOLD, '0')
+            return True
+
+        if self.nopps_ac:
+            if self.engaged:
+                self.release('non-PPS charger')
+            else:
+                self.release_inhibit()
             return True
 
         # Keep kernel charge_hold armed proactively whenever 息屏直充 is enabled
         # and we are charging below 90%, so lid close or Power Menu -> Suspend
         # is intercepted by sm5440_pm_notify before PPS drops to 9V fixed PD.
         # Only arm proactively when not yet engaged so we still notice if the
-        # kernel explicitly clears an active hold (timeout / error).
+        # kernel explicitly clears an active hold (timeout / error / nopps).
         if not self.engaged and read_text(HOLD) != '1':
             write_text(HOLD, '1')
 
@@ -345,13 +396,18 @@ class ChargeMode:
                 self.blank()
                 return True
             if read_text(HOLD) != '1':
-                log('kernel cleared the hold: ' +
-                    (read_text(HOLD_STATUS) or 'unknown'))
+                status = read_text(HOLD_STATUS) or 'unknown'
+                log('kernel cleared the hold: ' + status)
+                if 'cleared=nopps' in status:
+                    self.nopps_ac = True
                 self.release('hold cleared')
                 return True
             if read_text(FAST) != '1':
                 write_text(FAST, '1')
             return True
+
+        if not in_wake_grace and self.inhibit_fd is not None:
+            self.release_inhibit()
 
         if display_off:
             self.engage()
@@ -375,6 +431,21 @@ class ChargeMode:
         if args.unpack()[0]:
             self.sleep_asleep = asleep()
             return
+        # On resume, grab the sleep/lid inhibitor synchronously before logind
+        # can immediately re-suspend a closed-lid tablet woken by AC attach.
+        if switch_on():
+            cap = read_int(BAT + '/capacity')
+            woke_by_pd = (self.usbpd_irq is not None and
+                          self.wake_irq() == self.usbpd_irq)
+            online = read_int(USB + '/online')
+            if (cap is None or cap < THRESHOLD) and (woke_by_pd or online == 1):
+                self.nopps_ac = False
+                self.wake_grace_until = time.monotonic() + 15.0
+                self.acquire_inhibit()
+                write_text(FAST, '1')
+                write_text(HOLD, '1')
+                log(f'resume charge-hold armed (woke_by_pd={woke_by_pd} '
+                    f'online={online} cap={cap})')
         GLib.timeout_add(50, self.on_resume)
 
     def on_resume(self):
@@ -394,9 +465,12 @@ class ChargeMode:
             self.blank()
             self.engage()
             return False
-        if self.wake_irq() == self.usbpd_irq and eligible and \
-                not power_key_mark_fresh() and self.locked():
-            self.blank()
+        if self.usbpd_irq is not None and self.wake_irq() == self.usbpd_irq and \
+                eligible and not power_key_mark_fresh():
+            if self.locked():
+                self.blank()
+            self.engage()
+            return False
         self.tick()
         return False
 
@@ -425,6 +499,8 @@ def main():
         mode.saved_fast = None
         mode.saved_gsd = None
         mode.engaged = False
+        mode.inhibit_fd = None
+        mode.wake_grace_until = 0.0
         mode.gsd = Gio.Settings.new(GSD_SCHEMA)
         mode.restore()
         return 0

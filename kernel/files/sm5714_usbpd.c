@@ -71,6 +71,9 @@ int sm5714_battery_set_pd_contract(unsigned int mv, unsigned int ma);
 int sm5714_battery_set_otg(bool active);
 bool sm5714_battery_is_otg_active(void);
 
+static DEFINE_MUTEX(sm5714_usbpd_inst_lock);
+static struct sm5714_usbpd *sm5714_usbpd_inst;
+
 struct sm5714_usbpd {
 	struct device *dev;
 	struct regmap *regmap;
@@ -1026,6 +1029,83 @@ static int sm5714_usbpd_resume(struct device *dev)
 static DEFINE_SIMPLE_DEV_PM_OPS(sm5714_usbpd_pm_ops,
 				sm5714_usbpd_suspend, sm5714_usbpd_resume);
 
+/*
+ * Force a brief software CC detach (Rp 200 ms -> OPEN 100 ms) on a plain
+ * charger/source attachment so the source resets its PD 3.0 state and resends
+ * Source_Capabilities with PPS APDOs, without requiring a physical re-plug.
+ *
+ * Refuse if the bus is suspended/quiet, OTG is active, or the partner is in
+ * Sink/DFP (Host) mode (e.g. a USB-C dock/hub) so we never drop active USB/DP
+ * peripherals.
+ */
+int sm5714_usbpd_reset_cc_source(void)
+{
+	struct sm5714_usbpd *sm;
+	unsigned int cc, roles;
+	int ret;
+
+	mutex_lock(&sm5714_usbpd_inst_lock);
+	sm = sm5714_usbpd_inst;
+	if (!sm || sm->removing || sm->suspended || sm->quiet ||
+	    sm->irq_masked || sm5714_battery_is_otg_active()) {
+		mutex_unlock(&sm5714_usbpd_inst_lock);
+		return -EBUSY;
+	}
+
+	mutex_lock(&sm->lock);
+	ret = regmap_read(sm->regmap, SM5714_REG_CC_STATUS, &cc);
+	if (ret)
+		goto out_unlock;
+	if ((cc & SM5714_CC_ATTACH_MASK) != SM5714_CC_ATTACH_SOURCE) {
+		ret = -ENOTCONN;
+		goto out_unlock;
+	}
+	ret = regmap_read(sm->regmap, SM5714_REG_PD_CNTL2, &roles);
+	if (ret)
+		goto out_unlock;
+	if (roles & BIT(0)) {
+		/* Sink/DFP (host) means a dock/hub is active; do not disturb. */
+		ret = -EBUSY;
+		goto out_unlock;
+	}
+
+	dev_info(sm->dev, "resetting CC source attachment to re-negotiate PD\n");
+	sm->pr_swap_src_to_snk = false;
+	sm->pr_swap_snk_to_src = false;
+	sm5714_usbpd_set_cc_hold(sm, 0);
+	regmap_write(sm->regmap, SM5714_REG_PD_CNTL1, 0x00);
+	regmap_write(sm->regmap, SM5714_REG_RX_BUF_ST, 0x10);
+	ret = regmap_write(sm->regmap, SM5714_REG_CC_CNTL1, 0x49);
+	if (ret)
+		goto out_unlock;
+	ret = regmap_write(sm->regmap, SM5714_REG_CC_CNTL3, 0x81);
+	if (ret)
+		goto out_unlock;
+	msleep(200);
+	ret = regmap_write(sm->regmap, SM5714_REG_CC_CNTL3, 0x88);
+	if (ret)
+		goto out_unlock;
+	msleep(100);
+out_unlock:
+	mutex_unlock(&sm->lock);
+
+	if (!ret) {
+		/*
+		 * Let TCPM observe CC=OPEN so it transitions through
+		 * SNK_UNATTACHED -> DRP_TOGGLING -> start_toggling() and runs a
+		 * clean PD 3.0 handshake from scratch.
+		 */
+		tcpm_cc_change(sm->port);
+		tcpm_vbus_change(sm->port);
+		mod_delayed_work(system_dfl_wq, &sm->cc_resync_work,
+				 msecs_to_jiffies(2500));
+	}
+
+	mutex_unlock(&sm5714_usbpd_inst_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(sm5714_usbpd_reset_cc_source);
+
 static int sm5714_usbpd_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
@@ -1172,6 +1252,9 @@ static int sm5714_usbpd_probe(struct i2c_client *client)
 	mod_delayed_work(system_dfl_wq, &sm->cc_resync_work,
 			 msecs_to_jiffies(sm->retained_dock_reset ? 3000 :
 					  1500));
+	mutex_lock(&sm5714_usbpd_inst_lock);
+	sm5714_usbpd_inst = sm;
+	mutex_unlock(&sm5714_usbpd_inst_lock);
 	dev_info(dev, "SM5714 USB Type-C/PD controller registered\n");
 	return 0;
 
@@ -1185,6 +1268,11 @@ put_fwnode:
 static void sm5714_usbpd_remove(struct i2c_client *client)
 {
 	struct sm5714_usbpd *sm = i2c_get_clientdata(client);
+
+	mutex_lock(&sm5714_usbpd_inst_lock);
+	if (sm5714_usbpd_inst == sm)
+		sm5714_usbpd_inst = NULL;
+	mutex_unlock(&sm5714_usbpd_inst_lock);
 
 	sm->removing = true;
 	synchronize_irq(sm->irq);
