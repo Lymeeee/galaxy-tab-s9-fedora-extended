@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.119
+Version:        0.17.120
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -358,6 +358,11 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Thu Dec 03 2026 Lymeeee <mr_xunyu@163.com> - 0.17.120-1
+- Update default PipeWire speaker EQ (90-gts9wifi-speaker-eq.conf) to match
+  tuned user profile (Bass Enhancer level_out=0.43, drive=6.0, blend=-2.0,
+  freq=180 Hz, floor=48 Hz; 125 Hz +8 dB bass peak and smoother treble roll-off).
+
 * Thu Dec 03 2026 Lymeeee <mr_xunyu@163.com> - 0.17.119-1
 - Tighten gts9wifi-cover-boot-guard wake trigger on cover-shut charger boots
   (lpcharge=1): only unblank on pogo cover open, SW_LID=0, or explicit
