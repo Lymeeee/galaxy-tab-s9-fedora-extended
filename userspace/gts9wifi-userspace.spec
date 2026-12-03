@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.117
+Version:        0.17.118
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -358,6 +358,13 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Thu Dec 03 2026 Lymeeee <mr_xunyu@163.com> - 0.17.118-1
+- Fix PPS direct charging when plugging in a charger during deep suspend:
+  acquire a systemd-logind sleep:handle-lid-switch inhibitor and arm
+  charge_hold synchronously on PrepareForSleep(False) for USB-PD/AC wakes so
+  a closed folio lid cannot immediately re-suspend the tablet before PPS
+  negotiation finishes, and handle kernel nopps hold clearing cleanly.
+
 * Tue Dec 01 2026 Lymeeee <mr_xunyu@163.com> - 0.17.117-1
 - Retune built-in PipeWire speaker EQ (90-gts9wifi-speaker-eq.conf):
   replace 4x 48 Hz Q=0.5 HPF with 48 Hz LR4 (2x Q=0.7071, 24 dB/oct),
