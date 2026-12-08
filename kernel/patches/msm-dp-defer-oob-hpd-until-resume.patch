@@ -1,6 +1,6 @@
 --- a/drivers/gpu/drm/msm/dp/dp_drm.h
 +++ b/drivers/gpu/drm/msm/dp/dp_drm.h
-@@ -5,6 +5,8 @@
+@@ -6,6 +6,8 @@
  #ifndef _DP_DRM_H_
  #define _DP_DRM_H_
  
@@ -9,11 +9,13 @@
  #include <linux/types.h>
  #include <drm/drm_bridge.h>
  
-@@ -15,5 +17,10 @@ struct msm_dp_bridge {
+@@ -15,6 +17,12 @@
+ struct msm_dp_bridge {
  	struct drm_bridge bridge;
  	struct msm_dp *msm_dp_display;
 +	struct notifier_block pm_notifier;
 +	struct delayed_work deferred_hpd_work;
++	struct delayed_work hpd_unlock_work;
 +	enum drm_connector_status deferred_hpd_status;
 +	bool defer_hpd_until_resume;
 +	bool deferred_hpd_pending;
@@ -22,7 +24,8 @@
  #define to_dp_bridge(x)     container_of((x), struct msm_dp_bridge, bridge)
 --- a/drivers/gpu/drm/msm/dp/dp_drm.c
 +++ b/drivers/gpu/drm/msm/dp/dp_drm.c
-@@ -4,10 +4,14 @@
+@@ -3,11 +3,16 @@
+  * Copyright (c) 2017-2020, The Linux Foundation. All rights reserved.
   */
  
 +#include <linux/jiffies.h>
@@ -34,10 +37,11 @@
  #include <drm/drm_bridge.h>
  #include <drm/drm_bridge_connector.h>
 +#include <drm/drm_connector.h>
++#include <drm/drm_probe_helper.h>
  #include <drm/drm_crtc.h>
  
  #include "msm_drv.h"
-@@ -242,6 +246,52 @@ static const struct drm_bridge_funcs msm_edp_bridge_ops = {
+@@ -288,6 +293,81 @@ static const struct drm_bridge_funcs msm
  	.debugfs_init = msm_edp_bridge_debugfs_init,
  };
  
@@ -56,9 +60,29 @@
 +	WRITE_ONCE(msm_dp_bridge->deferred_hpd_pending, false);
 +
 +	dev_info(dev,
-+		 "replaying deferred Type-C DP HPD status=%d after first resume\n",
++		 "replaying deferred Type-C DP HPD status=%d\n",
 +		 status);
 +	msm_dp_bridge_hpd_notify(&msm_dp_bridge->bridge, NULL, status);
++	if (msm_dp_bridge->msm_dp_display->connector)
++		drm_kms_helper_connector_hotplug_event(
++			msm_dp_bridge->msm_dp_display->connector);
++}
++
++static void msm_dp_bridge_hpd_unlock_work(struct work_struct *work)
++{
++	struct msm_dp_bridge *msm_dp_bridge =
++		container_of(to_delayed_work(work), struct msm_dp_bridge,
++			     hpd_unlock_work);
++	struct device *dev = &msm_dp_bridge->msm_dp_display->pdev->dev;
++
++	if (!READ_ONCE(msm_dp_bridge->defer_hpd_until_resume))
++		return;
++
++	WRITE_ONCE(msm_dp_bridge->defer_hpd_until_resume, false);
++	dev_info(dev, "unlocking Type-C DP HPD after 15s boot timeout\n");
++
++	if (READ_ONCE(msm_dp_bridge->deferred_hpd_pending))
++		schedule_delayed_work(&msm_dp_bridge->deferred_hpd_work, 0);
 +}
 +
 +static int msm_dp_bridge_pm_notifier(struct notifier_block *notifier,
@@ -67,11 +91,19 @@
 +	struct msm_dp_bridge *msm_dp_bridge =
 +		container_of(notifier, struct msm_dp_bridge, pm_notifier);
 +
-+	if (action != PM_POST_SUSPEND ||
-+	    !READ_ONCE(msm_dp_bridge->defer_hpd_until_resume))
++	if (!READ_ONCE(msm_dp_bridge->defer_hpd_until_resume))
++		return NOTIFY_DONE;
++
++	if (action == PM_SUSPEND_PREPARE) {
++		cancel_delayed_work(&msm_dp_bridge->hpd_unlock_work);
++		return NOTIFY_OK;
++	}
++
++	if (action != PM_POST_SUSPEND)
 +		return NOTIFY_DONE;
 +
 +	WRITE_ONCE(msm_dp_bridge->defer_hpd_until_resume, false);
++	cancel_delayed_work(&msm_dp_bridge->hpd_unlock_work);
 +	if (READ_ONCE(msm_dp_bridge->deferred_hpd_pending))
 +		schedule_delayed_work(&msm_dp_bridge->deferred_hpd_work,
 +				      msecs_to_jiffies(3000));
@@ -84,13 +116,14 @@
 +	struct msm_dp_bridge *msm_dp_bridge = data;
 +
 +	unregister_pm_notifier(&msm_dp_bridge->pm_notifier);
++	cancel_delayed_work_sync(&msm_dp_bridge->hpd_unlock_work);
 +	cancel_delayed_work_sync(&msm_dp_bridge->deferred_hpd_work);
 +}
 +
  int msm_dp_bridge_init(struct msm_dp *msm_dp_display, struct drm_device *dev,
  		   struct drm_encoder *encoder, bool yuv_supported)
  {
-@@ -266,6 +316,26 @@ int msm_dp_bridge_init(struct msm_dp *msm_dp_display, struct drm_device *dev,
+@@ -313,6 +393,31 @@ int msm_dp_bridge_init(struct msm_dp *ms
  	 */
  	bridge->of_node = msm_dp_display->pdev->dev.of_node;
  
@@ -99,6 +132,8 @@
 +				      "qcom,defer-hpd-until-first-resume")) {
 +		INIT_DELAYED_WORK(&msm_dp_bridge->deferred_hpd_work,
 +				  msm_dp_bridge_deferred_hpd_work);
++		INIT_DELAYED_WORK(&msm_dp_bridge->hpd_unlock_work,
++				  msm_dp_bridge_hpd_unlock_work);
 +		msm_dp_bridge->pm_notifier.notifier_call =
 +			msm_dp_bridge_pm_notifier;
 +		msm_dp_bridge->defer_hpd_until_resume = true;
@@ -112,6 +147,9 @@
 +				msm_dp_bridge);
 +		if (rc)
 +			return rc;
++
++		schedule_delayed_work(&msm_dp_bridge->hpd_unlock_work,
++				      msecs_to_jiffies(15000));
 +	}
 +
  	/*
@@ -119,7 +157,7 @@
  	 * - Detect/HPD are used by DRM to know if a display is _physically_
 --- a/drivers/gpu/drm/msm/dp/dp_display.c
 +++ b/drivers/gpu/drm/msm/dp/dp_display.c
-@@ -898,6 +898,9 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
+@@ -898,6 +898,9 @@ enum drm_connector_status msm_dp_bridge_
  	bool phy_deinit;
  	int ret;
  
@@ -129,7 +167,7 @@
  	dp = to_dp_bridge(bridge)->msm_dp_display;
  
  	priv = container_of(dp, struct msm_dp_display_private, msm_dp_display);
-@@ -1522,6 +1522,21 @@ void msm_dp_bridge_hpd_notify(struct drm_bridge *bridge,
+@@ -1548,6 +1551,21 @@ void msm_dp_bridge_hpd_notify(struct drm
  	struct msm_dp_display_private *dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
  	u32 hpd_link_status = 0;
  
