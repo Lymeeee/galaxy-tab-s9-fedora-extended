@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.130
+Version:        0.17.131
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -372,6 +372,13 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Tue Dec 08 2026 Lymeeee <mr_xunyu@163.com> - 0.17.131-1
+- Smooth the FOD HBM dim layer in fingerprintOverlay.js: split the dim
+  backdrop into a dedicated GPU-animated St.Widget behind the white optical
+  aperture, start fading in immediately on touch-down (with 16 ms active
+  polling), wait for fod_mode=0 plus a 50 ms DDIC settle hold before fading
+  out over 160 ms, and match SDR/HDR surround luminance accurately.
+
 * Tue Dec 08 2026 Lymeeee <mr_xunyu@163.com> - 0.17.130-1
 - Label /dev/k250a (S3K250AF secure element used by EL721 libfprint) as
   gts9wifi_fingerprint_device_t in gts9wifi.fc and relabel it in %post,
