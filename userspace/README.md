@@ -18,9 +18,9 @@ aarch64 RPM with the Phase 1 userspace pieces from the Ubuntu port:
 - the Chinese setup also sets the per-user GNOME language through AccountsService
   and reinstalls packages whose zh_CN translations the image build skipped
 - NetworkManager dispatcher that disables Wi-Fi background scanning
-- `gts9wifi-update ffmpeg`, which installs the rebuilt ffmpeg-free RPMs
-  (v4l2m2m H.264/HEVC), verifies their SHA256SUMS, sets Firefox's
-  `media.hardware-video-decoding.force-enabled` policy and version-locks them
+- `gts9wifi-update ffmpeg`, which enables RPM Fusion Free (if not already
+  enabled) and swaps Fedora's `ffmpeg-free` for full `ffmpeg` (HEVC/H.264/HDR10
+  codecs) so mpv/FFmpeg can pair with `qcom-va-driver` VA-API hardware decoding
 - `gts9wifi-power` with powersave/balanced/sticky/performance profiles (CPU
   governor/EPP and boost OPPs, GPU devfreq, Wi-Fi powersave), applied at boot;
   balanced, sticky and performance expose CPU7's 3.36 GHz boost OPP
@@ -107,9 +107,9 @@ sudo gts9wifi-power powersave|balanced|performance
 `userspace` install enables the fast-charge default and applies the saved
 power profile.
 
-`ffmpeg` defaults to the `ffmpeg-8.1.3-gts9wifi-1` release; override with
-`--tag` if the rebuilt codecs are published elsewhere. It installs only
-the runtime `*-free` packages and leaves devel/debuginfo assets alone.
+`ffmpeg` enables RPM Fusion Free (if needed), removes any legacy
+`50-ffmpeg.list` versionlock, and swaps `ffmpeg-free` for full `ffmpeg`
+(no custom RPMs or versionlock required now that Iris VPU uses `qcom-va-driver`).
 
 `fingerprint` installs the EL721 libfprint build and the secure-start
 runtime, locks both, enables the vendor/apnhlos mounts and fingerprint
