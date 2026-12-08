@@ -1,0 +1,125 @@
+From: Lymeeee <mr_xunyu@163.com>
+Date: Tue, 8 Dec 2026 16:35:00 +0800
+Subject: [PATCH] phy: qcom: qmp-combo: fix runtime PM hazards and pipe_clk double-disable
+
+Fix three defects in phy-qcom-qmp-combo that trigger clock warnings and
+SM8550 NoC bus hard lockups when runtime PM is active alongside Type-C
+DP Alt Mode:
+
+1. qmp_combo_usb_power_on() does not enable qmp->pipe_clk (which is
+   managed by qmp_combo_com_init()/qmp_combo_com_exit()), so its
+   err_disable_pipe_clk timeout path unbalanced pipe_clk and caused
+   double-disable warnings on subsequent runtime suspend.
+2. qmp_combo_runtime_suspend() gated clocks and entered USB autonomous
+   mode even while DP PHY was initialized (dp_init_count > 0), breaking
+   DP AUX and subsequent USB3 initialization. Refuse runtime suspend
+   with -EBUSY while DP PHY is active.
+3. qmp_combo_typec_switch_set() and qmp_combo_typec_mux_set() accessed
+   PHY MMIO registers when init_count > 0 without holding a runtime PM
+   reference, risking unclocked MMIO writes and SoC hard lockups.
+   Wrap both callbacks with pm_runtime_resume_and_get()/pm_runtime_put()
+   outside phy_mutex.
+
+Signed-off-by: Lymeeee <mr_xunyu@163.com>
+---
+ drivers/phy/qualcomm/phy-qcom-qmp-combo.c | 42 ++++++++++++++++++++----------
+ 1 file changed, 28 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+@@ -4260,15 +4260,10 @@ static int qmp_combo_usb_power_on(struct
+ 			PHY_INIT_COMPLETE_TIMEOUT);
+ 	if (ret) {
+ 		dev_err(qmp->dev, "phy initialization timed-out\n");
+-		goto err_disable_pipe_clk;
++		return ret;
+ 	}
+ 
+ 	return 0;
+-
+-err_disable_pipe_clk:
+-	clk_disable_unprepare(qmp->pipe_clk);
+-
+-	return ret;
+ }
+ 
+ static int qmp_combo_usb_power_off(struct phy *phy)
+@@ -4427,6 +4422,11 @@ static int __maybe_unused qmp_combo_runt
+ 		return 0;
+ 	}
+ 
++	if (READ_ONCE(qmp->dp_init_count)) {
++		dev_vdbg(dev, "DP PHY active, refusing runtime suspend\n");
++		return -EBUSY;
++	}
++
+ 	qmp_combo_enable_autonomous_mode(qmp);
+ 
+ 	clk_disable_unprepare(qmp->pipe_clk);
+@@ -4778,10 +4778,15 @@ static int qmp_combo_typec_switch_set(st
+ {
+ 	struct qmp_combo *qmp = typec_switch_get_drvdata(sw);
+ 	const struct qmp_phy_cfg *cfg = qmp->cfg;
++	int ret;
+ 
+ 	if (orientation == qmp->orientation || orientation == TYPEC_ORIENTATION_NONE)
+ 		return 0;
+ 
++	ret = pm_runtime_resume_and_get(qmp->dev);
++	if (ret)
++		return ret;
++
+ 	mutex_lock(&qmp->phy_mutex);
+ 	qmp->orientation = orientation;
+ 
+@@ -4798,6 +4803,8 @@ static int qmp_combo_typec_switch_set(st
+ 	}
+ 	mutex_unlock(&qmp->phy_mutex);
+ 
++	pm_runtime_put(qmp->dev);
++
+ 	return 0;
+ }
+ 
+@@ -4807,8 +4814,13 @@ static int qmp_combo_typec_mux_set(struc
+ 	const struct qmp_phy_cfg *cfg = qmp->cfg;
+ 	enum qmpphy_mode new_mode;
+ 	unsigned int svid;
++	int ret;
++
++	ret = pm_runtime_resume_and_get(qmp->dev);
++	if (ret)
++		return ret;
+ 
+-	guard(mutex)(&qmp->phy_mutex);
++	mutex_lock(&qmp->phy_mutex);
+ 
+ 	if (state->alt)
+ 		svid = state->alt->svid;
+@@ -4839,12 +4851,12 @@ static int qmp_combo_typec_mux_set(struc
+ 
+ 	if (new_mode == qmp->qmpphy_mode) {
+ 		dev_dbg(qmp->dev, "typec_mux_set: same qmpphy mode, bail out\n");
+-		return 0;
++		goto out_unlock;
+ 	}
+ 
+ 	if (qmp->qmpphy_mode != QMPPHY_MODE_USB3_ONLY && qmp->dp_powered_on) {
+ 		dev_dbg(qmp->dev, "typec_mux_set: DP PHY is still in use, delaying switch\n");
+-		return 0;
++		goto out_unlock;
+ 	}
+ 
+ 	dev_dbg(qmp->dev, "typec_mux_set: switching from qmpphy mode %d to %d\n",
+@@ -4881,6 +4893,10 @@ static int qmp_combo_typec_mux_set(struc
+ 		}
+ 	}
+ 
++out_unlock:
++	mutex_unlock(&qmp->phy_mutex);
++	pm_runtime_put(qmp->dev);
++
+ 	return 0;
+ }
+ 

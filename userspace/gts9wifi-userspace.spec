@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.127
+Version:        0.17.128
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -371,6 +371,12 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Tue Dec 08 2026 Lymeeee <mr_xunyu@163.com> - 0.17.128-1
+- Remove 88e8000.phy (QMP combo PHY) from 90-gts9wifi-usb-pm.rules so it
+  keeps upstream's pm_runtime_forbid() default, preventing post-resume
+  USB-C DP Alt Mode / dock insertion hard lockups while retaining
+  a600000.usb runtime PM.
+
 * Tue Dec 08 2026 Lymeeee <mr_xunyu@163.com> - 0.17.127-1
 - Provision the native WCN6855 Wi-Fi MAC from Samsung EFS (wifi/.mac.info,
   fallback wifi/.mac.cob) into /soc@0/pcie@1c00000/pcie@0/wifi@0

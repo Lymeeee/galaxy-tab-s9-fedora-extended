@@ -1,5 +1,6 @@
-# Enable runtime PM on the SM8550 primary DWC3 USB controller and its
-# QMP combo PHY so they drop their sleep-set DDR vote and usb3 GDSCs
-# when idle/suspended.
+# Enable runtime PM on the SM8550 primary DWC3 USB controller so it drops
+# its sleep-set DDR vote when idle/suspended.
+# Do NOT enable runtime PM on 88e8000.phy (QMP combo PHY): upstream leaves
+# it forbidden by default, and runtime-suspending it while DP Alt Mode is
+# initialized can cut clocks/GDSC underneath Type-C switch/mux MMIO writes.
 ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="a600000.usb", ATTR{power/control}="auto"
-ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="88e8000.phy", ATTR{power/control}="auto"
