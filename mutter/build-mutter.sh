@@ -18,7 +18,7 @@ dnf -y builddep /root/rpmbuild/SPECS/mutter.spec
 cp "$patch" /root/rpmbuild/SOURCES/
 spec=/root/rpmbuild/SPECS/mutter.spec
 sed -i '/^Patch:/a Patch99:       gts9wifi-mutter-edr.patch' "$spec"
-sed -i 's/^Release:.*/Release:       2%{?dist}.gts9wifi2/' "$spec"
+sed -i 's/^Release:.*/Release:       2%{?dist}.gts9wifi3/' "$spec"
 
 rpmbuild -bb --nocheck "$spec"
 
