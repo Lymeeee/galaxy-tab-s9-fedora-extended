@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.126
+Version:        0.17.127
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -371,6 +371,13 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Tue Dec 08 2026 Lymeeee <mr_xunyu@163.com> - 0.17.127-1
+- Provision the native WCN6855 Wi-Fi MAC from Samsung EFS (wifi/.mac.info,
+  fallback wifi/.mac.cob) into /soc@0/pcie@1c00000/pcie@0/wifi@0
+  local-mac-address (big-endian) in gts9wifi-bt-provision, cached in
+  /var/lib/gts9wifi/wifi-address, stopping ath11k from falling back to a
+  per-boot randomized 00:03:7f:12:xx:yy permaddr.
+
 * Tue Dec 08 2026 Lymeeee <mr_xunyu@163.com> - 0.17.126-1
 - Add patched mutter (built-in OLED EDR/HDR) component to gts9wifi-update
   (check-all, mutter, all, with versionlock 65-mutter.list) and display its
