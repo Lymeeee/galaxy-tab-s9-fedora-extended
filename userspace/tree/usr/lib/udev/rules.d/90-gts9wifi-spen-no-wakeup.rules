@@ -1,5 +1,5 @@
-# The S Pen power supply reports charge changes every few seconds while the
-# pen sits in its charging cradle.  power_supply_register() makes it a wakeup
-# source, so those reports would keep waking the tablet; keep the status
-# visible but stop it from aborting suspend.
-ACTION=="add", SUBSYSTEM=="power_supply", KERNEL=="gts9wifi-spen", ATTR{power/wakeup}="disabled"
+# The S Pen Wacom WEZ01 charger/cradle I2C device (10-0056) registers a wakeup
+# source that fires on pen removal / cradle charge updates and wakes the tablet
+# from suspend.  Disable wakeup on the I2C device itself (its power_supply child
+# gts9wifi-spen has no power/wakeup attribute).
+ACTION=="add|change|bind", SUBSYSTEM=="i2c", KERNEL=="10-0056", TEST=="power/wakeup", ATTR{power/wakeup}="disabled"
