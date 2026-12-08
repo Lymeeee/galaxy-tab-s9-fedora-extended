@@ -12,6 +12,11 @@ import sys
 import time
 
 from gi.repository import Gio, GLib
+try:
+    from gi.repository import GLibUnix
+    _unix_signal_add = GLibUnix.signal_add
+except ImportError:
+    _unix_signal_add = GLib.unix_signal_add
 
 STATE_DIR = os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'
 STATE_FILE = os.path.join(STATE_DIR, 'gts9wifi-charge-mode.state')
@@ -117,8 +122,8 @@ class ChargeMode:
             'PropertiesChanged', '/org/gnome/Mutter/DisplayConfig', None,
             Gio.DBusSignalFlags.NONE, self.on_display_changed)
         self.timeout = GLib.timeout_add(POLL_MS, self.tick)
-        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self.quit)
-        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self.quit)
+        _unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self.quit)
+        _unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self.quit)
 
     def call(self, bus, name, path, iface, method, args, timeout=1000):
         try:
