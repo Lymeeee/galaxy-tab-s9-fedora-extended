@@ -31,9 +31,17 @@ const RAW_HEIGHT = 2560;
 const DEFAULT_FOD_RECT = [700, 2250, 960, 2480];
 // 14.8 mm optical target on the 147.7 mm short side of the X710 panel.
 const SENSOR_DIAMETER_RATIO = 14.8 / 147.7;
-const RING_WIDTH = 3;
+const RING_WIDTH = 2.5;
 // A slightly padded hit zone keeps a near-miss from cancelling verification.
 const HIT_PADDING = 16;
+const BACKLIGHT_DIR = '/sys/class/backlight/ae94000.dsi.0';
+const NORMAL_MAX_NITS = 420;
+const DEFAULT_FOD_NITS = 750;
+// Cap dimmed background luminance well below 200 nit during HBM capture so
+// pressing the sensor never flashes the surrounding screen.
+const DIM_TARGET_MAX_NITS = 140;
+const DIM_ALPHA_MIN = 0.60;
+const DIM_ALPHA_MAX = 0.92;
 // GNOME 50 removed the X11-only input-region chrome option; non-reactive
 // actors stay input-transparent without it.
 function topChromeOptions(trackFullscreen) {
@@ -61,6 +69,79 @@ function readText(path) {
     } catch {
         return '';
     }
+}
+
+function readInt(path, fallback) {
+    const parsed = Number.parseInt(readText(path).trim(), 10);
+    return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function fodNitsFromDbv(dbv) {
+    if (!Number.isFinite(dbv) || dbv < 1282)
+        return DEFAULT_FOD_NITS;
+    if (dbv <= 1623)
+        return 420 + ((dbv - 1282) * (634 - 420)) / (1623 - 1282);
+    return 634 + ((Math.min(dbv, 2047) - 1623) * (900 - 634)) / (2047 - 1623);
+}
+
+// Compute the gamma-corrected black overlay alpha needed to keep the non-FOD
+// screen area at min(userNits, DIM_TARGET_MAX_NITS) while the panel is in HBM.
+function computeHbmDimAlpha() {
+    const raw = readInt(`${BACKLIGHT_DIR}/brightness`, 1024);
+    const maxRaw = Math.max(1, readInt(`${BACKLIGHT_DIR}/max_brightness`, 2047));
+    const frac = Math.max(0, Math.min(1, raw / maxRaw));
+    const userNits = Math.max(2, NORMAL_MAX_NITS * Math.pow(frac, 1.7));
+    const fodNits = fodNitsFromDbv(readInt(`${BACKLIGHT_DIR}/fod_brightness`, 1808));
+    const targetNits = Math.min(userNits, DIM_TARGET_MAX_NITS);
+    const linearRatio = Math.max(0.004, Math.min(0.25, targetNits / fodNits));
+    const alpha = 1 - Math.pow(linearRatio, 1 / 2.2);
+    return Math.max(DIM_ALPHA_MIN, Math.min(DIM_ALPHA_MAX, alpha));
+}
+
+function drawFingerprintGlyph(cr, cx, cy, scale) {
+    cr.save();
+    cr.translate(cx, cy);
+    cr.setLineCap(cairo.LineCap.ROUND);
+    cr.setLineWidth(Math.max(2, scale * 0.11));
+    cr.setSourceRGBA(1, 1, 1, 0.92);
+
+    // Outer ridge arcs (classic One UI minimalist fingerprint ridges).
+    cr.newPath();
+    cr.arc(0, scale * 0.08, scale * 0.95, -Math.PI * 0.84, -Math.PI * 0.16);
+    cr.stroke();
+
+    cr.newPath();
+    cr.arc(0, scale * 0.12, scale * 0.72, -Math.PI * 0.92, -Math.PI * 0.08);
+    cr.stroke();
+
+    cr.newPath();
+    cr.arc(0, scale * 0.14, scale * 0.72, Math.PI * 0.14, Math.PI * 0.44);
+    cr.stroke();
+
+    cr.newPath();
+    cr.arc(0, scale * 0.14, scale * 0.72, Math.PI * 0.58, Math.PI * 0.86);
+    cr.stroke();
+
+    // Middle ridge loop.
+    cr.newPath();
+    cr.arc(0, scale * 0.16, scale * 0.48, -Math.PI * 0.95, Math.PI * 0.30);
+    cr.stroke();
+
+    cr.newPath();
+    cr.arc(0, scale * 0.16, scale * 0.48, Math.PI * 0.52, Math.PI * 0.88);
+    cr.stroke();
+
+    // Inner core ridge.
+    cr.newPath();
+    cr.arc(0, scale * 0.18, scale * 0.24, -Math.PI * 0.95, Math.PI * 0.42);
+    cr.stroke();
+
+    cr.newPath();
+    cr.moveTo(0, scale * 0.16);
+    cr.lineTo(0, scale * 0.54);
+    cr.stroke();
+
+    cr.restore();
 }
 
 function parseActiveLease(contents, now) {
@@ -373,18 +454,52 @@ export class FingerprintOverlay {
         const cr = area.get_context();
         const [width, height] = area.get_surface_size();
         cr.setOperator(cairo.Operator.SOURCE);
-        cr.setSourceRGBA(0, 0, 0, 0);
-        cr.paint();
-        if (this._active) {
+        if (this._active && this._pressed) {
             const {cx, cy, radius} = sensorGeometry(
                 this._rect, this._transform, width, height);
+            const dimAlpha = computeHbmDimAlpha();
+
+            // 1. Dim the surrounding screen so HBM never flashes the user.
+            cr.setSourceRGBA(0, 0, 0, dimAlpha);
+            cr.paint();
+
+            // 2. Soft One UI-style cool glow halo outside the optical aperture.
+            cr.setOperator(cairo.Operator.OVER);
+            const halo = new cairo.RadialGradient(
+                cx, cy, radius * 0.96, cx, cy, radius * 1.55);
+            halo.addColorStopRGBA(0.0, 0.78, 0.93, 1.0, 0.52);
+            halo.addColorStopRGBA(0.45, 0.65, 0.86, 1.0, 0.18);
+            halo.addColorStopRGBA(1.0, 0.65, 0.86, 1.0, 0.0);
+            cr.setSource(halo);
+            cr.arc(cx, cy, radius * 1.55, 0, 2 * Math.PI);
+            cr.fill();
+
+            // 3. Undimmed pure white illumination circle over the EL721 sensor.
+            cr.setOperator(cairo.Operator.SOURCE);
             cr.setSourceRGBA(1, 1, 1, 1);
-            cr.setLineWidth(RING_WIDTH);
             cr.arc(cx, cy, radius, 0, 2 * Math.PI);
-            if (this._pressed)
+            cr.fill();
+        } else {
+            cr.setSourceRGBA(0, 0, 0, 0);
+            cr.paint();
+            if (this._active) {
+                const {cx, cy, radius} = sensorGeometry(
+                    this._rect, this._transform, width, height);
+
+                // Subtle dark translucent badge so the target stays legible on
+                // both light and dark wallpapers without dimming the screen.
+                cr.setOperator(cairo.Operator.OVER);
+                cr.setSourceRGBA(0.05, 0.06, 0.08, 0.58);
+                cr.arc(cx, cy, radius * 1.08, 0, 2 * Math.PI);
                 cr.fill();
-            else
+
+                cr.setSourceRGBA(1, 1, 1, 0.36);
+                cr.setLineWidth(RING_WIDTH);
+                cr.arc(cx, cy, radius * 1.04, 0, 2 * Math.PI);
                 cr.stroke();
+
+                drawFingerprintGlyph(cr, cx, cy, radius * 0.56);
+            }
         }
         cr.$dispose();
     }

@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.123
+Version:        0.17.124
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -366,6 +366,12 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Tue Dec 08 2026 Lymeeee <mr_xunyu@163.com> - 0.17.124-1
+- Redesign fingerprintOverlay.js in One UI style: idle translucent dark badge
+  with centered fingerprint glyph; on press, apply a gamma-corrected dynamic
+  black dim layer (capping background luminance <= 140 nit during HBM) plus a
+  soft cool halo around the undimmed pure-white optical sensor aperture.
+
 * Tue Dec 08 2026 Lymeeee <mr_xunyu@163.com> - 0.17.123-1
 - Remove 90-gts9wifi-spen-no-wakeup.rules: the wacom-wez01 kernel driver
   already disables wakeup on its pen power_supply child and masks the S Pen
