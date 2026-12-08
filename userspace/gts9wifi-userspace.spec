@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.132
+Version:        0.17.133
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -136,6 +136,15 @@ if [ -x %{_libexecdir}/gts9wifi-android-mounts ]; then
 fi
 systemctl enable --now gts9wifi-charge-guard.timer >/dev/null 2>&1 || :
 systemctl --global enable gts9wifi-charge-mode.service >/dev/null 2>&1 || :
+# Always enable the convertible power-key handler (short press locks/blanks,
+# long press opens the power menu) and ensure CHASSIS="convertible" so
+# gsd-media-keys does not suspend on key-down.
+if grep -q '^CHASSIS=' /etc/machine-info 2>/dev/null; then
+    sed -i 's/^CHASSIS=.*/CHASSIS="convertible"/' /etc/machine-info
+else
+    printf 'CHASSIS="convertible"\n' >> /etc/machine-info
+fi
+systemctl --global enable gts9wifi-power-key.service >/dev/null 2>&1 || :
 systemctl enable gts9wifi-speaker-protection.service >/dev/null 2>&1 || :
 systemctl enable gts9wifi-keyboard-fw.service >/dev/null 2>&1 || :
 systemctl enable --now gts9wifi-spen-remote.service >/dev/null 2>&1 || :
@@ -220,6 +229,7 @@ systemctl daemon-reload >/dev/null 2>&1 || :
 if [ "$1" = 0 ]; then
     systemctl disable --now gts9wifi-charge-guard.timer >/dev/null 2>&1 || :
     systemctl --global disable gts9wifi-charge-mode.service >/dev/null 2>&1 || :
+    systemctl --global disable gts9wifi-power-key.service >/dev/null 2>&1 || :
     systemctl disable gts9wifi-keyboard-fw.service >/dev/null 2>&1 || :
     systemctl disable --now gts9wifi-spen-remote.service >/dev/null 2>&1 || :
     systemctl disable --now gts9wifi-nologs.service >/dev/null 2>&1 || :
@@ -282,7 +292,6 @@ fi
 %{_libexecdir}/gts9wifi-zh-translations
 %{_libexecdir}/gts9wifi-ime
 %{_libexecdir}/gts9wifi-power-key
-%{_libexecdir}/gts9wifi-powerkey-mode
 %{_libexecdir}/gts9wifi-speaker-routing
 %{_libexecdir}/gts9wifi-speaker-protection
 %{_libexecdir}/gts9wifi-sd-uuid-fix
@@ -372,6 +381,12 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Tue Dec 08 2026 Lymeeee <mr_xunyu@163.com> - 0.17.133-1
+- Make the convertible power-key handler (gts9wifi-power-key.service +
+  CHASSIS="convertible") always enabled in %post, drop the legacy
+  /etc/gts9wifi/power-key-enabled gate and gts9wifi-powerkey-mode helper,
+  and remove the "更好的电源键" switch from gts9wifi-settings.
+
 * Tue Dec 08 2026 Lymeeee <mr_xunyu@163.com> - 0.17.132-1
 - Raise optical FOD HBM brightness to 900 nit (WRDISBV 2047) via
   72-gts9wifi-panel-hbm-perms.rules udev rule and render the white FOD

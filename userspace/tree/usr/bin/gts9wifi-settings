@@ -27,7 +27,6 @@ ZH_TRANSLATIONS = '/usr/libexec/gts9wifi-zh-translations'
 OFFICE = '/usr/libexec/gts9wifi-office'
 LIBREPODS = '/usr/libexec/gts9wifi-librepods'
 WIDEVINE = '/usr/libexec/gts9wifi-widevine'
-POWERKEY = '/usr/libexec/gts9wifi-powerkey-mode'
 SPEN_BUTTON = '/usr/libexec/gts9wifi-spen-button'
 SPEN_BUTTON_CONF = '/etc/gts9wifi/spen-button'
 LOGGING = '/usr/libexec/gts9wifi-logging'
@@ -505,16 +504,6 @@ class Settings(Adw.Application):
         protection.add(self.protect_row)
         page.add(protection)
 
-        powerkey = Adw.PreferencesGroup(title='电源键')
-        self.powerkey_row = Adw.SwitchRow(
-            title='更好的电源键',
-            subtitle='短按锁定并休眠，长按打开电源菜单'
-                     '设定CHASSIS=convertible，需要注销重新登录后生效',
-            active=os.path.exists('/etc/gts9wifi/power-key-enabled'))
-        self.powerkey_row.connect('notify::active', self.powerkey_toggled)
-        powerkey.add(self.powerkey_row)
-        page.add(powerkey)
-
         locale = Adw.PreferencesGroup(title='语言')
         self.action_row(locale, '简体中文',
             '安装zh_CN语言包，设置系统语言和 GNOME 区域，并重装缺少中文'
@@ -550,55 +539,6 @@ class Settings(Adw.Application):
         except OSError:
             return False
         return '# BEGIN gts9wifi-protect' in conf and os.path.exists('/etc/dnf/vars/releasever')
-
-    def powerkey_toggled(self, row, _pspec):
-        if getattr(self, '_powerkey_busy', False):
-            return
-        enable = row.get_active()
-        self._powerkey_busy = True
-        row.set_sensitive(False)
-
-        def worker():
-            ok = True
-            if enable:
-                result = run(['pkexec', POWERKEY, 'on'], timeout=30)
-                ok = result is not None and result.returncode == 0
-                if ok:
-                    run(['systemctl', '--user', 'daemon-reload'], timeout=20)
-                    result = run(['systemctl', '--user', 'enable', '--now',
-                                  'gts9wifi-power-key.service'], timeout=30)
-                    ok = result is not None and result.returncode == 0
-                if ok:
-                    run(['gsettings', 'set', 'org.gnome.settings-daemon.plugins.power',
-                         'power-button-action', 'nothing'], timeout=10)
-                    run(['systemctl', '--user', 'restart',
-                         'org.gnome.SettingsDaemon.MediaKeys.service'], timeout=20)
-            else:
-                run(['systemctl', '--user', 'disable', '--now',
-                     'gts9wifi-power-key.service'], timeout=30)
-                run(['gsettings', 'set', 'org.gnome.settings-daemon.plugins.power',
-                     'power-button-action', 'suspend'], timeout=10)
-                result = run(['pkexec', POWERKEY, 'off'], timeout=30)
-                ok = result is not None and result.returncode == 0
-                run(['systemctl', '--user', 'restart',
-                     'org.gnome.SettingsDaemon.MediaKeys.service'], timeout=20)
-            GLib.idle_add(finish, ok)
-
-        def finish(ok):
-            row.set_sensitive(True)
-            if ok and enable:
-                self._powerkey_busy = False
-                self.alert('请注销后重新登录', '电源键才会按预期工作。')
-            elif not ok:
-                row.set_active(os.path.exists('/etc/gts9wifi/power-key-enabled'))
-                self._powerkey_busy = False
-                self.alert('电源键模式设置失败',
-                    '无法切换模式；请检查 polkit 提示或用户服务。')
-            else:
-                self._powerkey_busy = False
-            return False
-
-        threading.Thread(target=worker, daemon=True).start()
 
     def _ensure_user_speaker_eq_override(self, path):
         if not os.path.exists(path):
