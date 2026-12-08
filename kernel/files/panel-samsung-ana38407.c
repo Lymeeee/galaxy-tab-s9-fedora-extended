@@ -98,6 +98,22 @@ static const u16 ana38407_normal_dbv[ANA38407_BL_LEVELS] = {
 #define ANA38407_FOD_WATCHDOG_MS	15000
 #define ANA38407_FOD_SETTLE_MS		35
 
+/*
+ * HDR / outdoor HBM luminance range (0x53 0xe0).  Samsung's HBM table places
+ * 634 cd/m2 at WRDISBV 1623 and 900 cd/m2 at WRDISBV 2047; extrapolating at
+ * the same slope gives 1282 at the 420 cd/m2 Normal/HBM handoff.
+ * HBM is lease-based: userspace must renew within ANA38407_HBM_WATCHDOG_MS
+ * or the panel drops back to Normal mode automatically.
+ */
+#define ANA38407_NORMAL_MAX_NITS	420
+#define ANA38407_HBM_MIN_NITS		421
+#define ANA38407_HBM_MID_NITS		634
+#define ANA38407_HBM_MAX_NITS		900
+#define ANA38407_HBM_MIN_DBV		1282
+#define ANA38407_HBM_MID_DBV		1623
+#define ANA38407_HBM_MAX_DBV		2047
+#define ANA38407_HBM_WATCHDOG_MS	60000
+
 /* Revision D; the downstream driver knows field ids 0x800003/0x800004. */
 static const u8 ana38407_expected_id[3] = { 0x80, 0x00, 0x04 };
 
@@ -124,7 +140,10 @@ struct ana38407 {
 	/* Serializes panel lifetime, normal brightness and optical FOD state. */
 	struct mutex lock;
 	struct delayed_work fod_watchdog;
+	struct delayed_work hbm_watchdog;
 	u16 user_brightness;
+	u16 hbm_nits;
+	u16 hbm_max_nits;
 	bool prepared;
 	bool enabled;
 	bool fod_mode;
@@ -341,6 +360,92 @@ static void ana38407_fod_watchdog_work(struct work_struct *work)
 	if (ret)
 		dev_warn(&ctx->dsi->dev,
 			 "failed to leave fingerprint display mode: %d\n", ret);
+}
+
+static u16 ana38407_hbm_dbv_from_nits(u16 nits)
+{
+	if (nits <= ANA38407_NORMAL_MAX_NITS)
+		return ANA38407_HBM_MIN_DBV;
+	if (nits >= ANA38407_HBM_MAX_NITS)
+		return ANA38407_HBM_MAX_DBV;
+	if (nits <= ANA38407_HBM_MID_NITS)
+		return ANA38407_HBM_MIN_DBV +
+		       DIV_ROUND_CLOSEST((u32)(nits - ANA38407_NORMAL_MAX_NITS) *
+					 (ANA38407_HBM_MID_DBV - ANA38407_HBM_MIN_DBV),
+					 ANA38407_HBM_MID_NITS - ANA38407_NORMAL_MAX_NITS);
+
+	return ANA38407_HBM_MID_DBV +
+	       DIV_ROUND_CLOSEST((u32)(nits - ANA38407_HBM_MID_NITS) *
+				 (ANA38407_HBM_MAX_DBV - ANA38407_HBM_MID_DBV),
+				 ANA38407_HBM_MAX_NITS - ANA38407_HBM_MID_NITS);
+}
+
+static int ana38407_write_hbm_locked(struct ana38407 *ctx, u16 nits)
+{
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	unsigned long mode_flags = ctx->dsi->mode_flags;
+	bool dark = ana38407_is_dark(ctx);
+	u16 dbv;
+	u8 dbv_hi, dbv_lo;
+
+	if (nits && dark)
+		return -EBUSY;
+
+	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
+	if (nits) {
+		dbv = ana38407_hbm_dbv_from_nits(nits);
+		dbv_hi = dbv >> 8;
+		dbv_lo = dbv & 0xff;
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x53, 0xe0);
+		mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0x51,
+						 dbv_hi, dbv_lo);
+	} else {
+		dbv = dark ? 0 : ctx->user_brightness;
+		dbv_hi = dbv >> 8;
+		dbv_lo = dbv & 0xff;
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x53, 0x28);
+		mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0x51,
+						 dbv_hi, dbv_lo);
+	}
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
+	ctx->dsi->mode_flags = mode_flags;
+
+	return dsi_ctx.accum_err;
+}
+
+static int ana38407_hbm_cleanup_locked(struct ana38407 *ctx)
+{
+	int ret = 0;
+
+	cancel_delayed_work(&ctx->hbm_watchdog);
+	if (ctx->hbm_nits) {
+		if (ctx->prepared && !ctx->fod_mode)
+			ret = ana38407_write_hbm_locked(ctx, 0);
+		ctx->hbm_nits = 0;
+	}
+
+	return ret;
+}
+
+static void ana38407_hbm_watchdog_work(struct work_struct *work)
+{
+	struct ana38407 *ctx = container_of(to_delayed_work(work),
+						  struct ana38407,
+						  hbm_watchdog);
+	int ret = 0;
+
+	mutex_lock(&ctx->lock);
+	if (ctx->hbm_nits) {
+		if (ctx->prepared && ctx->enabled && !ctx->fod_mode)
+			ret = ana38407_write_hbm_locked(ctx, 0);
+		ctx->hbm_nits = 0;
+	}
+	mutex_unlock(&ctx->lock);
+
+	if (ret)
+		dev_warn(&ctx->dsi->dev,
+			 "failed to leave HBM on watchdog expiry: %d\n", ret);
 }
 
 /*
@@ -577,6 +682,10 @@ static int ana38407_disable(struct drm_panel *panel)
 		goto out_unlock;
 
 	cleanup_ret = ana38407_fod_cleanup_locked(ctx);
+	if (!cleanup_ret)
+		cleanup_ret = ana38407_hbm_cleanup_locked(ctx);
+	else
+		ana38407_hbm_cleanup_locked(ctx);
 	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 20);
@@ -586,6 +695,7 @@ static int ana38407_disable(struct drm_panel *panel)
 out_unlock:
 	mutex_unlock(&ctx->lock);
 	cancel_delayed_work_sync(&ctx->fod_watchdog);
+	cancel_delayed_work_sync(&ctx->hbm_watchdog);
 
 	return ret ?: cleanup_ret;
 }
@@ -708,6 +818,7 @@ static int ana38407_get_modes(struct drm_panel *panel,
 
 	connector->display_info.width_mm = 236;
 	connector->display_info.height_mm = 148;
+	connector->display_info.bpc = 8;
 
 	return count;
 }
@@ -745,9 +856,12 @@ static int ana38407_bl_update(struct backlight_device *bl)
 
 	mutex_lock(&ctx->lock);
 	/* Keep the user's brightness for the next open/unblank, but emit black now. */
-	if (!dark)
+	if (dark) {
+		ana38407_hbm_cleanup_locked(ctx);
+	} else {
 		ctx->user_brightness = dbv;
-	if (ctx->prepared && !ctx->fod_mode)
+	}
+	if (ctx->prepared && !ctx->fod_mode && !ctx->hbm_nits)
 		ret = ana38407_write_brightness_locked(ctx, dark ? 0 : dbv);
 	mutex_unlock(&ctx->lock);
 
@@ -810,6 +924,10 @@ static ssize_t fod_mode_store(struct device *dev,
 	}
 
 	if (enable) {
+		if (ctx->hbm_nits) {
+			cancel_delayed_work(&ctx->hbm_watchdog);
+			ctx->hbm_nits = 0;
+		}
 		ret = ana38407_write_fod_locked(ctx, true);
 		if (ret) {
 			/* A failed sequence may have raised HBM; restore normal mode. */
@@ -912,11 +1030,129 @@ static ssize_t cell_id_show(struct device *dev,
 	return ret;
 }
 
+static ssize_t hbm_nits_show(struct device *dev,
+			     struct device_attribute *attr, char *buf)
+{
+	struct ana38407 *ctx = ana38407_from_bl_dev(dev);
+	u16 nits;
+
+	mutex_lock(&ctx->lock);
+	nits = ctx->hbm_nits;
+	mutex_unlock(&ctx->lock);
+
+	return sysfs_emit(buf, "%u\n", nits);
+}
+
+static ssize_t hbm_nits_store(struct device *dev,
+			      struct device_attribute *attr,
+			      const char *buf, size_t count)
+{
+	struct ana38407 *ctx = ana38407_from_bl_dev(dev);
+	unsigned int req;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &req);
+	if (ret)
+		return ret;
+	if (req != 0 &&
+	    (req < ANA38407_HBM_MIN_NITS || req > ANA38407_HBM_MAX_NITS))
+		return -EINVAL;
+
+	mutex_lock(&ctx->lock);
+	if (!ctx->prepared || !ctx->enabled) {
+		ret = -EPIPE;
+		goto out_unlock;
+	}
+	if (ctx->fod_mode) {
+		ret = -EBUSY;
+		goto out_unlock;
+	}
+
+	if (req == 0) {
+		ret = ana38407_hbm_cleanup_locked(ctx);
+		goto out_unlock;
+	}
+
+	if (ctx->hbm_max_nits < ANA38407_HBM_MIN_NITS) {
+		ana38407_hbm_cleanup_locked(ctx);
+		ret = -EBUSY;
+		goto out_unlock;
+	}
+
+	req = min_t(unsigned int, req, ctx->hbm_max_nits);
+	if (ctx->hbm_nits != req) {
+		ret = ana38407_write_hbm_locked(ctx, req);
+		if (ret) {
+			ana38407_write_hbm_locked(ctx, 0);
+			ctx->hbm_nits = 0;
+			cancel_delayed_work(&ctx->hbm_watchdog);
+			goto out_unlock;
+		}
+		ctx->hbm_nits = req;
+	}
+	mod_delayed_work(system_wq, &ctx->hbm_watchdog,
+			 msecs_to_jiffies(ANA38407_HBM_WATCHDOG_MS));
+	ret = 0;
+
+out_unlock:
+	mutex_unlock(&ctx->lock);
+	return ret ? ret : count;
+}
+
+static ssize_t hbm_max_nits_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct ana38407 *ctx = ana38407_from_bl_dev(dev);
+	u16 max_nits;
+
+	mutex_lock(&ctx->lock);
+	max_nits = ctx->hbm_max_nits;
+	mutex_unlock(&ctx->lock);
+
+	return sysfs_emit(buf, "%u\n", max_nits);
+}
+
+static ssize_t hbm_max_nits_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct ana38407 *ctx = ana38407_from_bl_dev(dev);
+	unsigned int ceiling;
+	int ret = 0;
+
+	ret = kstrtouint(buf, 0, &ceiling);
+	if (ret)
+		return ret;
+	if (ceiling != 0 &&
+	    (ceiling < ANA38407_HBM_MIN_NITS || ceiling > ANA38407_HBM_MAX_NITS))
+		return -EINVAL;
+
+	mutex_lock(&ctx->lock);
+	ctx->hbm_max_nits = ceiling;
+	if (ctx->hbm_nits > ceiling) {
+		if (ceiling < ANA38407_HBM_MIN_NITS) {
+			ret = ana38407_hbm_cleanup_locked(ctx);
+		} else if (ctx->prepared && ctx->enabled && !ctx->fod_mode) {
+			ret = ana38407_write_hbm_locked(ctx, ceiling);
+			if (!ret)
+				ctx->hbm_nits = ceiling;
+		} else {
+			ctx->hbm_nits = 0;
+			cancel_delayed_work(&ctx->hbm_watchdog);
+		}
+	}
+	mutex_unlock(&ctx->lock);
+
+	return ret ? ret : count;
+}
+
 static DEVICE_ATTR_RW(fod_mode);
 static DEVICE_ATTR_RW(fod_circle);
 static DEVICE_ATTR_RO(fod_ready);
 static DEVICE_ATTR_RO(fod_brightness);
 static DEVICE_ATTR_RO(cell_id);
+static DEVICE_ATTR_RW(hbm_nits);
+static DEVICE_ATTR_RW(hbm_max_nits);
 
 static struct attribute *ana38407_bl_attrs[] = {
 	&dev_attr_fod_mode.attr,
@@ -924,6 +1160,8 @@ static struct attribute *ana38407_bl_attrs[] = {
 	&dev_attr_fod_ready.attr,
 	&dev_attr_fod_brightness.attr,
 	&dev_attr_cell_id.attr,
+	&dev_attr_hbm_nits.attr,
+	&dev_attr_hbm_max_nits.attr,
 	NULL,
 };
 
@@ -1011,6 +1249,8 @@ static void ana38407_cover_work(struct work_struct *work)
 	if (READ_ONCE(ctx->cover_closed)) {
 		if (ctx->fod_circle || ctx->fod_mode)
 			ana38407_fod_cleanup_locked(ctx);
+		if (ctx->hbm_nits)
+			ana38407_hbm_cleanup_locked(ctx);
 		if (ctx->prepared)
 			ana38407_write_brightness_locked(ctx, 0);
 	}
@@ -1120,7 +1360,9 @@ static int ana38407_probe(struct mipi_dsi_device *dsi)
 	mipi_dsi_set_drvdata(dsi, ctx);
 	mutex_init(&ctx->lock);
 	INIT_DELAYED_WORK(&ctx->fod_watchdog, ana38407_fod_watchdog_work);
+	INIT_DELAYED_WORK(&ctx->hbm_watchdog, ana38407_hbm_watchdog_work);
 	ctx->user_brightness = ana38407_normal_dbv[ANA38407_BL_LEVELS - 1];
+	ctx->hbm_max_nits = ANA38407_HBM_MAX_NITS;
 
 	dsi->lanes = 4;
 	dsi->format = MIPI_DSI_FMT_RGB888;
@@ -1178,9 +1420,12 @@ static void ana38407_remove(struct mipi_dsi_device *dsi)
 	sysfs_remove_group(&ctx->panel.backlight->dev.kobj,
 			   &ana38407_bl_attr_group);
 	cancel_delayed_work_sync(&ctx->fod_watchdog);
+	cancel_delayed_work_sync(&ctx->hbm_watchdog);
 	mutex_lock(&ctx->lock);
-	if (ctx->prepared)
+	if (ctx->prepared) {
 		ana38407_fod_cleanup_locked(ctx);
+		ana38407_hbm_cleanup_locked(ctx);
+	}
 	mutex_unlock(&ctx->lock);
 
 	ret = mipi_dsi_detach(dsi);
