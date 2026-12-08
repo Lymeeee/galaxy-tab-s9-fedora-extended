@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.121
+Version:        0.17.122
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -306,6 +306,8 @@ fi
 %{_prefix}/lib/modules-load.d/90-gts9wifi-rtc.conf
 %dir %{_unitdir}/gts9wifi-adsp-boot.service.d
 %{_unitdir}/gts9wifi-adsp-boot.service.d/10-gts9wifi-no-delay.conf
+%dir %{_unitdir}/iio-sensor-proxy.service.d
+%{_unitdir}/iio-sensor-proxy.service.d/10-gts9wifi-ordering.conf
 %dir %{_unitdir}/gts9wifi-panel-coldboot-recover.service.d
 %{_unitdir}/gts9wifi-panel-coldboot-recover.service.d/10-gts9wifi-fast-path.conf
 %{_udevrulesdir}/72-gts9wifi-charger-perms.rules
@@ -360,6 +362,14 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Tue Dec 08 2026 Lymeeee <mr_xunyu@163.com> - 0.17.122-1
+- Fix 90-gts9wifi-spen-no-wakeup.rules to disable power/wakeup on the actual
+  Wacom WEZ01 I2C device (10-0056) instead of its power_supply child
+  gts9wifi-spen (which has no power/wakeup), preventing S Pen removal from
+  waking the tablet and eliminating the udev error at boot.
+- Add iio-sensor-proxy.service.d/10-gts9wifi-ordering.conf to order after
+  hexagonrpcd-adsp-sensorspd.service and accept SIGKILL as clean exit.
+
 * Tue Dec 08 2026 Lymeeee <mr_xunyu@163.com> - 0.17.121-1
 - Add gts9wifi-adsp-boot.service.d/10-gts9wifi-no-delay.conf to drop the
   25s ExecStartPre sleep so ADSP boots immediately after panel cold-boot
