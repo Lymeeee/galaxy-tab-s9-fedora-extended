@@ -1,309 +1,45 @@
-# Known Issues
+# 已知问题与修复记录
 
-The port's live issue register. Numbers are the original report ids and stay
-stable — other pages and build scripts reference them — so they are never
-reused, and a retired number is simply absent rather than reassigned
-(that is why there is no 8 or 12).
-
-| # | Issue | Status |
-|---|---|---|
-| 1 | Battery percentage capped at 96 % | fixed — the charger's float voltage was never programmed, so the pack charged 60 mV short |
-| 2 | No palm rejection (S Pen) | fixed — pen proximity now suppresses touchscreen input |
-| 3 | Bluetooth lag under 2.4 GHz Wi-Fi | fixed — Samsung NVM/rampatch substituted for the generic ones |
-| 4 | Rear camera (13 MP HI1337 + DW9808 lens) | works — manual focus only; a fixed focus of 384 ships |
-| 4b | Front camera (12 MP HI1337) | works |
-| 5 | No rotation sensor | works — needed a patched `iio-sensor-proxy` |
-| 7 | Weak 5 GHz Wi-Fi RX | fixed — board-data (BDF) substitution, ~47 dB improvement |
-| 9 | Discord/Roblox unreachable (DPI) | fixed — kernel rebuilt with `nfqueue` |
-| 10 | Front camera did not probe | fixed — wrong I2C address in the DTS |
-| 11 | libcamera had no sensor helper, so max gain | fixed — helper added, AGC runs |
-| 13 | Charging bypass on 25 W+ chargers | planned — needs a `gnome-control-center` patch |
-| 14 | Double tap to turn on the screen | fixed — with a GNOME extension UI |
-| 15 | Under-display fingerprint sensor (EgisTec EL721) | in progress — blocked at the TEE's `KEYMASTER_NOT_CONFIGURED` |
-| 16 | Hardware video decode (iris / VPU 3.0) | fixed — the VPU decodes; application support is partial |
-| 17 | Speaker volume capped (~−19 dB) | fixed — Cirrus speaker-protection DSP firmware now loads |
-| 18 | `/`, `/etc`, `/usr` owned by the image build user | fixed — this had silently disabled *every* `tmpfiles.d` entry |
-| 19 | Kernel log flooded by ADSP handover messages | fixed — the repeat is logged at debug level now |
-| 20 | Wi-Fi dead on the 7.2.1–7.2.6 stable kernels | open — pinned to 7.2.0 |
-
-Also outstanding, not in the numbered register:
-
-- the S Pen tilt sensor;
-- the Android `/vendor` (`super`) partition is not mounted — needs a
-  `make-dynpart-mappings` equivalent (see below);
-- SELinux boots permissive until the first-boot relabel and the userspace
-  package install, then runs enforcing;
-- file capabilities are lost when the rootfs is packed (see below);
-- the VPU encoder node `/dev/video18` is untested;
-- early-boot timestamps read 1970 — the RTC has no valid time before NTP;
-- `gts9wifi-adsp-boot.service` ships disabled: starting the ADSP late can hang
-  or reset the SoC, and it needs root-causing;
-- the patched userspace is built from source at image build time rather than
-  shipped from a Fedora repository — `hexagonrpcd` (two patches),
-  `iio-sensor-proxy` with libssc, and `libssc`/`pd-mapper` (not in Fedora at
-  all); a COPR is the obvious home;
-- the GNOME extension ships as a plain directory — GNOME Shell does not rescan
-  extension directories at runtime, so it needs proper packaging;
-- browsers and VLC still decode in software: the VPU has no VA-API driver. Two
-  routes: a VA-API driver over the stateful M2M node (the surviving
-  VA-API-over-V4L2 projects are ~5,000–6,000 lines of C for three codecs, but
-  both target the stateless API), or a Chromium build with
-  `use_v4l2_codec=true` (an unofficial build path, unsupported by Google).
+本文记录当前 SM-X710（`gts9wifi`，Fedora 44 / GNOME 50 / 内核 `7.3.6-gts9wifi`）上仍存在的限制，以及历史上已经解决的主要硬件/系统问题。
 
 ---
 
-## Open issues in detail
+## 当前限制与已知问题
 
-### 13 — Charging bypass on 25 W+ chargers
+### 1. 屏下光学指纹（EgisTec EL721）— 仅限能用
+- 通过定制 `libfprint` 驱动 + `gts9wifi-fingerprint` 安全启动服务 + GNOME Shell 扩展遮罩已能完成录入和验证，但识别率和手感相比安卓原厂仍有明显差距。
+- **依赖每台机器独有的原厂校准文件** `egoptbds.dat`（原安卓 `/data/vendor/biometrics/meta/egoptbds.dat`）。如果在清空安卓前没有备份/自动迁移该文件，传感器将无法正常录入。
 
-Running the tablet from the adapter instead of the battery pack, with a toggle
-in *GNOME Settings → Power*.
+### 2. 暂不计划修复的硬件
+- **后置闪光灯**：未适配，暂无计划。
+- **NPU（Hexagon HTP）**：无实用桌面生态需求，暂不适配。
+- **关机充电**：未做关机充电界面，关机状态下插入充电器会直接开机；息屏时若黑屏属于防烧屏保护，按电源键即可唤醒。
 
-The hardware and stock support are confirmed: `battery,ovp_bypass_mode` plus two
-register writes, and the kernel already has a `Bypass` charge type. What is
-missing is purely userspace — **neither UPower 1.91.4 nor GNOME 50.4 exposes a
-bypass control**, so this needs a small patch to `specs/gnome-control-center`.
-The correct place for such a control is the standard `charge_types` sysfs API
-rather than a device-private knob.
+### 3. 首次刷入引导包后需多重启一次
+- 刷入新的内核引导包（boot bundle）后，首次启动时系统会自动从原厂 EFS 提取本机原生 **蓝牙 MAC** 和 **Wi-Fi MAC** 并写入 DTB，因此需要再重启一次才能生效。
 
-### 15 — Under-display fingerprint sensor (EgisTec EL721)
+### 4. `/vendor`（安卓 `super` 分区）默认不挂载
+- 本系统不依赖挂载安卓的 `/vendor` 分区，所有必需固件均独立存放在 Linux 根文件系统的 `/lib/firmware` 中。
 
-The Linux half and the whole secure processor are up on the tablet:
+### 5. SELinux 首次启动自动 relabel
+- 根文件系统在无 SELinux 环境下打包，首次开机时会自动以 permissive 模式完成全盘 relabel 并重启一次；此后所有正常启动均运行在 **enforcing** 模式。
 
-- the ported EL721 driver, exposing `/dev/esfp0` with the 3.3 V rail published
-  and `gpio155` driven;
-- the K250A secure element (`snvm`) live as `/dev/k250a`;
-- the signed `dualfp` trustlet loading through `qcomtee`;
-- the SPSS/SPU stack (six ported modules) booting the SPU with its Android
-  userspace peers — `SP Apps were loaded successfully`, `SP Build v73.6`,
-  remoteproc `running`.
-
-The session still stops at the TEE's `KEYMASTER_NOT_CONFIGURED` (cache status
-`9936`). What remains is the secure owner that configures `sp_keymaster` and
-restores HwVault credential 11, then the panel `cell_id` / HBM handling and a
-libfprint backend.
-
-**GNOME's unlock path is already present** — Settings enrolment, GDM via PAM
-and the lock screen via gnome-shell — and only needs libfprint to see a reader.
-
-Notes:
-
-- The modules load at boot through `modules-load.d/gts9wifi-fingerprint.conf`,
-  so `/dev/esfp0` and `/dev/k250a` exist on a plain boot. They need no
-  device-tree node — the live FDT has none. (Earlier builds loaded nothing and
-  needed a manual `modprobe` of each.)
-- Judge the trustlet read-only before porting anything, with a known-resident
-  control, and beware that the TA lookup needs **three** parameters, not the two
-  the reference documentation suggests.
-
-### `/vendor` — the Android `super` partition is not mounted
-
-The working system needs the Android partitions at runtime, not just at
-first-boot extraction:
-
-- `make-dynpart-mappings /dev/disk/by-partlabel/super` creates a `dm-linear`
-  mapping of the dynamic partitions, giving `/dev/mapper/vendor`;
-- `super/vendor` is **erofs** and mounts read-only at `/vendor`;
-- the `dsp` partition (ext4) mounts at `/vendor/dsp`;
-- the `persist` partition mounts **read-write** at `/mnt/vendor/persist`,
-  because Samsung's sensor registry writes and Wi-Fi calibration live there.
-
-`make-dynpart-mappings` has **no Fedora equivalent yet**. Worst case: port it,
-or replicate the device-kit approach. Note that the usual
-"copy-firmware-once" tooling does not cover this device, precisely because
-`persist` needs a permanent read-write mount and `super`/`vendor` need live
-mapping.
-
-### SELinux mode
-
-A freshly flashed image boots **permissive**: the rootfs is assembled without
-SELinux and TWRP drops the labels, so the first boot has to relabel the tree
-in permissive mode and reboot. Installing the userspace package loads the
-policy module and switches `/etc/selinux/config` to enforcing once (stamped in
-`/var/lib/gts9wifi/selinux-enforcing`), so the following boot runs enforcing.
-
-### File capabilities are lost when packing the rootfs
-
-The rootfs is packed with plain `tar -C "$rootfs" -czf "$archive" .` — with no
-`--xattrs`, so `security.capability` xattrs are dropped. `rpm -Va` lists exactly
-ten capability mismatches (`/usr/bin/newuidmap`, `/usr/bin/newgidmap`, several
-`sssd` helpers, `/usr/bin/arping`, `/usr/bin/clockdiff`, `/usr/bin/suexec`,
-`/usr/bin/mtr-packet`, `snap-confine`), and the live system's `newuidmap` and
-`arping` have no `security.capability` xattr at all.
-
-The failure is **invisible** because unprivileged `ping` still works — the
-`net.ipv4.ping_group_range` sysctl masks it. What actually breaks is rootless
-containers and `unshare -r`, which need `newuidmap`/`newgidmap` to carry their
-capabilities.
-
-Fixing it needs `--xattrs` on **both** the packing and every extraction path,
-including TWRP's `tar` on the flashing path, so it has to be verified on the
-device rather than only in the build.
+### 6. 部分应用需要满血版 FFmpeg
+- Fedora 官方源自带的 `ffmpeg-free` 移除了部分专利编解码器；可在 **Tab9 设置** 中点击安装或终端执行 `sudo gts9wifi-update ffmpeg` 切换至 RPM Fusion 完整版 `ffmpeg`（支持 H.264/HEVC/HDR10 硬解）。
 
 ---
 
-## Fixed issues — what they were
+## 已解决的主要问题（历史记录）
 
-### 1 — Battery percentage capped at 96 %
+以下问题曾在上游或早期版本中长期存在，现均已彻底修复：
 
-Not a fuel-gauge bug. The SM5714 charger's **float voltage was never
-programmed**, so the pack was charged 60 mV short of full. Once programmed, the
-tablet reaches 100 %.
-
-### 2 — No palm rejection (S Pen)
-
-The S Pen digitizer and the touchscreen are fully independent input devices.
-The touchscreen controller already classifies palm contacts, but the driver
-reported every accepted touch type (normal/glove/palm/wet) as a plain finger,
-and nothing coordinated the pen's hover state with the touchscreen.
-
-The fix tracks pen proximity and exposes a "should suppress touch" query with a
-**250 ms silence timer**, so proximity clears even if the digitizer stops
-sending frames when the pen is lifted. The touchscreen calls it at the top of
-its handler; while the pen is in range it releases all finger slots and drops
-incoming touches. This has to be kernel-level: userspace arbitration can only
-reason about touches near the pen's last position, and gets permanently confused
-if the pen is not seen at all.
-
-### 3 — Bluetooth lag under 2.4 GHz Wi-Fi
-
-Fixed by substituting Samsung's device-tuned WCN6855 NVM/rampatch for the
-generic `linux-firmware` ones, which keeps the BT keyboard and audio lag-free
-while 2.4 GHz Wi-Fi is active.
-
-### 5 — Rotation sensor
-
-The SSC sensors are alive and ambient light is served to the desktop, but
-`iio-sensor-proxy`'s orientation property never turned true. This was an
-upstream proxy/libssc issue, not a configuration problem, and is fixed by a
-patched `iio-sensor-proxy` built with libssc.
-
-Note that **sensor rotation is invisible metadata** — a rotation matrix is not
-observable from the sensor values, so it has to be verified by eye.
-
-### 7 — Weak 5 GHz Wi-Fi RX
-
-The ath11k board-data (BDF) file was substituted. Three plausible causes were
-ruled out first; the Samsung BDF itself made ath11k worse.
-
-### 9 — Discord/Roblox unreachable (DPI)
-
-The kernel had been built without `nfqueue`, so the DPI-bypass tool had nothing
-to work with. Rebuilt with `nfqueue`; both services returned to `200`.
-
-### 10 / 11 — Camera
-
-The front sensor did not probe because the DTS carried the **EEPROM's** I2C
-address (`0x20`) instead of the sensor's (`0x21`) — an in-DT address sweep found
-it. Once probing, it streams 3408×2556 @ 30 fps. Separately, libcamera had no
-sensor helper for this part, so automatic gain control never ran; adding the
-helper fixed it.
-
-### 14 — Double tap to turn on the screen
-
-The driver arms the stock gesture (sponge mode, plus two register writes), keeps
-the rails on and enables the IRQ as a wake source, reports `KEY_WAKEUP`, and
-registers as a wake source. Verified: a suspend entry was ended by a tap after
-12.7 s of sleep, while the 150 s RTC fallback never fired.
-
-There is a UI: a GNOME Shell extension settings page toggles it through a
-device-control helper, the choice is saved under `/var/lib/gts9wifi/` and
-re-applied at boot, and a udev rule makes the touchscreen attribute
-group-writable so no privilege prompt is needed. There is deliberately no Quick
-Settings toggle.
-
-An earlier "the screen stays dark after a gesture wake" report was **not** a
-double-tap defect — it was a broken resume path that restarted nothing.
-
-### 16 — Hardware video decode (iris / VPU 3.0)
-
-The driver and device tree were already in place and `/dev/video17` registered,
-but the firmware load failed with `ENOENT` for `qcom/vpu/vpu30_4v.mbn`.
-`linux-firmware` ships a whole `vpu30_*_s*` family but **not this one**, and the
-CI firmware payload does not carry it either.
-
-The Samsung-signed blob is staged at build time with a pinned SHA-256 (fatal
-on mismatch) — `rootfs/stage-public-firmware.sh` in CI,
-`fetch-local-assets.sh` locally — so the decoder boots. **No kernel rebuild
-and no reboot are needed** — the firmware loads on the first `open()` of
-`/dev/video17`.
-
-Verified: 90 frames of VP9, 150 of H.264 and 150 of HEVC all decoded through
-`iris_driver` in mplane mode with zero errors; the video clock went from
-disabled to 1.014 GHz; the same 1080p VP9 file costs 0.15 s of user CPU in
-hardware against 3.20 s in software.
-
-The remaining limitation is application support, not the decoder — see
-[Home](Hardware-Notes.md#hardware-video-decode).
-
-### 17 — Speaker volume capped
-
-`linux-firmware` ships **no** CS35L45 blobs at all, so the Cirrus
-speaker-protection DSP firmware had never been loaded and the DSP limiter was
-not bounding cone excursion. The firmware now ships and loads on all four
-amplifiers, so the per-amp volume was raised about 12 dB (380 → 428, that is
-−19.25 dB → −7.25 dB, where 457 is 0 dB) and confirmed good by ear.
-
-Two caveats: 7.25 dB is deliberately held back, and the speaker
-*characterisation* is still missing — the two coefficient files are not
-duplicates, and mainline's `wm_adsp` loads exactly one `.bin` per DSP, so the
-separate calibration deploy group is never applied. That is also why the volume
-is not simply pushed to 0 dB.
-
-### 18 — `/`, `/etc` and `/usr` owned by the image build user
-
-`systemd-tmpfiles` refuses to canonicalize any path under a non-root-owned
-directory, so **every** `tmpfiles.d` entry on this port was inert — and
-`systemd-tmpfiles-setup.service` exited 73 on every boot while still reporting
-success, because Fedora's unit carries
-`SuccessExitStatus=DATAERR CANTCREAT`.
-
-Measured: 125 *unsafe path transition* errors per run, 2,757 wrongly-owned
-entries outside `/home`, and 2,429 packaged files flagged by `rpm -Va`
-(including `/`, `/etc` and `/usr`).
-
-Two mechanisms, both confirmed by experiment:
-
-- `cp -a src/. dst/` applies the **source** owner to the destination directory
-  *itself*, so the overlay copy chowned `/` and `/etc` to the checkout's uid;
-- a `usr/` directory entry in the firmware tarball chowns `/usr`, so it took the
-  dev host's uid.
-
-The fix restores ownership at the end of staging: rpm's own
-`--setugids --setperms` for packaged files, plus a targeted chown of the overlay
-and firmware trees — each entry **and every parent directory leading to it**,
-because the ancestors are what systemd canonicalizes. It is deliberately **not**
-a blanket `chown -R root:root`, which would strip `root:systemd-journal`,
-`apache:apache`, `abrt:abrt` and similar legitimate service-account ownership.
-
-Verified on the tablet: tmpfiles exit 73 → 0, unsafe-path errors 125 → 0,
-`rpm -Va` owner/group mismatches 2,429 → 2.
-
-Note that `rpm -a --setugids --setperms` exits 255 with a handful of
-*restored failed* errors, because some packages list `__pycache__/*.pyc` files
-that do not exist in the built image. This is benign — rpm still restores
-everything it can — so the build treats a non-zero exit as a note rather than an
-error.
-
-### 20 — Wi-Fi dead on the 7.2.1–7.2.6 stable kernels
-
-On every 7.2.1+ kernel the WCN6855 loses MHI power-up deterministically:
-the link trains and the chip identifies (`wcn6855 hw2.1`), then MHI dies
-waiting for the device (`did not load image over BHI, -5` / `did not enter
-READY state`, -110) — on cold boot, warm boot and PCI rescan alike, with
-Bluetooth on the same module unaffected.  Plain 7.2.0 boots Wi-Fi in under a
-second with the identical DTS, patches, config and firmware, so the port
-bases on 7.2.0 (`kernel-7.2.0-gts9wifi-1`) until the culprit is named.
-Ruled out on hardware: the posted-write flush fixes (reverted in a test
-kernel — no change), ASPM (disabled — failure persists), the pipe-mux
-unpark sentinel, the pwrseq/pwrctrl DT wiring.  The regression is isolated
-to the 7.2.1–7.2.6 stable deltas.
-
-### 19 — Kernel log flooded by ADSP handover messages
-
-`Handover signaled, but it already happened` repeated at roughly **5.4 times
-per second** — 99.98 % of the `dmesg` ring (37,402 of 37,411 lines), evicting
-real diagnostics within seconds. The handover interrupt is level-triggered and
-the remote keeps it asserted after the first handover, so the repeat is
-expected and harmless. Fixed by logging it at debug level
-(`quiet-adsp-handover-already-happened.patch`); no behaviour change.
+- **内核升级至 `7.3.6-gts9wifi`（解决旧版 7.2.1–7.2.6 Wi-Fi 回归）**：已不再锁死在 7.2.0，Wi-Fi 6E 与蓝牙均正常。
+- **全生态 VA-API 硬件视频编解码**：通过 `qcom-va-driver` + `qcom-iris` HFI gen2 补丁，实现 H.264/HEVC 硬件编解码与 VP9/AV1 硬件解码；Firefox、GStreamer、FFmpeg、Flatpak Moonlight 均可直接调用硬解，不再需要魔改 FFmpeg。
+- **内置 OLED 屏 HDR（EDR）**：通过内核 `ana38407` 安全 HBM 接口（`hbm_nits` / `hbm_max_nits` + 租约看门狗）、温控电池保护守护进程 `gts9wifi-hbm-guard` 以及定制 Mutter 50.6 补丁（CIE L* 感知亮度曲线 + 会话切换自动释放 HBM），实现了内置屏 HDR/EDR 显示。
+- **四喇叭 4.0 TDM + CS35L45 硬件保护**：自动从 `sec_efs/cirrus/` 提取 13 份原厂扬声器校准文件并按 Cirrus 官方校验和规则写入 DSP（含休眠唤醒自动恢复），升级为 4 声道独立 TDM 拓扑 + PipeWire 2.0→4.0 升混与调音。
+- **前后置摄像头与连续自动对焦（AF）**：修正前摄 I2C 地址并补全 `libcamera` HI1337 传感器 helper 与局部爬山 + 抛物线拟合自动对焦，后摄不再锁死在手动定焦 384。
+- **Deep Suspend 深度休眠**：可稳定进入 `deep` 休眠，实测待机耗电略低于安卓；修复了休眠唤醒后插入 USB-C 扩展坞/DP Alt Mode 硬卡死问题（`88e8000.phy` runtime PM 与 `phy-qcom-qmp-combo.c` 修复）。
+- **GDM 拔电静置硬重启**：移除 `gts9wifi-adsp-boot.service` 冗余延时，避免晚于 `deferred_probe_timeout` 裸启 ADSP 导致 SoC 锁死。
+- **S Pen 完整体验**：支持防误触、悬停、4096 级压感、磁吸充电/拔出弹窗、蓝牙电量读取与蓝牙按键。
+- **官方皮套键盘**：Pogo 键盘、触控板、合盖休眠与开盖唤醒均正常。
+- **45W PPS 快充与充满自动旁路**：电池电量校准（解除早期 96% 上限）、SM5440 PPS 直充与满电自动旁路均已正常工作。

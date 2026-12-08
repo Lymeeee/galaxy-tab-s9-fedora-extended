@@ -1,5 +1,8 @@
 # gts9wifi Fedora port kit
 
+> [!NOTE]
+> **历史归档文档**：本文是早期（2026-08-29，基于 `7.2.0-rc3` 与外置 microSD）从旧移植提取的原始开发笔记，仅作历史参考，已不再维护。最新安装与硬件说明请看 [README.md](../README.md)、[INSTALL.md](../INSTALL.md) 和 [Hardware-Notes.md](Hardware-Notes.md)。
+
 > **Internal development notes.** This is the extraction inventory behind
 > the port, kept for porting and debugging — it is not end-user
 > documentation. For installing, see [INSTALL.md](../INSTALL.md); for the

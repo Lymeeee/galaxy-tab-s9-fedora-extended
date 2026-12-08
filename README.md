@@ -12,78 +12,61 @@
 | 硬件/功能 | 状态 |
 |---|---|
 | CPU | 正常 |
-| GPU | 正常(视频硬解所有软件都能调用) |
+| GPU | 正常（视频硬解所有软件都能调用；需要在杂项设置里手动安装满血版ffmpeg） |
 | WLAN | 正常 |
 | 蓝牙 | 正常 |
-| 休眠 | 正常（Deep Suspend，完全睡眠，理论上耗电微乎其微） |
+| 休眠 | 正常（Deep Suspend，实测休眠耗电比安卓少一丢丢） |
 | 扬声器 | 正常（有内置调音，有扬声器保护） |
 | 震动 | 正常（但好像也没什么用处） |
-| 相机和闪光灯 | 正常（闪光灯暂时懒得修） |
+| 相机和闪光灯 | 正常（闪光灯不想修） |
 | 充电 | 最高可以握手45W PPS（可开启满电自动直供电） |
-| 屏幕 | 正常（HDR无法实现） |
+| 屏幕 | 正常（HDR也实现了） |
 | 官方皮套键盘 | 正常（合盖休眠开盖唤醒也正常） |
 | USBC接口 | USB3.2 10G（DP Alt视频输出正常） |
 | 传感器 | 正常 |
 | 指纹 | 仅限于能用（适配非常感人） |
-| NPU | 确定这玩意有用么?暂时懒得修 |
+| NPU | 确定这玩意有用么?暂时不想修 |
 | SE linux | 正常 |
 | S Pen | 正常（写写画画/悬停/4096压感/充电与拔出弹窗/蓝牙电量/蓝牙按键） |
 
-  注意：关机充电我没做，插入充电器直接开机属于正常，确定你设置了插入电源时自动熄灭屏幕或者休眠超时，要不然到时候烧屏了别去贴吧挂我。
+  注意：关机充电我没做，插入充电器直接开机属于正常，如果黑屏的话是触发烧屏保护了，按一下电源键解除即可
 
 ---
 
-## Getting the images
+## 镜像与更新
 
-[Releases](https://github.com/Lymeeee/galaxy-tab-s9-fedora-extended/releases)
-carries everything needed. Releases follow a fixed naming scheme:
+所有预构建产物都在 [Releases](https://github.com/Lymeeee/galaxy-tab-s9-fedora-extended/releases) 中发布：
 
-- **`latest`** — the rolling channel used by `gts9wifi-update`: newest
-  `gts9wifi-userspace` and `gts9wifi-dynpart` RPMs, the charger preview, and
-  the current kernel pair. Old package versions are pruned automatically.
-- **`kernel-7.2.0-<YYYYMMDD>.<run>`** — one immutable kernel build: boot
-  images, `linux-gts9wifi-7.2.0-<build>.fc44.aarch64.rpm`,
-  `gts9wifi-fedora-7.2.0-<build>.zip`, `BUILD-METADATA.txt` and
-  `BUNDLE-SHA256SUMS`. Use this tag with `gts9wifi-update kernel --tag ...`
-  to pin or roll back a specific build.
-- **`ffmpeg-…`, `libfprint-…`, `gts9wifi-fingerprint-…`** — third-party RPM
-  builds referenced by the updater.
+- **`latest`** — 滚动更新频道，`gts9wifi-update` 默认从这里拉取：包含最新的 `gts9wifi-userspace`、`gts9wifi-dynpart`、`libcamera`、`qcom-va-driver`（VA-API 视频硬解）、`mutter`（内置屏 HDR/EDR）以及当前内核配对包（RPM + TWRP 刷机包），旧版本会自动清理。
+- **`kernel-7.3.6-<YYYYMMDD>.<run>`** — 不可变内核快照（包含内核 RPM、TWRP 刷机包 `gts9wifi-fedora-7.3.6-<build>.zip`、`BUILD-METADATA.txt` 和校验文件），可用于通过 `gts9wifi-update kernel --tag ...` 固定或回滚到指定内核版本。
+- **`rootfs-…`** — 开箱即用的 Fedora 44 GNOME 根文件系统压缩包（约 1.8 GB），内置 GNOME 桌面、设备用户态组件、固件和对应内核模块。
+- **`gts9wifi-fingerprint-…`** — 光学指纹安全运行环境与 `libfprint` 驱动包，由更新工具按需拉取。
 
-`<build>` is `<YYYYMMDD>.<GitHub run number>`; the same identifier appears in
-the kernel RPM release, the TWRP zip filename and `BUILD-METADATA.txt`.
-Historical `kernel-7.2.0-merge-*` and `rootfs-*` tags are kept for reference
-only.
-
-The full walk-through is in [INSTALL.md](INSTALL.md).
-
----
-
-## Building from source
-
-Everything builds on native arm64 in GitHub Actions (`workflow_dispatch`):
-**Fedora rootfs**, **Kernel build** (RPM + initramfs + bundle + TWRP zip), and
-**Boot bundle** (fast path against a pinned released RPM). Locally, the rootfs
-build needs an arm64 Fedora container:
+完整安装步骤见 [安装指南 (INSTALL.md)](INSTALL.md)。系统装好后的日常更新命令：
 
 ```sh
-./rootfs/fetch-local-assets.sh
-podman run --rm -it -v "$PWD:/work:Z" -w /work quay.io/fedora/fedora:44 \
-    ./rootfs/build-rootfs.sh
-sudo ./rootfs/mk-sd-card.sh out/gts9wifi-fedora-44-rootfs.tar.gz /dev/sdX
+gts9wifi-update check-all            # 检查所有组件的本地/远端版本
+sudo gts9wifi-update all             # 更新 userspace / mutter / vaapi / libcamera / 指纹等（不含内核）
+sudo gts9wifi-update ffmpeg          # 从 RPM Fusion 安装满血版 ffmpeg（H.264/HEVC/HDR10）
+sudo gts9wifi-update kernel --flash  # 更新并刷入新内核（boot/init_boot/vendor_boot/dtbo + 内核 RPM）
 ```
 
-`GTS9_USER` (default `fedora`) names the first-boot user, and
-`GTS9_DESKTOP=core` builds a small headless debug image.
+更多技术细节和说明文档见 `docs/`：
+- [设备控制与电源选项](docs/Device-Controls.md)
+- [硬件适配笔记](docs/Hardware-Notes.md)
+- [已知问题与修复记录](docs/Known-Issues.md)
 
-Device blobs are never committed: everything the rootfs needs is either
-extracted from the tablet's own stock partitions (`apnhlos`, `dsp`, `persist`)
-or fetched from a pinned source with a verified checksum.
+---
+
+## 自己构建
+
+Fork下来然后每个Action CI都触发一遍即可。
 
 ---
 
 ## 前人栽树后人乘凉
 
-- 感谢[Azkali](https://github.com/Azkali)对这个平板的的主线化工作，以及对系统固件的慷慨提供
+- 感谢[Azkali](https://github.com/Azkali)对这个平板的的主线化工作，以及对系统固件的慷慨提供。
 - 感谢[agcarbajo](https://github.com/agcarbajo)在他的Tab S9 Ultra仓库的辛勤耕耘。这个仓库的功能修复很大一部分来源于此。
 
 ---

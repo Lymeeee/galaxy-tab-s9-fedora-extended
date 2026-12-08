@@ -1,78 +1,64 @@
-# Device controls
+# 设备控制与电源选项
 
-Two tablet settings live in the kernel and are exposed by a small helper,
-`/usr/libexec/gts9wifi-device-control`. The 设备 page of `平板杂项设置`
-(Tab9 Settings) is built from that helper's table, so the GUI and a terminal
-drive exactly the same switches.
+本系统将 Galaxy Tab S9 的硬件控制项集中放在桌面应用 **Tab9 设置**（`gts9wifi-settings`）以及命令行工具 `/usr/libexec/gts9wifi-device-control` 中，所有配置都会持久化到 `/var/lib/gts9wifi/` 并在开机时由 systemd 自动恢复。
 
-| Control | Group | What it does | Default |
+---
+
+## 图形界面（Tab9 设置）
+
+在 GNOME 应用菜单中打开 **Tab9 设置**，主要包含以下几类设置：
+
+- **充电控制**：快速充电（45W PPS）、充电上限 80%、充电旁路、充满后旁路、息屏直充，以及实时电池电压/电流/温度/充电状态监控。
+- **亮度与显示**：自动亮度下限保护（避免跌破面板 DC 调光区间进入低频 PWM）、低亮度提醒开关。
+- **应用与音效**：扬声器校准与音效相关选项、常用多媒体组件（如安装 RPM Fusion 满血版 `ffmpeg`）。
+- **软件仓库与系统保护**：`gts9wifi-protect` 防误删/误升级保护开关、镜像源与语言快捷配置。
+- **系统更新与状态**：图形化触发 `gts9wifi-update` 检查/更新用户态组件和内核，以及查看设备与固件状态。
+
+---
+
+## 命令行控制
+
+`gts9wifi-device-control` 控制底层电源开关，普通桌面用户（在 `video` 组内）即可直接调用，无需 `sudo`：
+
+```sh
+/usr/libexec/gts9wifi-device-control list                # 列出所有开关及其当前状态
+/usr/libexec/gts9wifi-device-control get charge-limit    # 读取某个开关（0 或 1）
+/usr/libexec/gts9wifi-device-control set charge-limit 1  # 设置并持久化保存
+/usr/libexec/gts9wifi-device-control apply               # 重新应用所有已保存状态
+```
+
+---
+
+## 电源开关与底层节点对照
+
+| 开关名 | 默认值 | 说明 | 底层实现 |
 |---|---|---|---|
-| Double tap to wake | Touchscreen | Wake the tablet from suspend by double tapping the screen | On |
-| Fast charging | Power | Charges the battery faster by drawing more power from your charger. A 5 A USB-C cable is recommended | Off |
+| `fast-charge` | `1`（开） | 允许与充电器握手更高功率（最高 45W PPS），建议使用 5A 线缆 | `/sys/bus/i2c/devices/6-0049/fast_charge` |
+| `charge-limit` | `0`（关） | 电池保护：充至 80% 停止充电，跌破 75% 后恢复 | `/sys/bus/i2c/devices/6-0049/charge_limit` |
+| `charge-bypass` | `0`（关） | 充电旁路：插电时直接由充电器给系统供电、不经过电池 | `/sys/bus/i2c/devices/6-0049/charge_bypass` |
+| `charge-full-bypass` | `1`（开） | 充满后自动切换旁路直供电，电量低于 95% 后恢复充电 | `/var/lib/gts9wifi/charge-full-bypass`（由守护服务监控） |
+| `charge-hold` | `1`（开） | 息屏直充：插电息屏时保持 SM5440 PPS 直充，充到 90% 后转入深度休眠 | `/var/lib/gts9wifi/charge-hold` + `4-0063/charge_hold` |
 
-## From GNOME
+udev 规则 `72-gts9wifi-charger-perms.rules` 会自动将 `6-0049`（SM5714）和 `4-0063`（SM5440）上的对应属性放开给 `video` 组（其中 GDM 息屏充电脚本需访问的节点设为 `0666`）。
 
-Open **平板杂项设置** (Tab9 Settings) and go to the **设备** page.
+---
 
-Both switches are on that page. If a switch snaps back, the write was rejected — the rootfs on the tablet
-may predate the control.
+## 快速充电与直供电说明
 
-## From a terminal
+- **45W PPS 直充**：SM5714 负责基础开关充电，SM5440（`4-0063`）负责高压大电流 PPS 直充（Direct Charging）。开启 `fast-charge` 且使用支持 9V/11V PPS 的 45W+ 充电器和 5A 线缆时，可自动握手最高约 45W。
+- **息屏直充（`charge-hold`）**：由于深度休眠期间 SoC 断电无法维持 PPS 通信，开启此项后，插电锁屏/息屏时会先关闭面板（防烧屏）并保持 PPS 高速直充，充至 90% 后自动释放抑制锁进入深度休眠。
+- **关机充电**：未适配关机充电模式，关机状态下插充电器会直接开机进入系统；如果屏幕黑屏但电源已接通，通常是触发了息屏防烧屏保护，按一下电源键即可点亮。
 
-```
-gts9wifi-device-control list                 # every control, its label and its current value
-gts9wifi-device-control get fast-charge
-gts9wifi-device-control set fast-charge 1    # on
-gts9wifi-device-control set fast-charge 0    # off
-gts9wifi-device-control apply                # re-apply every saved value
-```
+---
 
-Values are `0` or `1` only. `set` also saves the value under `/var/lib/gts9wifi/`, and
-`gts9wifi-device-control.service` re-applies it at every boot, so what you set survives a
-reboot. Writing the kernel file directly (below) does **not** survive a reboot.
+## 如果某个开关不可用
 
-The helper needs write access to the file it drives. Those files belong to group `video` and
-are mode `0664`, so a user in `video` can set them without `sudo`; otherwise prefix the
-command with `sudo`.
-
-## The files behind the switches
-
-| Control | Kernel file |
-|---|---|
-| Double tap to wake | `/sys/bus/i2c/devices/10-0049/double_tap_to_wake` |
-| Fast charging | `/sys/bus/i2c/devices/6-0049/fast_charge` |
-
-So without GNOME, and without the helper, the same switches are:
-
-```
-echo 1 | sudo tee /sys/bus/i2c/devices/10-0049/double_tap_to_wake   # double tap to wake on
-echo 0 | sudo tee /sys/bus/i2c/devices/10-0049/double_tap_to_wake   # off
-echo 1 | sudo tee /sys/bus/i2c/devices/6-0049/fast_charge           # fast charging on
-echo 0 | sudo tee /sys/bus/i2c/devices/6-0049/fast_charge           # off
-```
-
-These are lost at the next boot unless the value is also saved under
-`/var/lib/gts9wifi/` — which is what `gts9wifi-device-control set` does.
-
-## Fast charging in detail
-
-- **Off (default)** keeps the stock behaviour: the SM5714 switching charger on the tablet's
-  fixed 9 V USB-PD contract, about 15 W from the adapter.
-- **On** hands the job to the SM5440 2:1 charge pump on a PPS contract. It roughly doubles
-  the current going into the battery — measured on this port, about 23 W drawn from the
-  adapter and 3.0–3.2 A into the pack, where the stock path managed about 2.1 A at the same
-  state of charge.
-- It needs a charger that supports **PPS** (Samsung's own fast chargers do), and a **5 A
-  USB-C cable** for anything above 3 A. The tablet cannot read a cable's rating, so it stays
-  at the spec-safe 3 A limit.
-- Fast charging only applies at lower charge. The pump will not start above roughly 80 %
-  (4.35 V) and stops at 90 %, so near full you may see the switch on while the tablet charges
-  at the ordinary rate — the pump's own limits, not a fault.
-- The switch is safe to leave on: turning it off at any moment parks the pump and hands the
-  pack straight back to the switching charger.
-
-## If a control is missing
-
-`gts9wifi-device-control list` shows what the rootfs supports. The helper, its
-udev rules and the kernel attributes ship from this repository's `rootfs/overlay` and
-`kernel/files`, so a rootfs older than the control simply will not list it.
+1. 确认当前用户属于 `video` 组（执行 `id` 查看）。
+2. 检查对应内核 sysfs 节点是否存在：
+   ```sh
+   ls -l /sys/bus/i2c/devices/6-0049/fast_charge /sys/bus/i2c/devices/6-0049/charge_limit /sys/bus/i2c/devices/6-0049/charge_bypass
+   ```
+3. 如节点权限仍为 `root:root 0644`，可重新触发 udev 规则：
+   ```sh
+   sudo udevadm trigger -s i2c
+   ```
