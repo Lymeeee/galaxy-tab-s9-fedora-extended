@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.125
+Version:        0.17.126
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -371,6 +371,11 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Tue Dec 08 2026 Lymeeee <mr_xunyu@163.com> - 0.17.126-1
+- Add patched mutter (built-in OLED EDR/HDR) component to gts9wifi-update
+  (check-all, mutter, all, with versionlock 65-mutter.list) and display its
+  status/description in gts9wifi-settings.
+
 * Tue Dec 08 2026 Lymeeee <mr_xunyu@163.com> - 0.17.125-1
 - Switch fingerprintOverlay.js idle glyph from hand-drawn arcs to GNOME's
   native Adwaita auth-fingerprint-symbolic St.Icon.

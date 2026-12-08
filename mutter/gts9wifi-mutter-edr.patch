@@ -1,0 +1,236 @@
+From 50dccee3a5c42606cd26f361e5a9e7aa63aaf1f5 Mon Sep 17 00:00:00 2001
+From: Lymeeee <mr_xunyu@163.com>
+Date: Tue, 8 Dec 2026 14:17:29 +0800
+Subject: [PATCH] backends: add sysfs-HBM EDR (HDR) support for built-in DSI
+ OLED panels
+
+---
+ src/backends/meta-color-device.c              | 31 ++++++-
+ src/backends/meta-output.h                    |  2 +
+ .../native/meta-kms-impl-device-atomic.c      |  6 +-
+ src/backends/native/meta-output-kms.c         | 81 +++++++++++++++++++
+ 4 files changed, 116 insertions(+), 4 deletions(-)
+
+diff --git a/src/backends/meta-color-device.c b/src/backends/meta-color-device.c
+index 3eb29ca..60c876d 100644
+--- a/src/backends/meta-color-device.c
++++ b/src/backends/meta-color-device.c
+@@ -703,6 +703,16 @@ get_color_metadata_from_monitor (MetaMonitor        *monitor,
+       eotf->tf_name = CLUTTER_TRANSFER_FUNCTION_GAMMA22;
+       return;
+     case META_COLOR_MODE_BT2100:
++      output = meta_monitor_get_main_output (monitor);
++      output_info = meta_output_get_info (output);
++      if (output_info->is_sysfs_edr_panel)
++        {
++          colorimetry->type = CLUTTER_COLORIMETRY_TYPE_COLORSPACE;
++          colorimetry->colorspace = CLUTTER_COLORSPACE_P3;
++          eotf->type = CLUTTER_EOTF_TYPE_NAMED;
++          eotf->tf_name = CLUTTER_TRANSFER_FUNCTION_GAMMA22;
++          return;
++        }
+       colorimetry->type = CLUTTER_COLORIMETRY_TYPE_COLORSPACE;
+       colorimetry->colorspace = CLUTTER_COLORSPACE_BT2020;
+       eotf->type = CLUTTER_EOTF_TYPE_NAMED;
+@@ -766,8 +776,25 @@ update_color_state (MetaColorDevice *color_device)
+       eotf.tf_name = CLUTTER_TRANSFER_FUNCTION_PQ;
+     }
+ 
+-  luminance = *clutter_eotf_get_default_luminance (eotf);
+-  luminance.ref = luminance.ref * color_device->reference_luminance_factor;
++  {
++    MetaOutput *output = meta_monitor_get_main_output (monitor);
++    const MetaOutputInfo *output_info = meta_output_get_info (output);
++
++    if (output_info->is_sysfs_edr_panel &&
++        meta_monitor_get_color_mode (monitor) == META_COLOR_MODE_BT2100)
++      {
++        luminance.type = CLUTTER_LUMINANCE_TYPE_EXPLICIT;
++        luminance.min = 0.0005f;
++        luminance.max = 900.0f;
++        luminance.ref = 200.0f * color_device->reference_luminance_factor;
++        luminance.mastering_max = 900.0f;
++      }
++    else
++      {
++        luminance = *clutter_eotf_get_default_luminance (eotf);
++        luminance.ref = luminance.ref * color_device->reference_luminance_factor;
++      }
++  }
+ 
+   color_state = clutter_color_state_params_new_from_primitives (clutter_context,
+                                                                 colorimetry,
+diff --git a/src/backends/meta-output.h b/src/backends/meta-output.h
+index 3660b2b..6afbfad 100644
+--- a/src/backends/meta-output.h
++++ b/src/backends/meta-output.h
+@@ -159,6 +159,8 @@ typedef struct _MetaOutputInfo
+   uint64_t supported_rgb_ranges;
+ 
+   gboolean supports_vrr;
++
++  gboolean is_sysfs_edr_panel;
+ } MetaOutputInfo;
+ 
+ gboolean meta_tile_info_equal (MetaTileInfo *a,
+diff --git a/src/backends/native/meta-kms-impl-device-atomic.c b/src/backends/native/meta-kms-impl-device-atomic.c
+index c020c00..cfc161e 100644
+--- a/src/backends/native/meta-kms-impl-device-atomic.c
++++ b/src/backends/native/meta-kms-impl-device-atomic.c
+@@ -242,7 +242,8 @@ process_connector_update (MetaKmsImplDevice  *impl_device,
+         return FALSE;
+     }
+ 
+-  if (connector_update->colorspace.has_update)
++  if (connector_update->colorspace.has_update &&
++      meta_kms_connector_get_prop_id (connector, META_KMS_CONNECTOR_PROP_COLORSPACE))
+     {
+       meta_topic (META_DEBUG_KMS,
+                   "[atomic] Setting colorspace to %u on connector %u (%s)",
+@@ -259,7 +260,8 @@ process_connector_update (MetaKmsImplDevice  *impl_device,
+         return FALSE;
+     }
+ 
+-  if (connector_update->hdr.has_update)
++  if (connector_update->hdr.has_update &&
++      meta_kms_connector_get_prop_id (connector, META_KMS_CONNECTOR_PROP_HDR_OUTPUT_METADATA))
+     {
+       uint32_t hdr_blob_id;
+ 
+diff --git a/src/backends/native/meta-output-kms.c b/src/backends/native/meta-output-kms.c
+index c4b5a74..3b5c3d8 100644
+--- a/src/backends/native/meta-output-kms.c
++++ b/src/backends/native/meta-output-kms.c
+@@ -46,11 +46,18 @@
+ #define SYNC_TOLERANCE_HZ 0.001f
+ #define REFRESH_MATCH_TOLERANCE_HZ 0.5f
+ 
++#define GTS9_HBM_NITS_PATH "/sys/class/backlight/ae94000.dsi.0/hbm_nits"
++#define GTS9_HBM_PEAK_NITS 900
++#define GTS9_HBM_LEASE_RENEW_S 20
++
+ struct _MetaOutputKms
+ {
+   MetaOutputNative parent;
+ 
+   MetaKmsConnector *kms_connector;
++
++  guint hbm_lease_source_id;
++  gboolean hbm_active;
+ };
+ 
+ G_DEFINE_TYPE (MetaOutputKms, meta_output_kms, META_TYPE_OUTPUT_NATIVE)
+@@ -394,6 +401,49 @@ meta_kms_connector_type_from_drm (uint32_t drm_connector_type)
+   return (MetaConnectorType) drm_connector_type;
+ }
+ 
++static void
++gts9_write_hbm_nits (unsigned int nits)
++{
++  g_autofree char *value = g_strdup_printf ("%u\n", nits);
++  g_autoptr (GError) local_error = NULL;
++
++  if (!g_file_set_contents_full (GTS9_HBM_NITS_PATH, value, -1,
++                                 G_FILE_SET_CONTENTS_NONE, 0664,
++                                 &local_error))
++    {
++      /* Ignore transient EPIPE/EBUSY while panel is blanked or FOD is active. */
++      g_debug ("gts9 HBM write %u skipped: %s", nits, local_error->message);
++    }
++}
++
++static gboolean
++gts9_hbm_lease_renew_cb (gpointer user_data)
++{
++  MetaOutputKms *output_kms = META_OUTPUT_KMS (user_data);
++
++  if (!output_kms->hbm_active)
++    {
++      output_kms->hbm_lease_source_id = 0;
++      return G_SOURCE_REMOVE;
++    }
++
++  gts9_write_hbm_nits (GTS9_HBM_PEAK_NITS);
++  return G_SOURCE_CONTINUE;
++}
++
++static void
++meta_output_kms_set_sysfs_hbm (MetaOutputKms *output_kms,
++                               gboolean       enable)
++{
++  output_kms->hbm_active = enable;
++  g_clear_handle_id (&output_kms->hbm_lease_source_id, g_source_remove);
++  gts9_write_hbm_nits (enable ? GTS9_HBM_PEAK_NITS : 0);
++  if (enable)
++    output_kms->hbm_lease_source_id =
++      g_timeout_add_seconds (GTS9_HBM_LEASE_RENEW_S,
++                             gts9_hbm_lease_renew_cb, output_kms);
++}
++
+ static MetaBacklight *
+ meta_output_kms_create_backlight (MetaOutput  *output,
+                                   GError     **error)
+@@ -428,11 +478,17 @@ meta_output_kms_create_backlight (MetaOutput  *output,
+    */
+   if (color_mode == META_COLOR_MODE_BT2100)
+     {
++      if (output_info->is_sysfs_edr_panel)
++        meta_output_kms_set_sysfs_hbm (META_OUTPUT_KMS (output), TRUE);
++
+       return META_BACKLIGHT (meta_backlight_ref_white_new (backend,
+                                                            monitor,
+                                                            orig_ref_white));
+     }
+ 
++  if (output_info->is_sysfs_edr_panel)
++    meta_output_kms_set_sysfs_hbm (META_OUTPUT_KMS (output), FALSE);
++
+   meta_color_device_set_reference_luminance_factor (color_device,
+                                                     orig_ref_white);
+ 
+@@ -592,6 +648,17 @@ meta_output_kms_new (MetaGpuKms        *gpu_kms,
+         }
+     }
+ 
++  if (output_info->connector_type == DRM_MODE_CONNECTOR_DSI &&
++      g_file_test (GTS9_HBM_NITS_PATH, G_FILE_TEST_EXISTS))
++    {
++      output_info->is_sysfs_edr_panel = TRUE;
++      output_info->supported_color_spaces |=
++        (1 << META_OUTPUT_COLORSPACE_DEFAULT) |
++        (1 << META_OUTPUT_COLORSPACE_BT2020);
++      output_info->supported_hdr_eotfs |=
++        (1 << META_OUTPUT_HDR_METADATA_EOTF_PQ);
++    }
++
+   output_info->supports_privacy_screen =
+     (connector_state->privacy_screen_state != META_PRIVACY_SCREEN_UNAVAILABLE);
+ 
+@@ -666,10 +733,24 @@ meta_output_kms_init (MetaOutputKms *output_kms)
+ {
+ }
+ 
++static void
++meta_output_kms_dispose (GObject *object)
++{
++  MetaOutputKms *output_kms = META_OUTPUT_KMS (object);
++
++  g_clear_handle_id (&output_kms->hbm_lease_source_id, g_source_remove);
++  output_kms->hbm_active = FALSE;
++
++  G_OBJECT_CLASS (meta_output_kms_parent_class)->dispose (object);
++}
++
+ static void
+ meta_output_kms_class_init (MetaOutputKmsClass *klass)
+ {
++  GObjectClass *object_class = G_OBJECT_CLASS (klass);
+   MetaOutputNativeClass *output_native_class = META_OUTPUT_NATIVE_CLASS (klass);
++
++  object_class->dispose = meta_output_kms_dispose;
+   MetaOutputClass *output_class = META_OUTPUT_CLASS (klass);
+ 
+   output_class->get_privacy_screen_state =
+-- 
+2.56.0
+

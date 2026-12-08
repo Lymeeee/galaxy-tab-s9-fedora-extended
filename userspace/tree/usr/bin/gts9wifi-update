@@ -43,12 +43,13 @@ Usage: gts9wifi-update <command> [options]
 Commands:
   check                 show installed versions, release assets and boot state
   check-all             compare every installed component with its release
-  all                   update userspace, dynpart, libcamera, vaapi, fingerprint and ffmpeg
+  all                   update userspace, dynpart, libcamera, vaapi, mutter, fingerprint and ffmpeg
   userspace             install the userspace RPM from the release
   wifi                  reapply the WCN6855 board data (5 GHz RX fix)
   vaapi                 install qcom-va-driver (Iris VA-API) + Flatpak override
   ffmpeg                install the rebuilt ffmpeg-free (v4l2m2m) RPMs
   libcamera             install the patched libcamera (HI1337 AWB/autofocus)
+  mutter                install the patched mutter (built-in OLED EDR/HDR)
   fingerprint           install libfprint EL721 + the secure-start runtime
   calib [--calib-from-device|--calib DIR]
                         import the fingerprint calibration only
@@ -923,6 +924,8 @@ cmd_check_all() {
     report_component libcamera "$(installed_evr libcamera)" "$avail"
     avail=$(asset_evr_for "$latest" '^qcom-va-driver-[0-9].*\.aarch64\.rpm$' qcom-va-driver || true)
     report_component vaapi "$(installed_evr qcom-va-driver)" "$avail"
+    avail=$(asset_evr_for "$latest" '^mutter-[0-9].*\.aarch64\.rpm$' mutter || true)
+    report_component mutter "$(installed_evr mutter)" "$avail"
     avail=$(asset_evr_for "$fp_tag" '^gts9wifi-fingerprint-[0-9].*\.aarch64\.rpm$' gts9wifi-fingerprint || true)
     report_component fingerprint "$(installed_evr gts9wifi-fingerprint)" "$avail"
     avail=$(asset_evr_for "$lf_tag" '^libfprint-[0-9].*\.aarch64\.rpm$' libfprint || true)
@@ -1003,6 +1006,67 @@ cmd_libcamera() {
     echo "libcamera updated; reboot or log out so PipeWire loads the new library"
 }
 
+cmd_mutter() {
+    [ -n "$tag" ] || tag=$DEFAULT_TAG
+    local -a installed=() rpms=() names=() urls=()
+    local p pat line name url dir="$STATE/cache/$tag"
+    local mutter_name='' inst avail
+    need_root
+    need_cmd dnf
+    need_cmd rpm
+    need_cmd sha256sum
+    for p in mutter mutter-common; do
+        rpm -q --quiet "$p" 2>/dev/null && installed+=("$p")
+    done
+    [ ${#installed[@]} -gt 0 ] || {
+        echo "mutter is not installed; nothing to do"
+        return 0
+    }
+    line=$(asset_for "$tag" '^mutter-[0-9].*\.aarch64\.rpm$') ||
+        die "no mutter asset in release $tag"
+    IFS=$'\t' read -r mutter_name url <<<"$line"
+    inst=$(installed_evr mutter)
+    avail=$(asset_evr mutter "$mutter_name")
+    if ! component_update_available "$inst" "$avail"; then
+        echo "mutter $inst is up to date (release $avail)"
+        return 0
+    fi
+    for p in "${installed[@]}"; do
+        if [ "$p" = mutter ]; then
+            pat='^mutter-[0-9].*\.aarch64\.rpm$'
+        else
+            pat="^${p}-[0-9].*\.noarch\.rpm$"
+        fi
+        line=$(asset_for "$tag" "$pat") || die "no $p asset in release $tag"
+        IFS=$'\t' read -r name url <<<"$line"
+        names+=("$name")
+        urls+=("$url")
+    done
+    if [ "$dry" -eq 1 ]; then
+        echo "would install from $tag:"
+        printf '  %s\n' "${names[@]}"
+        return 0
+    fi
+    local i
+    for i in "${!names[@]}"; do
+        rpms+=("$(download_asset "${names[i]}" "${urls[i]}" "$dir")")
+    done
+    if line=$(asset_for "$tag" '^MUTTER-SHA256SUMS$' 2>/dev/null); then
+        IFS=$'\t' read -r name url <<<"$line"
+        download_asset "$name" "$url" "$dir" >/dev/null
+        (cd "$dir" && sha256sum -c --ignore-missing MUTTER-SHA256SUMS) ||
+            die "mutter checksum verification failed"
+    fi
+    echo "installing mutter $avail"
+    update_begin
+    dnf -y --nogpgcheck install "${rpms[@]}"
+    if [ -d "$LOCKDIR" ]; then
+        printf '%s\n' "${installed[@]}" > "$LOCKDIR/65-mutter.list"
+    fi
+    update_end
+    echo "mutter updated; reboot or log out so GNOME Shell loads the new compositor"
+}
+
 configure_flatpak_vaapi() {
     command -v flatpak >/dev/null 2>&1 || return 0
     [ -f /usr/lib64/qcom-va-driver-flatpak/qcom_drv_video.so ] || return 0
@@ -1080,7 +1144,7 @@ cmd_all() {
     local latest=${tag:-$DEFAULT_TAG}
     local lf_tag=${libfprint_tag:-$DEFAULT_LIBFPRINT_TAG}
     local fp_tag=${fingerprint_tag:-$DEFAULT_FINGERPRINT_TAG}
-    local up_userspace=0 up_libcamera=0 up_vaapi=0 up_fprint=0
+    local up_userspace=0 up_libcamera=0 up_vaapi=0 up_mutter=0 up_fprint=0
     local inst avail
 
     inst=$(installed_evr gts9wifi-userspace)
@@ -1098,6 +1162,10 @@ cmd_all() {
     avail=$(asset_evr_for "$latest" '^qcom-va-driver-[0-9].*\.aarch64\.rpm$' qcom-va-driver || true)
     if component_update_available "$inst" "$avail"; then up_vaapi=1; fi
 
+    inst=$(installed_evr mutter)
+    avail=$(asset_evr_for "$latest" '^mutter-[0-9].*\.aarch64\.rpm$' mutter || true)
+    if component_update_available "$inst" "$avail"; then up_mutter=1; fi
+
     inst=$(installed_evr libfprint)
     avail=$(asset_evr_for "$lf_tag" '^libfprint-[0-9].*\.aarch64\.rpm$' libfprint || true)
     if component_update_available "$inst" "$avail"; then up_fprint=1; fi
@@ -1105,13 +1173,14 @@ cmd_all() {
     avail=$(asset_evr_for "$fp_tag" '^gts9wifi-fingerprint-[0-9].*\.aarch64\.rpm$' gts9wifi-fingerprint || true)
     if component_update_available "$inst" "$avail"; then up_fprint=1; fi
 
-    if [ "$up_userspace$up_libcamera$up_vaapi$up_fprint" = 0000 ]; then
+    if [ "$up_userspace$up_libcamera$up_vaapi$up_mutter$up_fprint" = 00000 ]; then
         echo "all installed components are up to date"
     elif [ "$dry" -eq 1 ]; then
         echo "would update:"
         if [ "$up_userspace" -eq 1 ]; then echo "  userspace/dynpart ($latest)"; fi
         if [ "$up_libcamera" -eq 1 ]; then echo "  libcamera ($latest)"; fi
         if [ "$up_vaapi" -eq 1 ]; then echo "  vaapi ($latest)"; fi
+        if [ "$up_mutter" -eq 1 ]; then echo "  mutter ($latest)"; fi
         if [ "$up_fprint" -eq 1 ]; then echo "  fingerprint/libfprint ($lf_tag, $fp_tag)"; fi
     else
         tag=$latest
@@ -1126,6 +1195,10 @@ cmd_all() {
         if [ "$up_vaapi" -eq 1 ]; then
             echo "== vaapi =="
             cmd_vaapi
+        fi
+        if [ "$up_mutter" -eq 1 ]; then
+            echo "== mutter =="
+            cmd_mutter
         fi
         tag=
         if [ "$up_fprint" -eq 1 ]; then
@@ -1151,6 +1224,7 @@ case "$cmd" in
     vaapi) cmd_vaapi ;;
     ffmpeg) cmd_ffmpeg ;;
     libcamera) cmd_libcamera ;;
+    mutter) cmd_mutter ;;
     fingerprint) cmd_fingerprint ;;
     calib) cmd_calib ;;
     kernel) cmd_kernel ;;
