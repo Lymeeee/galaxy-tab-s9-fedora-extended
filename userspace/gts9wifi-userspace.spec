@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.128
+Version:        0.17.129
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -371,6 +371,13 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Tue Dec 08 2026 Lymeeee <mr_xunyu@163.com> - 0.17.129-1
+- Switch `gts9wifi-update ffmpeg` from the retired patched ffmpeg-free
+  GitHub release to standard full `ffmpeg` from RPM Fusion Free (enables
+  rpmfusion-free-release if missing, swaps ffmpeg-free -> ffmpeg, and removes
+  the legacy 50-ffmpeg.list versionlock), and update `check`/`check-all` to
+  report `ffmpeg-libs` (full) vs `libavcodec-free` (free only).
+
 * Tue Dec 08 2026 Lymeeee <mr_xunyu@163.com> - 0.17.128-1
 - Remove 88e8000.phy (QMP combo PHY) from 90-gts9wifi-usb-pm.rules so it
   keeps upstream's pm_runtime_forbid() default, preventing post-resume
