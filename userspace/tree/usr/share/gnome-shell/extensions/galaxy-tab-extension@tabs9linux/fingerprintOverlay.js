@@ -37,11 +37,22 @@ const HIT_PADDING = 16;
 const BACKLIGHT_DIR = '/sys/class/backlight/ae94000.dsi.0';
 const NORMAL_MAX_NITS = 420;
 const DEFAULT_FOD_NITS = 750;
-// Cap dimmed background luminance well below 200 nit during HBM capture so
-// pressing the sensor never flashes the surrounding screen.
-const DIM_TARGET_MAX_NITS = 140;
-const DIM_ALPHA_MIN = 0.60;
+// Match the user's current SDR luminance while the panel is in FOD HBM.
+const DIM_TARGET_MAX_NITS = NORMAL_MAX_NITS;
+const DIM_ALPHA_MIN = 0.22;
 const DIM_ALPHA_MAX = 0.92;
+// In HDR (EDR) mode Mutter already attenuates desktop content for 900 nit HBM,
+// so FOD (~750 nit) does not brighten the surround; use a light veil only.
+const DIM_ALPHA_HDR = 0.25;
+const TICK_IDLE_MS = 50;
+const TICK_ACTIVE_MS = 16;
+const DIM_FADE_IN_MS = 85;
+const DIM_FADE_IN_FAST_MS = 60;
+const DIM_FADE_OUT_MS = 160;
+// Hold the dim veil after fod_mode reads 0 so the OLED DDIC finishes switching
+// from 750 nit HBM back to normal brightness before the veil fades out.
+const HBM_EXIT_HOLD_MS = 50;
+const HBM_EXIT_MAX_WAIT_MS = 220;
 // GNOME 50 removed the X11-only input-region chrome option; non-reactive
 // actors stay input-transparent without it.
 function topChromeOptions(trackFullscreen) {
@@ -85,15 +96,17 @@ function fodNitsFromDbv(dbv) {
 }
 
 // Compute the gamma-corrected black overlay alpha needed to keep the non-FOD
-// screen area at min(userNits, DIM_TARGET_MAX_NITS) while the panel is in HBM.
+// screen area matching the user's current luminance while the panel is in HBM.
 function computeHbmDimAlpha() {
+    if (readInt(`${BACKLIGHT_DIR}/hbm_nits`, 0) > 0)
+        return DIM_ALPHA_HDR;
     const raw = readInt(`${BACKLIGHT_DIR}/brightness`, 1024);
     const maxRaw = Math.max(1, readInt(`${BACKLIGHT_DIR}/max_brightness`, 2047));
     const frac = Math.max(0, Math.min(1, raw / maxRaw));
     const userNits = Math.max(2, NORMAL_MAX_NITS * Math.pow(frac, 1.7));
     const fodNits = fodNitsFromDbv(readInt(`${BACKLIGHT_DIR}/fod_brightness`, 1808));
     const targetNits = Math.min(userNits, DIM_TARGET_MAX_NITS);
-    const linearRatio = Math.max(0.004, Math.min(0.25, targetNits / fodNits));
+    const linearRatio = Math.max(0.004, Math.min(0.60, targetNits / fodNits));
     const alpha = 1 - Math.pow(linearRatio, 1 / 2.2);
     return Math.max(DIM_ALPHA_MIN, Math.min(DIM_ALPHA_MAX, alpha));
 }
@@ -166,6 +179,7 @@ function sensorGeometry(rect, transform, width, height) {
 export class FingerprintOverlay {
     constructor() {
         this._container = null;
+        this._dimLayer = null;
         this._area = null;
         this._icon = null;
         this._target = null;
@@ -174,6 +188,9 @@ export class FingerprintOverlay {
         this._transform = 0;
         this._active = false;
         this._pressed = false;
+        this._touchDown = false;
+        this._dimActive = false;
+        this._dimOutTimerId = 0;
         this._dismissed = false;
         this._lightToken = 0;
         this._presentedToken = 0;
@@ -182,6 +199,7 @@ export class FingerprintOverlay {
         this._paintId = 0;
         this._presentTimeoutId = 0;
         this._tickId = 0;
+        this._tickIntervalMs = 0;
         this._nextPulse = 0;
         this._sessionId = null;
         this._sessionLookup = false;
@@ -193,6 +211,11 @@ export class FingerprintOverlay {
     }
 
     enable() {
+        this._dimLayer = new St.Widget({
+            reactive: false,
+            style: 'background-color: #000000;',
+            opacity: 0,
+        });
         this._area = new St.DrawingArea({reactive: false});
         this._area.connect('repaint', actor => this._draw(actor));
         this._icon = new St.Icon({
@@ -205,7 +228,10 @@ export class FingerprintOverlay {
         // The actor spans the monitor but stays input-transparent: the lock
         // screen and GDM already hold a modal grab, so presses are observed
         // through a stage capture handler instead of an actor grab.
+        // _dimLayer sits behind _area so GPU opacity fades never dim the pure
+        // white optical illumination circle over the EL721 sensor.
         this._container = new St.Widget({reactive: false, visible: false});
+        this._container.add_child(this._dimLayer);
         this._container.add_child(this._area);
         this._container.add_child(this._icon);
         Main.layoutManager.addTopChrome(this._container, topChromeOptions(false));
@@ -223,17 +249,19 @@ export class FingerprintOverlay {
 
         this._refreshGeometry();
         this._layout();
-        this._tickId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 50, () => {
-            this._tick();
-            return GLib.SOURCE_CONTINUE;
-        });
+        this._setTickInterval(TICK_IDLE_MS);
     }
 
     disable() {
         if (this._tickId) {
             GLib.source_remove(this._tickId);
             this._tickId = 0;
+            this._tickIntervalMs = 0;
         }
+        this._cancelDimOut();
+        this._dimLayer?.remove_all_transitions();
+        this._dimActive = false;
+        this._touchDown = false;
         this._cancelPresentation();
         this._setCapture(false);
         if (this._monitorsId) {
@@ -249,8 +277,21 @@ export class FingerprintOverlay {
             this._container.destroy();
             this._container = null;
         }
+        this._dimLayer = null;
         this._area = null;
         this._icon = null;
+    }
+
+    _setTickInterval(intervalMs) {
+        if (this._tickId && this._tickIntervalMs === intervalMs)
+            return;
+        if (this._tickId)
+            GLib.source_remove(this._tickId);
+        this._tickIntervalMs = intervalMs;
+        this._tickId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, intervalMs, () => {
+            this._tick();
+            return GLib.SOURCE_CONTINUE;
+        });
     }
 
     _refreshGeometry() {
@@ -291,6 +332,8 @@ export class FingerprintOverlay {
         this._monitor = monitor;
         this._container.set_position(monitor.x, monitor.y);
         this._container.set_size(monitor.width, monitor.height);
+        this._dimLayer?.set_position(0, 0);
+        this._dimLayer?.set_size(monitor.width, monitor.height);
         this._area.set_position(0, 0);
         this._area.set_size(monitor.width, monitor.height);
         const {cx, cy, radius} = sensorGeometry(
@@ -340,19 +383,26 @@ export class FingerprintOverlay {
             if (this._icon)
                 this._icon.visible = this._active && !this._pressed;
             this._area.queue_repaint();
-            if (token)
+            if (token) {
+                this._fadeDimIn(this._dimActive ? DIM_FADE_IN_MS : DIM_FADE_IN_FAST_MS);
                 this._schedulePresentation(token);
-            else
+            } else {
                 this._cancelPresentation();
+                if (!this._touchDown)
+                    this._scheduleDimOut();
+            }
         }
     }
 
     _show(now) {
+        this._cancelDimOut();
         this._layout();
         this._container.show();
         this._raise();
         this._setCapture(true);
         this._pressed = false;
+        this._touchDown = false;
+        this._setTickInterval(TICK_ACTIVE_MS);
         if (this._icon)
             this._icon.visible = true;
         this._area.queue_repaint();
@@ -365,12 +415,18 @@ export class FingerprintOverlay {
         this._setCapture(false);
         this._active = false;
         this._pressed = false;
+        this._touchDown = false;
+        this._setTickInterval(TICK_IDLE_MS);
         if (this._icon)
             this._icon.visible = false;
         this._lightToken = 0;
         this._presentedToken = 0;
-        this._container.hide();
+        this._area?.queue_repaint();
         this._pulse(false);
+        if (this._dimActive)
+            this._scheduleDimOut();
+        else
+            this._container.hide();
     }
 
     _dismiss() {
@@ -379,9 +435,87 @@ export class FingerprintOverlay {
         if (this._sessionId)
             this._callBroker('Cancel', new GLib.Variant('(s)', [this._sessionId]));
         this._dismissed = true;
+        this._pressed = false;
+        this._touchDown = false;
         this._setCapture(false);
-        this._container.hide();
+        this._setTickInterval(TICK_IDLE_MS);
+        if (this._icon)
+            this._icon.visible = false;
+        this._area?.queue_repaint();
         this._cancelPresentation();
+        if (this._dimActive)
+            this._scheduleDimOut();
+        else
+            this._container.hide();
+    }
+
+    _fadeDimIn(durationMs) {
+        if (!this._dimLayer)
+            return;
+        this._cancelDimOut();
+        const targetOpacity = Math.round(computeHbmDimAlpha() * 255);
+        this._dimActive = true;
+        this._dimLayer.remove_all_transitions();
+        this._dimLayer.ease({
+            opacity: targetOpacity,
+            duration: durationMs,
+            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+        });
+    }
+
+    _cancelDimOut() {
+        if (this._dimOutTimerId) {
+            GLib.source_remove(this._dimOutTimerId);
+            this._dimOutTimerId = 0;
+        }
+    }
+
+    _scheduleDimOut() {
+        if (!this._dimLayer || !this._dimActive) {
+            if (!this._active || this._dismissed)
+                this._container?.hide();
+            return;
+        }
+        this._cancelDimOut();
+        const startedAt = GLib.get_monotonic_time();
+        let hbmClearedAt = 0;
+        this._dimOutTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 16, () => {
+            const now = GLib.get_monotonic_time();
+            const fodOn = readInt(`${BACKLIGHT_DIR}/fod_mode`, 0) > 0;
+            if (!fodOn && hbmClearedAt === 0)
+                hbmClearedAt = now;
+            const waitedMs = (now - startedAt) / 1000;
+            const heldMs = hbmClearedAt ? (now - hbmClearedAt) / 1000 : 0;
+            if ((hbmClearedAt && heldMs >= HBM_EXIT_HOLD_MS) ||
+                waitedMs >= HBM_EXIT_MAX_WAIT_MS) {
+                this._dimOutTimerId = 0;
+                this._fadeDimOut();
+                return GLib.SOURCE_REMOVE;
+            }
+            return GLib.SOURCE_CONTINUE;
+        });
+    }
+
+    _fadeDimOut() {
+        if (!this._dimLayer) {
+            this._dimActive = false;
+            if (!this._active || this._dismissed)
+                this._container?.hide();
+            return;
+        }
+        this._dimLayer.remove_all_transitions();
+        this._dimLayer.ease({
+            opacity: 0,
+            duration: DIM_FADE_OUT_MS,
+            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+            onComplete: () => {
+                if (this._dimLayer && this._dimLayer.opacity === 0) {
+                    this._dimActive = false;
+                    if (!this._active || this._dismissed)
+                        this._container?.hide();
+                }
+            },
+        });
     }
 
     // The lock screen's lightbox and the GDM dialog are raised to the top of
@@ -409,6 +543,16 @@ export class FingerprintOverlay {
         if (!this._active || this._dismissed || !this._container?.visible)
             return Clutter.EVENT_PROPAGATE;
         const type = event.type();
+        if (type === Clutter.EventType.TOUCH_END ||
+            type === Clutter.EventType.TOUCH_CANCEL ||
+            type === Clutter.EventType.BUTTON_RELEASE) {
+            if (this._touchDown) {
+                this._touchDown = false;
+                if (!this._lightToken && this._dimActive)
+                    this._scheduleDimOut();
+            }
+            return Clutter.EVENT_PROPAGATE;
+        }
         if (type !== Clutter.EventType.BUTTON_PRESS &&
             type !== Clutter.EventType.TOUCH_BEGIN)
             return Clutter.EVENT_PROPAGATE;
@@ -422,8 +566,12 @@ export class FingerprintOverlay {
         const localX = x - (monitor?.x ?? 0);
         const localY = y - (monitor?.y ?? 0);
         const distance = Math.hypot(localX - target.cx, localY - target.cy);
-        if (distance > target.hitRadius)
+        if (distance > target.hitRadius) {
             this._dismiss();
+        } else {
+            this._touchDown = true;
+            this._fadeDimIn(DIM_FADE_IN_MS);
+        }
         return Clutter.EVENT_PROPAGATE;
     }
 
@@ -431,16 +579,13 @@ export class FingerprintOverlay {
         const cr = area.get_context();
         const [width, height] = area.get_surface_size();
         cr.setOperator(cairo.Operator.SOURCE);
+        cr.setSourceRGBA(0, 0, 0, 0);
+        cr.paint();
         if (this._active && this._pressed) {
             const {cx, cy, radius} = sensorGeometry(
                 this._rect, this._transform, width, height);
-            const dimAlpha = computeHbmDimAlpha();
 
-            // 1. Dim the surrounding screen so HBM never flashes the user.
-            cr.setSourceRGBA(0, 0, 0, dimAlpha);
-            cr.paint();
-
-            // 2. Soft One UI-style cool glow halo outside the optical aperture.
+            // 1. Soft One UI-style cool glow halo outside the optical aperture.
             cr.setOperator(cairo.Operator.OVER);
             const halo = new cairo.RadialGradient(
                 cx, cy, radius * 0.96, cx, cy, radius * 1.55);
@@ -451,30 +596,26 @@ export class FingerprintOverlay {
             cr.arc(cx, cy, radius * 1.55, 0, 2 * Math.PI);
             cr.fill();
 
-            // 3. Undimmed pure white illumination circle over the EL721 sensor.
+            // 2. Undimmed pure white illumination circle over the EL721 sensor.
             cr.setOperator(cairo.Operator.SOURCE);
             cr.setSourceRGBA(1, 1, 1, 1);
             cr.arc(cx, cy, radius, 0, 2 * Math.PI);
             cr.fill();
-        } else {
-            cr.setSourceRGBA(0, 0, 0, 0);
-            cr.paint();
-            if (this._active) {
-                const {cx, cy, radius} = sensorGeometry(
-                    this._rect, this._transform, width, height);
+        } else if (this._active) {
+            const {cx, cy, radius} = sensorGeometry(
+                this._rect, this._transform, width, height);
 
-                // Subtle dark glass badge so the Adwaita fingerprint icon
-                // stays legible on both light and dark wallpapers.
-                cr.setOperator(cairo.Operator.OVER);
-                cr.setSourceRGBA(0.04, 0.05, 0.08, 0.48);
-                cr.arc(cx, cy, radius * 1.04, 0, 2 * Math.PI);
-                cr.fill();
+            // Subtle dark glass badge so the Adwaita fingerprint icon
+            // stays legible on both light and dark wallpapers.
+            cr.setOperator(cairo.Operator.OVER);
+            cr.setSourceRGBA(0.04, 0.05, 0.08, 0.48);
+            cr.arc(cx, cy, radius * 1.04, 0, 2 * Math.PI);
+            cr.fill();
 
-                cr.setSourceRGBA(1, 1, 1, 0.28);
-                cr.setLineWidth(1.8);
-                cr.arc(cx, cy, radius * 1.04, 0, 2 * Math.PI);
-                cr.stroke();
-            }
+            cr.setSourceRGBA(1, 1, 1, 0.28);
+            cr.setLineWidth(1.8);
+            cr.arc(cx, cy, radius * 1.04, 0, 2 * Math.PI);
+            cr.stroke();
         }
         cr.$dispose();
     }
@@ -493,7 +634,7 @@ export class FingerprintOverlay {
             }
             this._disconnectPaint();
             this._presentTimeoutId = GLib.timeout_add(
-                GLib.PRIORITY_DEFAULT, 35, () => {
+                GLib.PRIORITY_DEFAULT, 45, () => {
                     this._presentTimeoutId = 0;
                     this._present(token);
                     return GLib.SOURCE_REMOVE;
