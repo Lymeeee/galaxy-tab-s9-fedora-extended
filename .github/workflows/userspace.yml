@@ -43,7 +43,6 @@ jobs:
               sh -n /work/userspace/tree/usr/libexec/gts9wifi-mirrors
               sh -n /work/userspace/tree/usr/libexec/gts9wifi-protect
               sh -n /work/userspace/tree/usr/libexec/gts9wifi-ime
-              sh -n /work/userspace/tree/usr/libexec/gts9wifi-powerkey-mode
               sh -n /work/userspace/tree/usr/libexec/gts9wifi-charge-guard
               sh -n /work/userspace/tree/usr/libexec/gts9wifi-keyboard-fw
               sh -n /work/userspace/tree/usr/libexec/gts9wifi-panel-coldboot-check
