@@ -207,6 +207,10 @@ export class FingerprintOverlay {
         this._sessionId = null;
         this._sessionLookup = false;
         this._pulsePending = null;
+        this._cancelPending = false;
+        this._swallowButton = 0;
+        this._swallowTouchSeq = null;
+        this._swallowTimeoutId = 0;
         this._brokerErrorLogged = false;
         this._monitorsId = 0;
         this._sessionModeId = 0;
@@ -259,6 +263,7 @@ export class FingerprintOverlay {
 
         this._refreshGeometry();
         this._layout();
+        this._ensureSession();
         this._setTickInterval(TICK_IDLE_MS);
     }
 
@@ -272,6 +277,8 @@ export class FingerprintOverlay {
         this._dimLayer?.remove_all_transitions();
         this._dimActive = false;
         this._touchDown = false;
+        this._cancelPending = false;
+        this._clearSwallow();
         this._cancelPresentation();
         this._setCapture(false);
         if (this._monitorsId) {
@@ -298,6 +305,8 @@ export class FingerprintOverlay {
         try {
             const ctx = global.stage.get_context();
             if (ctx && Clutter.ColorStateParams?.new_full) {
+                const primaries = Clutter.Colorspace.to_primaries(
+                    Clutter.Colorspace.SRGB);
                 // High max_lum/ref_lum ratio guarantees luminance_mapping >= 1.0
                 // across the entire HDR brightness slider (10..420 nit), keeping
                 // the optical FOD circle at full 900 nit peak even in HDR mode.
@@ -305,15 +314,15 @@ export class FingerprintOverlay {
                     ctx,
                     Clutter.Colorspace.SRGB,
                     Clutter.TransferFunction.GAMMA22,
-                    null,
+                    primaries,
                     -1.0,
                     0.0005,
                     10000.0,
                     80.0,
                     10000.0);
             }
-        } catch {
-            // Fall back to default sRGB color state if unavailable.
+        } catch (error) {
+            console.warn(`Galaxy Tab fingerprint peak color state failed: ${error}`);
         }
         return null;
     }
@@ -451,6 +460,8 @@ export class FingerprintOverlay {
 
     _show(now) {
         this._cancelDimOut();
+        this._cancelPending = false;
+        this._clearSwallow();
         this._hdrActive = readInt(`${BACKLIGHT_DIR}/hbm_nits`, 0) > 0;
         this._layout();
         this._container.show();
@@ -469,8 +480,10 @@ export class FingerprintOverlay {
 
     _finishHide() {
         this._cancelPresentation();
-        this._setCapture(false);
+        this._cancelPending = false;
         this._active = false;
+        if (!this._swallowButton && !this._swallowTouchSeq)
+            this._setCapture(false);
         this._hdrActive = false;
         this._pressed = false;
         this._touchDown = false;
@@ -488,16 +501,55 @@ export class FingerprintOverlay {
             this._container.hide();
     }
 
-    _dismiss() {
+    _clearSwallow() {
+        if (this._swallowTimeoutId) {
+            GLib.source_remove(this._swallowTimeoutId);
+            this._swallowTimeoutId = 0;
+        }
+        this._swallowButton = 0;
+        this._swallowTouchSeq = null;
+        if (!this._active || this._dismissed)
+            this._setCapture(false);
+    }
+
+    _armSwallow(event) {
+        this._clearSwallow();
+        const type = event.type();
+        if (type === Clutter.EventType.TOUCH_BEGIN)
+            this._swallowTouchSeq = event.get_event_sequence();
+        else if (type === Clutter.EventType.BUTTON_PRESS)
+            this._swallowButton = event.get_button();
+        if (!this._swallowTouchSeq && !this._swallowButton) {
+            this._setCapture(false);
+            return;
+        }
+        this._setCapture(true);
+        this._swallowTimeoutId = GLib.timeout_add(
+            GLib.PRIORITY_DEFAULT, 1500, () => {
+                this._swallowTimeoutId = 0;
+                this._clearSwallow();
+                return GLib.SOURCE_REMOVE;
+            });
+    }
+
+    _dismiss(swallowEvent = null) {
         if (!this._active)
             return;
-        if (this._sessionId)
+        if (this._sessionId) {
+            this._cancelPending = false;
             this._callBroker('Cancel', new GLib.Variant('(s)', [this._sessionId]));
+        } else {
+            this._cancelPending = true;
+            this._ensureSession();
+        }
         this._dismissed = true;
         this._pressed = false;
         this._touchDown = false;
         this._syncAperture();
-        this._setCapture(false);
+        if (swallowEvent)
+            this._armSwallow(swallowEvent);
+        else
+            this._setCapture(false);
         this._setTickInterval(TICK_IDLE_MS);
         if (this._icon)
             this._icon.visible = false;
@@ -580,12 +632,11 @@ export class FingerprintOverlay {
         });
     }
 
-    // The lock screen's lightbox and the GDM dialog are raised to the top of
-    // uiGroup, above our top chrome; keep the target above them so the card
-    // is not dimmed into the dark shade.  The shield raises its lightbox
-    // during the fade, so re-check while the target is up.
+    // Keep the overlay above the lock screen's lightbox, the GDM dialog, and
+    // user-mode ModalDialog (polkit) lightboxes so none of them dim the optical
+    // illumination circle.  The container stays non-reactive (input-transparent).
     _raise() {
-        if (!this._container?.visible || Main.sessionMode.currentMode === 'user')
+        if (!this._container?.visible)
             return;
         if (Main.uiGroup.get_last_child() !== this._container)
             Main.uiGroup.set_child_above_sibling(this._container, null);
@@ -602,9 +653,25 @@ export class FingerprintOverlay {
     }
 
     _onCapturedEvent(event) {
+        const type = event.type();
+        if (this._swallowTouchSeq &&
+            (type === Clutter.EventType.TOUCH_UPDATE ||
+             type === Clutter.EventType.TOUCH_END ||
+             type === Clutter.EventType.TOUCH_CANCEL) &&
+            event.get_event_sequence() === this._swallowTouchSeq) {
+            if (type === Clutter.EventType.TOUCH_END ||
+                type === Clutter.EventType.TOUCH_CANCEL)
+                this._clearSwallow();
+            return Clutter.EVENT_STOP;
+        }
+        if (this._swallowButton &&
+            type === Clutter.EventType.BUTTON_RELEASE &&
+            event.get_button() === this._swallowButton) {
+            this._clearSwallow();
+            return Clutter.EVENT_STOP;
+        }
         if (!this._active || this._dismissed || !this._container?.visible)
             return Clutter.EVENT_PROPAGATE;
-        const type = event.type();
         if (type === Clutter.EventType.TOUCH_END ||
             type === Clutter.EventType.TOUCH_CANCEL ||
             type === Clutter.EventType.BUTTON_RELEASE) {
@@ -629,7 +696,8 @@ export class FingerprintOverlay {
         const localY = y - (monitor?.y ?? 0);
         const distance = Math.hypot(localX - target.cx, localY - target.cy);
         if (distance > target.hitRadius) {
-            this._dismiss();
+            this._dismiss(event);
+            return Clutter.EVENT_STOP;
         } else {
             this._touchDown = true;
             this._fadeDimIn(DIM_FADE_IN_MS);
@@ -756,11 +824,20 @@ export class FingerprintOverlay {
                 } catch {
                     this._sessionId = null;
                 }
-                if (this._sessionId && this._pulsePending !== null) {
-                    const pending = this._pulsePending;
-                    this._pulsePending = null;
-                    this._callBroker('Pulse',
-                        new GLib.Variant('(sb)', [this._sessionId, pending]));
+                if (this._sessionId) {
+                    if (this._cancelPending) {
+                        this._cancelPending = false;
+                        this._pulsePending = null;
+                        this._callBroker('Pulse',
+                            new GLib.Variant('(sb)', [this._sessionId, true]));
+                        this._callBroker('Cancel',
+                            new GLib.Variant('(s)', [this._sessionId]));
+                    } else if (this._pulsePending !== null) {
+                        const pending = this._pulsePending;
+                        this._pulsePending = null;
+                        this._callBroker('Pulse',
+                            new GLib.Variant('(sb)', [this._sessionId, pending]));
+                    }
                 }
             });
     }
