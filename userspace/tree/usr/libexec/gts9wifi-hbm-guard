@@ -1,0 +1,155 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+"""Thermal and battery safety guard for ANA38407 OLED HBM (421..900 nits).
+
+Monitors the chassis/battery thermistor (sm5714-battery) and discharge state,
+and dynamically caps /sys/class/backlight/ae94000.dsi.0/hbm_max_nits so HDR
+or outdoor HBM cannot overheat the panel or brown out a low battery.
+"""
+
+from pathlib import Path
+import signal
+import sys
+import time
+
+BACKLIGHT_DIR = Path("/sys/class/backlight/ae94000.dsi.0")
+HBM_MAX_NITS_PATH = BACKLIGHT_DIR / "hbm_max_nits"
+BATTERY_DIR = Path("/sys/class/power_supply/sm5714-battery")
+
+POLL_INTERVAL_S = 5.0
+FULL_HBM_NITS = 900
+DERATED_MIN_NITS = 620
+
+TEMP_DERATE_START_C = 38.0
+TEMP_CUTOFF_C = 42.0
+TEMP_RECOVER_C = 39.0
+
+BATT_CUTOFF_PCT = 15
+BATT_RECOVER_PCT = 18
+
+_running = True
+
+
+def _handle_stop(_signum, _frame):
+    global _running
+    _running = False
+
+
+def _read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _read_int(path: Path):
+    text = _read_text(path)
+    if not text:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
+def compute_ceiling(
+    temp_c,
+    capacity,
+    status: str,
+    thermal_lockout: bool,
+    battery_lockout: bool,
+):
+    # Low-battery lockout with hysteresis (only while discharging).
+    discharging = status.lower() == "discharging"
+    if not discharging:
+        battery_lockout = False
+    elif capacity is not None:
+        if capacity < BATT_CUTOFF_PCT:
+            battery_lockout = True
+        elif capacity >= BATT_RECOVER_PCT:
+            battery_lockout = False
+
+    # Thermal lockout with hysteresis.
+    if temp_c is not None:
+        if temp_c >= TEMP_CUTOFF_C:
+            thermal_lockout = True
+        elif temp_c <= TEMP_RECOVER_C:
+            thermal_lockout = False
+
+    if battery_lockout or thermal_lockout:
+        return 0, thermal_lockout, battery_lockout
+
+    if temp_c is None or temp_c <= TEMP_DERATE_START_C:
+        return FULL_HBM_NITS, thermal_lockout, battery_lockout
+
+    # Smooth linear derating from 900 -> 620 nits across 38..42 C, rounded to
+    # 10-nit steps to avoid sysfs churn on 0.1 C sensor jitter.
+    span = TEMP_CUTOFF_C - TEMP_DERATE_START_C
+    ratio = min(1.0, max(0.0, (temp_c - TEMP_DERATE_START_C) / span))
+    nits = FULL_HBM_NITS - ratio * (FULL_HBM_NITS - DERATED_MIN_NITS)
+    stepped = int(round(nits / 10.0) * 10)
+    stepped = max(DERATED_MIN_NITS, min(FULL_HBM_NITS, stepped))
+    return stepped, thermal_lockout, battery_lockout
+
+
+def _write_ceiling(value: int) -> bool:
+    try:
+        HBM_MAX_NITS_PATH.write_text(f"{value}\n", encoding="utf-8")
+        return True
+    except OSError as exc:
+        print(f"gts9wifi-hbm-guard: failed writing {value} to {HBM_MAX_NITS_PATH}: {exc}",
+              file=sys.stderr, flush=True)
+        return False
+
+
+def main() -> int:
+    signal.signal(signal.SIGTERM, _handle_stop)
+    signal.signal(signal.SIGINT, _handle_stop)
+
+    if not HBM_MAX_NITS_PATH.exists():
+        print("gts9wifi-hbm-guard: hbm_max_nits not present on this kernel; exiting",
+              flush=True)
+        return 0
+
+    thermal_lockout = False
+    battery_lockout = False
+    last_written = None
+
+    while _running:
+        temp_raw = _read_int(BATTERY_DIR / "temp")
+        temp_c = (temp_raw / 10.0) if temp_raw is not None else None
+        capacity = _read_int(BATTERY_DIR / "capacity")
+        status = _read_text(BATTERY_DIR / "status")
+
+        ceiling, thermal_lockout, battery_lockout = compute_ceiling(
+            temp_c, capacity, status, thermal_lockout, battery_lockout
+        )
+
+        if ceiling != last_written:
+            if _write_ceiling(ceiling):
+                reason = []
+                if thermal_lockout:
+                    reason.append("thermal-cutoff")
+                if battery_lockout:
+                    reason.append("low-battery")
+                if not reason and ceiling < FULL_HBM_NITS:
+                    reason.append("thermal-derate")
+                tag = ",".join(reason) if reason else "nominal"
+                t_str = f"{temp_c:.1f}C" if temp_c is not None else "n/a"
+                c_str = f"{capacity}%" if capacity is not None else "n/a"
+                print(
+                    f"gts9wifi-hbm-guard: hbm_max_nits={ceiling} ({tag}, temp={t_str}, batt={c_str} {status})",
+                    flush=True,
+                )
+                last_written = ceiling
+
+        # Interruptible sleep so SIGTERM exits promptly.
+        deadline = time.monotonic() + POLL_INTERVAL_S
+        while _running and time.monotonic() < deadline:
+            time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

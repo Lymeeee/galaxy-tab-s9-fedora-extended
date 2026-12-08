@@ -98,52 +98,6 @@ function computeHbmDimAlpha() {
     return Math.max(DIM_ALPHA_MIN, Math.min(DIM_ALPHA_MAX, alpha));
 }
 
-function drawFingerprintGlyph(cr, cx, cy, scale) {
-    cr.save();
-    cr.translate(cx, cy);
-    cr.setLineCap(cairo.LineCap.ROUND);
-    cr.setLineWidth(Math.max(2, scale * 0.11));
-    cr.setSourceRGBA(1, 1, 1, 0.92);
-
-    // Outer ridge arcs (classic One UI minimalist fingerprint ridges).
-    cr.newPath();
-    cr.arc(0, scale * 0.08, scale * 0.95, -Math.PI * 0.84, -Math.PI * 0.16);
-    cr.stroke();
-
-    cr.newPath();
-    cr.arc(0, scale * 0.12, scale * 0.72, -Math.PI * 0.92, -Math.PI * 0.08);
-    cr.stroke();
-
-    cr.newPath();
-    cr.arc(0, scale * 0.14, scale * 0.72, Math.PI * 0.14, Math.PI * 0.44);
-    cr.stroke();
-
-    cr.newPath();
-    cr.arc(0, scale * 0.14, scale * 0.72, Math.PI * 0.58, Math.PI * 0.86);
-    cr.stroke();
-
-    // Middle ridge loop.
-    cr.newPath();
-    cr.arc(0, scale * 0.16, scale * 0.48, -Math.PI * 0.95, Math.PI * 0.30);
-    cr.stroke();
-
-    cr.newPath();
-    cr.arc(0, scale * 0.16, scale * 0.48, Math.PI * 0.52, Math.PI * 0.88);
-    cr.stroke();
-
-    // Inner core ridge.
-    cr.newPath();
-    cr.arc(0, scale * 0.18, scale * 0.24, -Math.PI * 0.95, Math.PI * 0.42);
-    cr.stroke();
-
-    cr.newPath();
-    cr.moveTo(0, scale * 0.16);
-    cr.lineTo(0, scale * 0.54);
-    cr.stroke();
-
-    cr.restore();
-}
-
 function parseActiveLease(contents, now) {
     const match = /^active ([0-9]+)(?: [a-z]+)?\n?$/.exec(contents ?? '');
     if (!match)
@@ -213,6 +167,7 @@ export class FingerprintOverlay {
     constructor() {
         this._container = null;
         this._area = null;
+        this._icon = null;
         this._target = null;
         this._monitor = null;
         this._rect = DEFAULT_FOD_RECT;
@@ -240,12 +195,19 @@ export class FingerprintOverlay {
     enable() {
         this._area = new St.DrawingArea({reactive: false});
         this._area.connect('repaint', actor => this._draw(actor));
+        this._icon = new St.Icon({
+            icon_name: 'auth-fingerprint-symbolic',
+            reactive: false,
+            style: 'color: rgba(255, 255, 255, 0.92);',
+            visible: false,
+        });
 
         // The actor spans the monitor but stays input-transparent: the lock
         // screen and GDM already hold a modal grab, so presses are observed
         // through a stage capture handler instead of an actor grab.
         this._container = new St.Widget({reactive: false, visible: false});
         this._container.add_child(this._area);
+        this._container.add_child(this._icon);
         Main.layoutManager.addTopChrome(this._container, topChromeOptions(false));
 
         this._monitorsId = Main.layoutManager.connect('monitors-changed', () => {
@@ -288,6 +250,7 @@ export class FingerprintOverlay {
             this._container = null;
         }
         this._area = null;
+        this._icon = null;
     }
 
     _refreshGeometry() {
@@ -337,6 +300,14 @@ export class FingerprintOverlay {
             cy,
             hitRadius: radius + RING_WIDTH / 2 + HIT_PADDING,
         };
+        if (this._icon) {
+            const iconSize = Math.max(24, Math.round(radius * 1.15));
+            this._icon.icon_size = iconSize;
+            this._icon.set_size(iconSize, iconSize);
+            this._icon.set_position(
+                Math.round(cx - iconSize / 2),
+                Math.round(cy - iconSize / 2));
+        }
         this._area.queue_repaint();
     }
 
@@ -366,6 +337,8 @@ export class FingerprintOverlay {
             this._lightToken = token;
             this._pressed = token > 0;
             this._presentedToken = 0;
+            if (this._icon)
+                this._icon.visible = this._active && !this._pressed;
             this._area.queue_repaint();
             if (token)
                 this._schedulePresentation(token);
@@ -380,6 +353,8 @@ export class FingerprintOverlay {
         this._raise();
         this._setCapture(true);
         this._pressed = false;
+        if (this._icon)
+            this._icon.visible = true;
         this._area.queue_repaint();
         this._pulse(true);
         this._nextPulse = now + 250_000;
@@ -390,6 +365,8 @@ export class FingerprintOverlay {
         this._setCapture(false);
         this._active = false;
         this._pressed = false;
+        if (this._icon)
+            this._icon.visible = false;
         this._lightToken = 0;
         this._presentedToken = 0;
         this._container.hide();
@@ -486,19 +463,17 @@ export class FingerprintOverlay {
                 const {cx, cy, radius} = sensorGeometry(
                     this._rect, this._transform, width, height);
 
-                // Subtle dark translucent badge so the target stays legible on
-                // both light and dark wallpapers without dimming the screen.
+                // Subtle dark glass badge so the Adwaita fingerprint icon
+                // stays legible on both light and dark wallpapers.
                 cr.setOperator(cairo.Operator.OVER);
-                cr.setSourceRGBA(0.05, 0.06, 0.08, 0.58);
-                cr.arc(cx, cy, radius * 1.08, 0, 2 * Math.PI);
+                cr.setSourceRGBA(0.04, 0.05, 0.08, 0.48);
+                cr.arc(cx, cy, radius * 1.04, 0, 2 * Math.PI);
                 cr.fill();
 
-                cr.setSourceRGBA(1, 1, 1, 0.36);
-                cr.setLineWidth(RING_WIDTH);
+                cr.setSourceRGBA(1, 1, 1, 0.28);
+                cr.setLineWidth(1.8);
                 cr.arc(cx, cy, radius * 1.04, 0, 2 * Math.PI);
                 cr.stroke();
-
-                drawFingerprintGlyph(cr, cx, cy, radius * 0.56);
             }
         }
         cr.$dispose();

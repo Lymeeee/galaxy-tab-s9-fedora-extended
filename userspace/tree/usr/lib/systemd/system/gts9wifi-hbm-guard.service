@@ -1,0 +1,14 @@
+[Unit]
+Description=Galaxy Tab S9 OLED HBM thermal and battery safety guard
+ConditionPathExists=/sys/class/backlight/ae94000.dsi.0/hbm_max_nits
+After=systemd-udevd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/gts9wifi-hbm-guard
+Restart=on-failure
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
