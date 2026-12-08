@@ -1,0 +1,43 @@
+From: Lymeeee <mr_xunyu@163.com>
+Date: Tue, 8 Dec 2026 14:00:00 +0800
+Subject: [PATCH] drm/msm/dpu: enable 8-bpc PingPong hardware dithering
+
+Mainline _dpu_encoder_setup_dither() only configures the PingPong dither
+block for 6-bpc panels and disables it for 8-bpc panels, even though
+dpu_hw_pp_setup_dither() already maps 8-bpc (dither_depth_map[8] = 2)
+and SM8550 PingPong blocks expose the v2.0 dither sub-block.
+
+On 8-bpc OLED panels driven with 10-bit framebuffers (e.g. XRGB2101010
+from Mutter / HDR pipelines), disabling PP dither truncates the low two
+bits and introduces gradient banding, especially when SDR content is
+dimmed in EDR/HDR headroom mode.
+
+Enable spatial 4x4 PingPong dithering (temporal_en = 0) for 8-bpc DSI
+panels so 10-bit scanout buffers are hardware-dithered to 8-bpc with
+zero GPU overhead.
+
+Signed-off-by: Lymeeee <mr_xunyu@163.com>
+---
+ drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -399,6 +399,13 @@ static void _dpu_encoder_setup_dither(struct dpu_hw_pingpong *hw_pp, unsigned bp
+ 		dither_cfg.c3_bitdepth = 6;
+ 		dither_cfg.temporal_en = 0;
+ 		break;
++	case 8:
++		dither_cfg.c0_bitdepth = 8;
++		dither_cfg.c1_bitdepth = 8;
++		dither_cfg.c2_bitdepth = 8;
++		dither_cfg.c3_bitdepth = 8;
++		dither_cfg.temporal_en = 0;
++		break;
+ 	default:
+ 		hw_pp->ops.setup_dither(hw_pp, NULL);
+ 		return;
+-- 
+2.47.0
