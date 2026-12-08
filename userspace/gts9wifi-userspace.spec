@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.120
+Version:        0.17.121
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -304,6 +304,8 @@ fi
 %{_unitdir}/gts9wifi-rtc-anchor.timer
 %{_udevrulesdir}/90-gts9wifi-spen-no-wakeup.rules
 %{_prefix}/lib/modules-load.d/90-gts9wifi-rtc.conf
+%dir %{_unitdir}/gts9wifi-adsp-boot.service.d
+%{_unitdir}/gts9wifi-adsp-boot.service.d/10-gts9wifi-no-delay.conf
 %dir %{_unitdir}/gts9wifi-panel-coldboot-recover.service.d
 %{_unitdir}/gts9wifi-panel-coldboot-recover.service.d/10-gts9wifi-fast-path.conf
 %{_udevrulesdir}/72-gts9wifi-charger-perms.rules
@@ -358,6 +360,17 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Tue Dec 08 2026 Lymeeee <mr_xunyu@163.com> - 0.17.121-1
+- Add gts9wifi-adsp-boot.service.d/10-gts9wifi-no-delay.conf to drop the
+  25s ExecStartPre sleep so ADSP boots immediately after panel cold-boot
+  recovery (~6.8s) instead of late during GDM idle (~32s), fixing battery
+  GDM idle hard resets.
+- Allow GDM's dynamic greeter user to write SM5440 charge_hold* and SM5714
+  fast_charge in 72-gts9wifi-charger-perms.rules so gts9wifi-charge-mode
+  does not spam Permission denied on the login screen.
+- Use GLibUnix.signal_add (with GLib.unix_signal_add fallback) in
+  gts9wifi-charge-mode to silence PyGIDeprecationWarning.
+
 * Thu Dec 03 2026 Lymeeee <mr_xunyu@163.com> - 0.17.120-1
 - Update default PipeWire speaker EQ (90-gts9wifi-speaker-eq.conf) to match
   tuned user profile (Bass Enhancer level_out=0.43, drive=6.0, blend=-2.0,
