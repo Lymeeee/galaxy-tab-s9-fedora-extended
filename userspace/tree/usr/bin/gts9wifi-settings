@@ -786,14 +786,14 @@ class Settings(Adw.Application):
 
         components = Adw.PreferencesGroup(
             title='组件更新',
-            description='更新 userspace、dynpart、libcamera、VA-API 和指纹组件；'
+            description='更新 userspace、dynpart、libcamera、VA-API、Mutter (HDR) 和指纹组件；'
                         '内核请在下方单独刷写。')
         self.action_row(components, '一键更新所有组件',
             '安装所有已安装组件的 RPM 更新（不含内核）。',
             '更新', lambda: self.confirm_simple(
                 '更新所有组件？',
                 '从 GitHub Releases 下载并安装 userspace、dynpart、'
-                'libcamera、VA-API 和指纹的更新（不含内核）。'
+                'libcamera、VA-API、Mutter (HDR) 和指纹的更新（不含内核）。'
                 '完成后可能需要重启或重新登录。',
                 lambda: self.open_terminal(['pkexec', UPDATE, 'all'])))
         page.add(components)
@@ -909,6 +909,7 @@ class Settings(Adw.Application):
             ('keyboard', '键盘控制器'),
             ('keyboard_fw', '键盘固件'),
             ('vaapi', 'VA-API 驱动'),
+            ('mutter', 'Mutter (HDR)'),
             ('vendor', '/vendor分区'),
         ]:
             row = Adw.ActionRow(title=title, subtitle='…')
@@ -936,6 +937,7 @@ class Settings(Adw.Application):
         rows['keyboard_fw'].set_subtitle(
             '已安装' if os.path.exists(KEYBOARD_FW) else '未安装（V37 固件）')
         rows['vaapi'].set_subtitle(rpm('qcom-va-driver'))
+        rows['mutter'].set_subtitle(rpm('mutter'))
         rows['vendor'].set_subtitle(
             '已只读挂载' if os.path.ismount('/vendor') else '未挂载')
 
