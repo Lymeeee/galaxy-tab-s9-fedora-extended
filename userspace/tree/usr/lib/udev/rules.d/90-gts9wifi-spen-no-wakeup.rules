@@ -1,5 +1,0 @@
-# The S Pen Wacom WEZ01 charger/cradle I2C device (10-0056) registers a wakeup
-# source that fires on pen removal / cradle charge updates and wakes the tablet
-# from suspend.  Disable wakeup on the I2C device itself (its power_supply child
-# gts9wifi-spen has no power/wakeup attribute).
-ACTION=="add|change|bind", SUBSYSTEM=="i2c", KERNEL=="10-0056", TEST=="power/wakeup", ATTR{power/wakeup}="disabled"

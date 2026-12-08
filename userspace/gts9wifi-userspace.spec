@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.122
+Version:        0.17.123
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -116,6 +116,11 @@ udevadm control --reload-rules >/dev/null 2>&1 || :
 udevadm trigger --subsystem-match=block >/dev/null 2>&1 || :
 # 0.17.2: double-tap-to-wake was removed from the kernel driver.
 rm -f /usr/lib/udev/rules.d/71-gts9wifi-touchscreen-perms.rules
+# 0.17.123: restore Wacom WEZ01 (10-0056) wakeup if 0.17.122 disabled it so
+# keyboard folio lid-open wake works immediately without rebooting.
+if [ -w /sys/bus/i2c/devices/10-0056/power/wakeup ]; then
+    echo enabled > /sys/bus/i2c/devices/10-0056/power/wakeup 2>/dev/null || :
+fi
 systemctl daemon-reload >/dev/null 2>&1 || :
 # The dynpart mount units depend on a mapper device unit this kernel never
 # creates; mount the mapper directly from the userspace helper instead.
@@ -302,7 +307,6 @@ fi
 %{_unitdir}/gts9wifi-rtc-time.service
 %{_unitdir}/gts9wifi-rtc-anchor.service
 %{_unitdir}/gts9wifi-rtc-anchor.timer
-%{_udevrulesdir}/90-gts9wifi-spen-no-wakeup.rules
 %{_prefix}/lib/modules-load.d/90-gts9wifi-rtc.conf
 %dir %{_unitdir}/gts9wifi-adsp-boot.service.d
 %{_unitdir}/gts9wifi-adsp-boot.service.d/10-gts9wifi-no-delay.conf
@@ -362,6 +366,13 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Tue Dec 08 2026 Lymeeee <mr_xunyu@163.com> - 0.17.123-1
+- Remove 90-gts9wifi-spen-no-wakeup.rules: the wacom-wez01 kernel driver
+  already disables wakeup on its pen power_supply child and masks the S Pen
+  dock IRQ during suspend, while keeping 10-0056's data IRQ armed for Book
+  Cover Keyboard lid-open wake. Disabling 10-0056 power/wakeup in 0.17.122
+  broke lid-open resume. Re-enable 10-0056 power/wakeup in %post on upgrade.
+
 * Tue Dec 08 2026 Lymeeee <mr_xunyu@163.com> - 0.17.122-1
 - Fix 90-gts9wifi-spen-no-wakeup.rules to disable power/wakeup on the actual
   Wacom WEZ01 I2C device (10-0056) instead of its power_supply child
