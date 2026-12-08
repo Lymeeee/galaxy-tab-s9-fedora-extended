@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.124
+Version:        0.17.125
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -145,6 +145,7 @@ systemctl enable --now gts9wifi-device-name.service >/dev/null 2>&1 || :
 systemctl enable gts9wifi-rtc-time.service >/dev/null 2>&1 || :
 systemctl enable --now gts9wifi-rtc-anchor.timer >/dev/null 2>&1 || :
 systemctl enable gts9wifi-cover-boot-guard.service >/dev/null 2>&1 || :
+systemctl enable --now gts9wifi-hbm-guard.service >/dev/null 2>&1 || :
 systemctl enable --now irqbalance.service >/dev/null 2>&1 || :
 # Wire GNOME's native power-profile switcher (tuned-ppd) to the GTS9
 # SM8550-AC profiles and retire the standalone boot-time power service.
@@ -226,6 +227,7 @@ if [ "$1" = 0 ]; then
     systemctl disable --now gts9wifi-rtc-time.service >/dev/null 2>&1 || :
     systemctl disable --now gts9wifi-rtc-anchor.timer >/dev/null 2>&1 || :
     systemctl disable gts9wifi-cover-boot-guard.service >/dev/null 2>&1 || :
+    systemctl disable --now gts9wifi-hbm-guard.service >/dev/null 2>&1 || :
 fi
 if [ "$1" = 0 ] && command -v plymouth-set-default-theme >/dev/null 2>&1; then
     plymouth-set-default-theme spinner >/dev/null 2>&1 || :
@@ -268,6 +270,7 @@ fi
 %{_libexecdir}/gts9wifi-android-mounts
 %{_libexecdir}/gts9wifi-rtc-time
 %{_libexecdir}/gts9wifi-charge-guard
+%{_libexecdir}/gts9wifi-hbm-guard
 %{_libexecdir}/gts9wifi-charge-mode
 %{_libexecdir}/gts9wifi-cover-boot-guard
 %{_libexecdir}/gts9wifi-keyboard-fw
@@ -299,6 +302,7 @@ fi
 %{_unitdir}/gts9wifi-charge-guard.service
 %{_unitdir}/gts9wifi-charge-guard.timer
 %{_unitdir}/gts9wifi-cover-boot-guard.service
+%{_unitdir}/gts9wifi-hbm-guard.service
 %{_unitdir}/gts9wifi-keyboard-fw.service
 %{_unitdir}/gts9wifi-spen-remote.service
 %{_unitdir}/gts9wifi-nologs.service
@@ -315,6 +319,7 @@ fi
 %dir %{_unitdir}/gts9wifi-panel-coldboot-recover.service.d
 %{_unitdir}/gts9wifi-panel-coldboot-recover.service.d/10-gts9wifi-fast-path.conf
 %{_udevrulesdir}/72-gts9wifi-charger-perms.rules
+%{_udevrulesdir}/72-gts9wifi-panel-hbm-perms.rules
 %{_udevrulesdir}/60-gts9wifi-sd-uuid.rules
 %{_udevrulesdir}/90-gts9wifi-hide-internal.rules
 %{_udevrulesdir}/90-gts9wifi-hide-camss-video.rules
@@ -366,6 +371,14 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Tue Dec 08 2026 Lymeeee <mr_xunyu@163.com> - 0.17.125-1
+- Switch fingerprintOverlay.js idle glyph from hand-drawn arcs to GNOME's
+  native Adwaita auth-fingerprint-symbolic St.Icon.
+- Add gts9wifi-hbm-guard daemon + systemd service to enforce OLED HBM thermal
+  derating/cutoff (38-42 C) and low-battery lockout (<15% discharging) via
+  hbm_max_nits, plus 72-gts9wifi-panel-hbm-perms.rules granting group video
+  write access to hbm_nits.
+
 * Tue Dec 08 2026 Lymeeee <mr_xunyu@163.com> - 0.17.124-1
 - Redesign fingerprintOverlay.js in One UI style: idle translucent dark badge
   with centered fingerprint glyph; on press, apply a gamma-corrected dynamic
