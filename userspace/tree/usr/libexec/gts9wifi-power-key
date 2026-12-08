@@ -412,8 +412,6 @@ class PowerKey:
 
 
 def main():
-    if not os.path.exists('/etc/gts9wifi/power-key-enabled'):
-        return 0
     dev = find_device()
     if dev is None:
         print('pmic_pwrkey input device not found', file=sys.stderr)
