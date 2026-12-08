@@ -25,6 +25,8 @@ loader.exec_module(module)
 MAGIC = b"\xd0\x0d\xfe\xed"
 ADDR = "00:2B:70:33:A9:D0"
 LE = bytes.fromhex(ADDR.replace(":", ""))[::-1]
+WIFI_ADDR = "00:2B:70:33:A9:D1"
+WIFI_BE = bytes.fromhex(WIFI_ADDR.replace(":", ""))
 
 
 def dtb(total):
@@ -46,6 +48,8 @@ assert module.find_appended_dtb(b"\x00" * 100, 100) is None
 
 assert module.parse_address(ADDR) == LE
 assert module.parse_address("not-an-address") is None
+assert module.parse_wifi_address(WIFI_ADDR) == WIFI_BE
+assert module.parse_wifi_address("not-an-address") is None
 
 DTS = """
 /dts-v1/;
@@ -58,17 +62,24 @@ DTS = """
                 };
             };
         };
+        pcie@1c00000 {
+            pcie@0 {
+                wifi@0 {
+                    compatible = "pci17cb,1103";
+                };
+            };
+        };
     };
 };
 """
 
 
-def prop_of(blob):
+def prop_of(blob, node=module.NODE, prop=module.PROP):
     with tempfile.NamedTemporaryFile() as f:
         f.write(blob)
         f.flush()
         out = subprocess.run(
-            ["fdtget", "-t", "bx", f.name, module.NODE, module.PROP],
+            ["fdtget", "-t", "bx", f.name, node, prop],
             capture_output=True,
             text=True,
         )
@@ -124,18 +135,26 @@ with tempfile.TemporaryDirectory() as name:
         + b"\x00" * 4096
     )
 
+    module.TMP_DIR = str(tmp)
     module.BOOT = str(boot)
     module.VENDOR_BOOT = str(vendor)
-    assert module.provision_boot(LE) is True
-    assert module.provision_vendor_boot(LE) is True
-    assert module.provision_boot(LE) is False
-    assert module.provision_vendor_boot(LE) is False
+    assert module.provision_boot(LE, WIFI_BE) is True
+    assert module.provision_vendor_boot(LE, WIFI_BE) is True
+    assert module.provision_boot(LE, WIFI_BE) is False
+    assert module.provision_vendor_boot(LE, WIFI_BE) is False
     assert prop_of(boot_dtb(boot)) == LE
     assert prop_of(vendor_dtb(vendor)) == LE
+    assert prop_of(boot_dtb(boot), module.WIFI_NODE, module.WIFI_PROP) == WIFI_BE
+    assert prop_of(vendor_dtb(vendor), module.WIFI_NODE, module.WIFI_PROP) == WIFI_BE
 
     module.CACHE = str(tmp / "bt-address")
     module.cache_address(ADDR)
     assert (tmp / "bt-address").read_text().strip() == ADDR
     module.cache_address(ADDR)
+
+    module.WIFI_CACHE = str(tmp / "wifi-address")
+    module.cache_wifi_address(WIFI_ADDR)
+    assert (tmp / "wifi-address").read_text().strip() == WIFI_ADDR
+    module.cache_wifi_address(WIFI_ADDR)
 
 print("bt-provision DTB writer OK")

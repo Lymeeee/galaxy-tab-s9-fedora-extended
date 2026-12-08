@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
-# The WCN6855 BD address is unit-specific and lives in Samsung's EFS,
-# but the boot images are generic, so the shipped DTBs cannot carry it.
-# hci_qca applies a local-bd-address DT property during every controller
-# setup (HCI_QUIRK_USE_BDADDR_PROPERTY), which makes the kernel bring the
-# controller up already configured with the native address on every boot
-# and every re-registration, with no userspace involved. Patch the
-# property into both DTB copies on disk: the vendor_boot dtb field (the copy
-# ABL currently loads) and the DTB appended to the kernel in boot. Idempotent;
-# runs every boot so a reflashed boot image gets re-provisioned on its first
-# boot. The EFS address is cached in /var/lib/gts9wifi/bt-address for the
-# updater and for boots where EFS cannot be mounted. Partition I/O uses
+# The WCN6855 Bluetooth (BD) and Wi-Fi (MAC) addresses are unit-specific and
+# live in Samsung's EFS, but the boot images are generic, so the shipped DTBs
+# cannot carry them.
+#
+# - hci_qca applies a local-bd-address DT property (little-endian) during every
+#   controller setup (HCI_QUIRK_USE_BDADDR_PROPERTY).
+# - ath11k calls device_get_mac_address() during ath11k_mac_register() and
+#   applies local-mac-address (big-endian) from the PCIe wifi@0 DT node; without
+#   it, WCN6855 firmware sees the 00:03:7f:12:34:56 BDF placeholder and
+#   randomizes the last two bytes on every cold boot.
+#
+# Patch both properties into both DTB copies on disk: the vendor_boot dtb field
+# (the copy ABL currently loads) and the DTB appended to the kernel in boot.
+# Idempotent; runs every boot so a reflashed boot image gets re-provisioned on
+# its first boot. The EFS addresses are cached in /var/lib/gts9wifi/{bt,wifi}-address
+# for the updater and for boots where EFS cannot be mounted. Partition I/O uses
 # pread/pwrite and is read back: buffered writes to the boot partition were
 # silently lost.
 
@@ -25,10 +30,14 @@ EFS = '/dev/disk/by-partlabel/efs'
 BOOT = '/dev/disk/by-partlabel/boot'
 VENDOR_BOOT = '/dev/disk/by-partlabel/vendor_boot'
 CACHE = '/var/lib/gts9wifi/bt-address'
+WIFI_CACHE = '/var/lib/gts9wifi/wifi-address'
 NODE = '/soc@0/geniqup@8c0000/serial@898000/bluetooth'
 PROP = 'local-bd-address'
+WIFI_NODE = '/soc@0/pcie@1c00000/pcie@0/wifi@0'
+WIFI_PROP = 'local-mac-address'
 FDT_MAGIC = b'\xd0\x0d\xfe\xed'
 PAGE = 4096
+TMP_DIR = '/run'
 ADDR_RE = re.compile('([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$')
 
 
@@ -44,24 +53,32 @@ def parse_address(text):
     return bytes.fromhex(addr.replace(':', ''))[::-1]
 
 
-def cache_address(addr):
+def parse_wifi_address(text):
+    addr = text.strip()
+    if not ADDR_RE.fullmatch(addr):
+        return None
+    # local-mac-address is standard network (big-endian) byte order
+    return bytes.fromhex(addr.replace(':', ''))
+
+
+def _cache_file(path, addr):
     try:
-        with open(CACHE) as f:
+        with open(path) as f:
             if f.read().strip() == addr:
                 return
     except OSError:
         pass
     try:
-        os.makedirs(os.path.dirname(CACHE), exist_ok=True)
-        fd, tmp = tempfile.mkstemp(prefix='.bt-address.',
-                                   dir=os.path.dirname(CACHE))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix='.' + os.path.basename(path) + '.',
+                                   dir=os.path.dirname(path))
         try:
             with os.fdopen(fd, 'w') as f:
                 f.write(addr + '\n')
                 f.flush()
                 os.fsync(f.fileno())
             os.chmod(tmp, 0o644)
-            os.replace(tmp, CACHE)
+            os.replace(tmp, path)
         except BaseException:
             try:
                 os.unlink(tmp)
@@ -69,50 +86,104 @@ def cache_address(addr):
                 pass
             raise
     except OSError as error:
-        print('bt-provision: cannot cache address: %s' % error,
+        print('bt-provision: cannot cache %s: %s' % (path, error),
               file=sys.stderr)
 
 
-def read_efs_address():
-    addr = None
+def cache_address(addr):
+    _cache_file(CACHE, addr)
+
+
+def cache_wifi_address(addr):
+    _cache_file(WIFI_CACHE, addr)
+
+
+def _read_cached(path, parser):
+    try:
+        with open(path) as f:
+            addr = f.read()
+    except OSError:
+        return None
+    return parser(addr)
+
+
+def read_efs_addresses():
+    bt_raw = None
+    wifi_raw = None
     try:
         with tempfile.TemporaryDirectory(dir='/run') as mnt:
             subprocess.run(['mount', '-o', 'ro,noload', EFS, mnt], check=True)
             try:
-                with open(os.path.join(mnt, 'bluetooth/bt_addr')) as f:
-                    addr = f.read().strip()
+                try:
+                    with open(os.path.join(mnt, 'bluetooth/bt_addr')) as f:
+                        bt_raw = f.read().strip()
+                except OSError as error:
+                    print('bt-provision: reading EFS bt_addr failed (%s)' %
+                          error, file=sys.stderr)
+                for rel in ('wifi/.mac.info', 'wifi/.mac.cob'):
+                    try:
+                        with open(os.path.join(mnt, rel)) as f:
+                            wifi_raw = f.read().strip()
+                        if wifi_raw:
+                            break
+                    except OSError:
+                        pass
             finally:
                 subprocess.run(['umount', mnt], check=True)
     except (OSError, subprocess.CalledProcessError) as error:
-        print('bt-provision: reading EFS failed (%s); trying %s' %
-              (error, CACHE), file=sys.stderr)
-    bdaddr = parse_address(addr) if addr else None
+        print('bt-provision: reading EFS failed (%s); trying cache' % error,
+              file=sys.stderr)
+
+    bdaddr = parse_address(bt_raw) if bt_raw else None
     if bdaddr is not None:
-        cache_address(addr)
-        return bdaddr
-    try:
-        with open(CACHE) as f:
-            addr = f.read()
-    except OSError as error:
-        sys.exit('no usable EFS address and no cache: %s' % error)
-    bdaddr = parse_address(addr)
-    if bdaddr is None:
-        sys.exit('invalid cached address in %s: %r' % (CACHE, addr.strip()))
-    return bdaddr
+        cache_address(bt_raw)
+    else:
+        bdaddr = _read_cached(CACHE, parse_address)
+        if bdaddr is None:
+            sys.exit('no usable EFS BT address and no valid cache in %s' %
+                     CACHE)
+
+    wifi_mac = parse_wifi_address(wifi_raw) if wifi_raw else None
+    if wifi_mac is not None:
+        cache_wifi_address(wifi_raw)
+    else:
+        wifi_mac = _read_cached(WIFI_CACHE, parse_wifi_address)
+        if wifi_mac is None:
+            print('bt-provision: no usable EFS Wi-Fi MAC and no cache in %s; '
+                  'skipping Wi-Fi MAC' % WIFI_CACHE, file=sys.stderr)
+
+    return bdaddr, wifi_mac
 
 
-def patch_dtb(dtb, bdaddr):
-    fd, path = tempfile.mkstemp(dir='/run')
+def read_efs_address():
+    return read_efs_addresses()[0]
+
+
+def patch_dtb(dtb, bdaddr, wifi_mac=None):
+    fd, path = tempfile.mkstemp(dir=TMP_DIR)
     try:
         with os.fdopen(fd, 'wb') as f:
             f.write(dtb)
-        got = subprocess.run(['fdtget', '-t', 'bx', path, NODE, PROP],
-                             capture_output=True, text=True)
-        if got.returncode == 0 and \
-                bytes(int(v, 16) for v in got.stdout.split()) == bdaddr:
+        changed = False
+        patches = [(NODE, PROP, bdaddr)]
+        if wifi_mac is not None:
+            patches.append((WIFI_NODE, WIFI_PROP, wifi_mac))
+        for node, prop, value in patches:
+            if node != NODE:
+                exists = subprocess.run(['fdtget', '-l', path, node],
+                                        capture_output=True, text=True)
+                if exists.returncode != 0:
+                    continue
+            got = subprocess.run(['fdtget', '-t', 'bx', path, node, prop],
+                                 capture_output=True, text=True)
+            if got.returncode == 0 and \
+                    bytes(int(v, 16) for v in got.stdout.split()) == value:
+                continue
+            subprocess.run(['fdtput', '-t', 'bx', path, node, prop] +
+                           ['%02x' % b for b in value], check=True)
+            changed = True
+        if not changed:
             return None
-        subprocess.run(['fdtput', '-t', 'bx', path, NODE, PROP] +
-                       ['%02x' % b for b in bdaddr], check=True)
         with open(path, 'rb') as f:
             return f.read()
     finally:
@@ -146,7 +217,7 @@ def pwrite_all(fd, data, offset, label):
         sys.exit('%s: short write at %d' % (label, offset))
 
 
-def provision_boot(bdaddr):
+def provision_boot(bdaddr, wifi_mac=None):
     fd = os.open(BOOT, os.O_RDWR)
     try:
         head = pread_exact(fd, PAGE, 0, 'boot')
@@ -157,7 +228,7 @@ def provision_boot(bdaddr):
         off = find_appended_dtb(kernel, ksize)
         if off is None:
             sys.exit('boot: no appended dtb')
-        dtb = patch_dtb(kernel[off:], bdaddr)
+        dtb = patch_dtb(kernel[off:], bdaddr, wifi_mac)
         if dtb is None:
             return False
         new_end = off + len(dtb)
@@ -183,7 +254,7 @@ def provision_boot(bdaddr):
     return True
 
 
-def provision_vendor_boot(bdaddr):
+def provision_vendor_boot(bdaddr, wifi_mac=None):
     fd = os.open(VENDOR_BOOT, os.O_RDWR)
     try:
         head = pread_exact(fd, PAGE, 0, 'vendor_boot')
@@ -198,7 +269,7 @@ def provision_vendor_boot(bdaddr):
         old = pread_exact(fd, dtb_size, dtb_off, 'vendor_boot')
         if old[:4] != FDT_MAGIC:
             sys.exit('vendor_boot: no dtb at %d' % dtb_off)
-        dtb = patch_dtb(old, bdaddr)
+        dtb = patch_dtb(old, bdaddr, wifi_mac)
         if dtb is None:
             return False
         if len(dtb) > envelope:
@@ -217,11 +288,19 @@ def provision_vendor_boot(bdaddr):
     return True
 
 
-def live_matches(bdaddr):
+def live_matches(bdaddr, wifi_mac=None):
     try:
         with open('/sys/firmware/devicetree/base' + NODE + '/' + PROP,
                   'rb') as f:
-            return f.read() == bdaddr
+            if f.read() != bdaddr:
+                return False
+        if wifi_mac is not None and \
+                os.path.isdir('/sys/firmware/devicetree/base' + WIFI_NODE):
+            with open('/sys/firmware/devicetree/base' + WIFI_NODE + '/' +
+                      WIFI_PROP, 'rb') as f:
+                if f.read() != wifi_mac:
+                    return False
+        return True
     except OSError:
         return False
 
@@ -233,11 +312,11 @@ def main():
         if all(os.path.exists(p) for p in (EFS, BOOT, VENDOR_BOOT)):
             break
         time.sleep(0.1)
-    bdaddr = read_efs_address()
+    bdaddr, wifi_mac = read_efs_addresses()
 
     def attempt(label, fn):
         try:
-            return fn(bdaddr)
+            return fn(bdaddr, wifi_mac)
         except (SystemExit, Exception) as error:
             print('%s: %s' % (label, error), file=sys.stderr)
             return None
@@ -249,8 +328,8 @@ def main():
     if vendor is None:
         sys.exit('vendor_boot provisioning failed')
     if vendor or boot:
-        print('native Bluetooth address provisioned; reboot to apply')
-    elif not live_matches(bdaddr):
+        print('native Bluetooth/Wi-Fi addresses provisioned; reboot to apply')
+    elif not live_matches(bdaddr, wifi_mac):
         print('boot DTBs already provisioned; reboot still pending')
 
 
