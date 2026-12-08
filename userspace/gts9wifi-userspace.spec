@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.133
+Version:        0.17.134
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -381,6 +381,18 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Tue Dec 08 2026 Lymeeee <mr_xunyu@163.com> - 0.17.134-1
+- Expose /sys/class/backlight/ae94000.dsi.0/hbm_nits as 0666 in
+  72-gts9wifi-panel-hbm-perms.rules so GDM's dynamic gdm-greeter user can
+  clear stale HDR HBM on fallback.
+- Fix HDR FOD aperture dimming in fingerprintOverlay.js by passing explicit
+  sRGB primaries (Clutter.Colorspace.to_primaries) to
+  Clutter.ColorStateParams.new_full (primaries is non-nullable in GIR) and
+  keeping the overlay raised above user-mode ModalDialog lightboxes.
+- Cancel pending fingerprint verify/enroll and swallow the press + matching
+  release/touch sequence whenever tapping outside the target circle, with
+  deferred Cancel delivery if logind session lookup is still in flight.
+
 * Tue Dec 08 2026 Lymeeee <mr_xunyu@163.com> - 0.17.133-1
 - Make the convertible power-key handler (gts9wifi-power-key.service +
   CHASSIS="convertible") always enabled in %post, drop the legacy
