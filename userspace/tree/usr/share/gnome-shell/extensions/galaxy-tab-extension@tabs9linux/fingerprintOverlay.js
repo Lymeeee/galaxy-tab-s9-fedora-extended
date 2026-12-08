@@ -36,7 +36,7 @@ const RING_WIDTH = 2.5;
 const HIT_PADDING = 16;
 const BACKLIGHT_DIR = '/sys/class/backlight/ae94000.dsi.0';
 const NORMAL_MAX_NITS = 420;
-const DEFAULT_FOD_NITS = 750;
+const DEFAULT_FOD_NITS = 900;
 // Match the user's current SDR luminance while the panel is in FOD HBM.
 const DIM_TARGET_MAX_NITS = NORMAL_MAX_NITS;
 const DIM_ALPHA_MIN = 0.22;
@@ -97,8 +97,8 @@ function fodNitsFromDbv(dbv) {
 
 // Compute the gamma-corrected black overlay alpha needed to keep the non-FOD
 // screen area matching the user's current luminance while the panel is in HBM.
-function computeHbmDimAlpha() {
-    if (readInt(`${BACKLIGHT_DIR}/hbm_nits`, 0) > 0)
+function computeHbmDimAlpha(hdrActive) {
+    if (hdrActive || readInt(`${BACKLIGHT_DIR}/hbm_nits`, 0) > 0)
         return DIM_ALPHA_HDR;
     const raw = readInt(`${BACKLIGHT_DIR}/brightness`, 1024);
     const maxRaw = Math.max(1, readInt(`${BACKLIGHT_DIR}/max_brightness`, 2047));
@@ -181,12 +181,15 @@ export class FingerprintOverlay {
         this._container = null;
         this._dimLayer = null;
         this._area = null;
+        this._aperture = null;
+        this._peakColorState = null;
         this._icon = null;
         this._target = null;
         this._monitor = null;
         this._rect = DEFAULT_FOD_RECT;
         this._transform = 0;
         this._active = false;
+        this._hdrActive = false;
         this._pressed = false;
         this._touchDown = false;
         this._dimActive = false;
@@ -218,6 +221,12 @@ export class FingerprintOverlay {
         });
         this._area = new St.DrawingArea({reactive: false});
         this._area.connect('repaint', actor => this._draw(actor));
+        this._aperture = new St.Widget({
+            reactive: false,
+            visible: false,
+            style: 'background-color: #ffffff;',
+        });
+        this._peakColorState = this._createPeakColorState();
         this._icon = new St.Icon({
             icon_name: 'auth-fingerprint-symbolic',
             reactive: false,
@@ -229,10 +238,11 @@ export class FingerprintOverlay {
         // screen and GDM already hold a modal grab, so presses are observed
         // through a stage capture handler instead of an actor grab.
         // _dimLayer sits behind _area so GPU opacity fades never dim the pure
-        // white optical illumination circle over the EL721 sensor.
+        // white optical illumination circle (_aperture) over the EL721 sensor.
         this._container = new St.Widget({reactive: false, visible: false});
         this._container.add_child(this._dimLayer);
         this._container.add_child(this._area);
+        this._container.add_child(this._aperture);
         this._container.add_child(this._icon);
         Main.layoutManager.addTopChrome(this._container, topChromeOptions(false));
 
@@ -279,7 +289,42 @@ export class FingerprintOverlay {
         }
         this._dimLayer = null;
         this._area = null;
+        this._aperture = null;
+        this._peakColorState = null;
         this._icon = null;
+    }
+
+    _createPeakColorState() {
+        try {
+            const ctx = global.stage.get_context();
+            if (ctx && Clutter.ColorStateParams?.new_full) {
+                // High max_lum/ref_lum ratio guarantees luminance_mapping >= 1.0
+                // across the entire HDR brightness slider (10..420 nit), keeping
+                // the optical FOD circle at full 900 nit peak even in HDR mode.
+                return Clutter.ColorStateParams.new_full(
+                    ctx,
+                    Clutter.Colorspace.SRGB,
+                    Clutter.TransferFunction.GAMMA22,
+                    null,
+                    -1.0,
+                    0.0005,
+                    10000.0,
+                    80.0,
+                    10000.0);
+            }
+        } catch {
+            // Fall back to default sRGB color state if unavailable.
+        }
+        return null;
+    }
+
+    _syncAperture() {
+        if (!this._aperture)
+            return;
+        const show = this._active && this._pressed;
+        if (show && this._peakColorState && 'color_state' in this._aperture)
+            this._aperture.color_state = this._peakColorState;
+        this._aperture.visible = show;
     }
 
     _setTickInterval(intervalMs) {
@@ -343,6 +388,15 @@ export class FingerprintOverlay {
             cy,
             hitRadius: radius + RING_WIDTH / 2 + HIT_PADDING,
         };
+        if (this._aperture) {
+            const diameter = Math.round(radius * 2);
+            this._aperture.set_size(diameter, diameter);
+            this._aperture.set_position(
+                Math.round(cx - diameter / 2),
+                Math.round(cy - diameter / 2));
+            this._aperture.set_style(
+                `background-color: #ffffff; border-radius: ${Math.ceil(diameter / 2)}px;`);
+        }
         if (this._icon) {
             const iconSize = Math.max(24, Math.round(radius * 1.15));
             this._icon.icon_size = iconSize;
@@ -380,6 +434,7 @@ export class FingerprintOverlay {
             this._lightToken = token;
             this._pressed = token > 0;
             this._presentedToken = 0;
+            this._syncAperture();
             if (this._icon)
                 this._icon.visible = this._active && !this._pressed;
             this._area.queue_repaint();
@@ -396,12 +451,14 @@ export class FingerprintOverlay {
 
     _show(now) {
         this._cancelDimOut();
+        this._hdrActive = readInt(`${BACKLIGHT_DIR}/hbm_nits`, 0) > 0;
         this._layout();
         this._container.show();
         this._raise();
         this._setCapture(true);
         this._pressed = false;
         this._touchDown = false;
+        this._syncAperture();
         this._setTickInterval(TICK_ACTIVE_MS);
         if (this._icon)
             this._icon.visible = true;
@@ -414,8 +471,10 @@ export class FingerprintOverlay {
         this._cancelPresentation();
         this._setCapture(false);
         this._active = false;
+        this._hdrActive = false;
         this._pressed = false;
         this._touchDown = false;
+        this._syncAperture();
         this._setTickInterval(TICK_IDLE_MS);
         if (this._icon)
             this._icon.visible = false;
@@ -437,6 +496,7 @@ export class FingerprintOverlay {
         this._dismissed = true;
         this._pressed = false;
         this._touchDown = false;
+        this._syncAperture();
         this._setCapture(false);
         this._setTickInterval(TICK_IDLE_MS);
         if (this._icon)
@@ -453,7 +513,9 @@ export class FingerprintOverlay {
         if (!this._dimLayer)
             return;
         this._cancelDimOut();
-        const targetOpacity = Math.round(computeHbmDimAlpha() * 255);
+        if (readInt(`${BACKLIGHT_DIR}/hbm_nits`, 0) > 0)
+            this._hdrActive = true;
+        const targetOpacity = Math.round(computeHbmDimAlpha(this._hdrActive) * 255);
         this._dimActive = true;
         this._dimLayer.remove_all_transitions();
         this._dimLayer.ease({
@@ -585,7 +647,8 @@ export class FingerprintOverlay {
             const {cx, cy, radius} = sensorGeometry(
                 this._rect, this._transform, width, height);
 
-            // 1. Soft One UI-style cool glow halo outside the optical aperture.
+            // Soft One UI-style cool glow halo outside the optical aperture;
+            // the pure white 900 nit circle itself is rendered by _aperture.
             cr.setOperator(cairo.Operator.OVER);
             const halo = new cairo.RadialGradient(
                 cx, cy, radius * 0.96, cx, cy, radius * 1.55);
@@ -594,12 +657,6 @@ export class FingerprintOverlay {
             halo.addColorStopRGBA(1.0, 0.65, 0.86, 1.0, 0.0);
             cr.setSource(halo);
             cr.arc(cx, cy, radius * 1.55, 0, 2 * Math.PI);
-            cr.fill();
-
-            // 2. Undimmed pure white illumination circle over the EL721 sensor.
-            cr.setOperator(cairo.Operator.SOURCE);
-            cr.setSourceRGBA(1, 1, 1, 1);
-            cr.arc(cx, cy, radius, 0, 2 * Math.PI);
             cr.fill();
         } else if (this._active) {
             const {cx, cy, radius} = sensorGeometry(

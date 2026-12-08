@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.131
+Version:        0.17.132
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -372,6 +372,12 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Tue Dec 08 2026 Lymeeee <mr_xunyu@163.com> - 0.17.132-1
+- Raise optical FOD HBM brightness to 900 nit (WRDISBV 2047) via
+  72-gts9wifi-panel-hbm-perms.rules udev rule and render the white FOD
+  aperture with an HDR-peak ClutterColorStateParams so Mutter's HDR SDR
+  reference-white attenuation never dims the optical illumination circle.
+
 * Tue Dec 08 2026 Lymeeee <mr_xunyu@163.com> - 0.17.131-1
 - Smooth the FOD HBM dim layer in fingerprintOverlay.js: split the dim
   backdrop into a dedicated GPU-animated St.Widget behind the white optical
