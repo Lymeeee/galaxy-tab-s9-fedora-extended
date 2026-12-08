@@ -90,11 +90,12 @@ static const u16 ana38407_normal_dbv[ANA38407_BL_LEVELS] = {
 	1893, 1903, 1913, 1923, 1934, 1944, 1954, 1964,
 	1975, 1985, 1995, 2006, 2016, 2026, 2037, 2047,
 };
-/* One UI enrollment reports HBM platform level 385. Samsung's HBM table
- * maps that to WRDISBV 1623 (634 cd/m2), not 2047 (900 cd/m2). Normal mode
- * also uses 2047, but with a different luminance table (420 cd/m2).
+/* One UI enrollment reports HBM platform level 385 (WRDISBV 1623, 634 cd/m2),
+ * while full HBM is 2047 (900 cd/m2).  Default FOD to 1808 (~750 cd/m2) for
+ * stronger optical SNR, and expose fod_brightness as RW (1282..2047) for
+ * runtime tuning without rebuilding the kernel.
  */
-#define ANA38407_FOD_BRIGHTNESS		1623
+#define ANA38407_FOD_BRIGHTNESS		1808
 #define ANA38407_FOD_WATCHDOG_MS	15000
 #define ANA38407_FOD_SETTLE_MS		35
 
@@ -142,6 +143,7 @@ struct ana38407 {
 	struct delayed_work fod_watchdog;
 	struct delayed_work hbm_watchdog;
 	u16 user_brightness;
+	u16 fod_brightness;
 	u16 hbm_nits;
 	u16 hbm_max_nits;
 	bool prepared;
@@ -258,11 +260,14 @@ static int ana38407_write_fod_locked(struct ana38407 *ctx, bool enable)
 	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
 	if (enable) {
+		u16 fod_dbv = ctx->fod_brightness;
+		u8 fod_hi = fod_dbv >> 8;
+		u8 fod_lo = fod_dbv & 0xff;
+
 		/* Revision-D optical FOD + FlatZ sequence from Samsung's panel data. */
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x53, 0xe0);
-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x51,
-					     ANA38407_FOD_BRIGHTNESS >> 8,
-					     ANA38407_FOD_BRIGHTNESS & 0xff);
+		mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0x51,
+						 fod_hi, fod_lo);
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x0a, 0xe0);
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xe0, 0x3c, 0xfd, 0xff,
 					     0x15, 0x00, 0x00, 0x66, 0xcc,
@@ -1013,8 +1018,38 @@ static ssize_t fod_ready_show(struct device *dev,
 static ssize_t fod_brightness_show(struct device *dev,
 				   struct device_attribute *attr, char *buf)
 {
+	struct ana38407 *ctx = ana38407_from_bl_dev(dev);
+	u16 dbv;
+
+	mutex_lock(&ctx->lock);
+	dbv = ctx->fod_brightness;
+	mutex_unlock(&ctx->lock);
+
 	/* Raw WRDISBV programmed by fod_mode, not the desktop's saved value. */
-	return sysfs_emit(buf, "%u\n", ANA38407_FOD_BRIGHTNESS);
+	return sysfs_emit(buf, "%u\n", dbv);
+}
+
+static ssize_t fod_brightness_store(struct device *dev,
+				    struct device_attribute *attr,
+				    const char *buf, size_t count)
+{
+	struct ana38407 *ctx = ana38407_from_bl_dev(dev);
+	unsigned int dbv;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &dbv);
+	if (ret)
+		return ret;
+	if (dbv < ANA38407_HBM_MIN_DBV || dbv > ANA38407_HBM_MAX_DBV)
+		return -EINVAL;
+
+	mutex_lock(&ctx->lock);
+	ctx->fod_brightness = dbv;
+	if (ctx->fod_mode && ctx->prepared && ctx->enabled)
+		ret = ana38407_write_fod_locked(ctx, true);
+	mutex_unlock(&ctx->lock);
+
+	return ret ? ret : count;
 }
 
 static ssize_t cell_id_show(struct device *dev,
@@ -1149,7 +1184,7 @@ static ssize_t hbm_max_nits_store(struct device *dev,
 static DEVICE_ATTR_RW(fod_mode);
 static DEVICE_ATTR_RW(fod_circle);
 static DEVICE_ATTR_RO(fod_ready);
-static DEVICE_ATTR_RO(fod_brightness);
+static DEVICE_ATTR_RW(fod_brightness);
 static DEVICE_ATTR_RO(cell_id);
 static DEVICE_ATTR_RW(hbm_nits);
 static DEVICE_ATTR_RW(hbm_max_nits);
@@ -1362,6 +1397,7 @@ static int ana38407_probe(struct mipi_dsi_device *dsi)
 	INIT_DELAYED_WORK(&ctx->fod_watchdog, ana38407_fod_watchdog_work);
 	INIT_DELAYED_WORK(&ctx->hbm_watchdog, ana38407_hbm_watchdog_work);
 	ctx->user_brightness = ana38407_normal_dbv[ANA38407_BL_LEVELS - 1];
+	ctx->fod_brightness = ANA38407_FOD_BRIGHTNESS;
 	ctx->hbm_max_nits = ANA38407_HBM_MAX_NITS;
 
 	dsi->lanes = 4;
