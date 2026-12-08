@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.129
+Version:        0.17.130
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -90,6 +90,7 @@ if command -v semodule >/dev/null 2>&1; then
         done
         [ -e /dev/esfp0 ] && restorecon -F /dev/esfp0 >/dev/null 2>&1 || :
         [ -e /dev/tee0 ] && restorecon -F /dev/tee0 >/dev/null 2>&1 || :
+        [ -e /dev/k250a ] && restorecon -F /dev/k250a >/dev/null 2>&1 || :
         # A fresh image boots permissive, relabels the tree, then reboots.
         # Only switch to enforcing once that relabel is done and the module
         # is loaded; the stamp keeps a later manual revert intact.
@@ -371,6 +372,11 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Tue Dec 08 2026 Lymeeee <mr_xunyu@163.com> - 0.17.130-1
+- Label /dev/k250a (S3K250AF secure element used by EL721 libfprint) as
+  gts9wifi_fingerprint_device_t in gts9wifi.fc and relabel it in %post,
+  fixing SELinux enforcing AVC denials that broke fprintd device claim.
+
 * Tue Dec 08 2026 Lymeeee <mr_xunyu@163.com> - 0.17.129-1
 - Switch `gts9wifi-update ffmpeg` from the retired patched ffmpeg-free
   GitHub release to standard full `ffmpeg` from RPM Fusion Free (enables
