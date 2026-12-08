@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Allow the active seat user (group video) to request HDR HBM peak luminance
-# via hbm_nits, while keeping hbm_max_nits root-only for gts9wifi-hbm-guard.
+# via hbm_nits, keep hbm_max_nits root-only for gts9wifi-hbm-guard, and raise
+# optical FOD HBM peak to 900 nit (WRDISBV 2047) for maximum EL721 SNR.
 ACTION=="add|change|bind", SUBSYSTEM=="backlight", KERNEL=="ae94000.dsi.0", \
-	RUN+="/bin/sh -c 'f=%S%p/hbm_nits; [ -e $$f ] && chgrp video $$f && chmod 0664 $$f; true'"
+	RUN+="/bin/sh -c 'd=%S%p; [ -e $$d/hbm_nits ] && chgrp video $$d/hbm_nits && chmod 0664 $$d/hbm_nits; [ -w $$d/fod_brightness ] && echo 2047 > $$d/fod_brightness; true'"
