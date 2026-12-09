@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.135
+Version:        0.17.136
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -381,6 +381,11 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Wed Dec 09 2026 Lymeeee <mr_xunyu@163.com> - 0.17.136-1
+- Fix FOD icon and dark badge staying invisible on 2nd/3rd verify retries when
+  a new active lease arrives while the overlay container is still visible
+  waiting for HBM exit.
+
 * Wed Dec 09 2026 Lymeeee <mr_xunyu@163.com> - 0.17.135-1
 - Switch FOD overlay to session-long HBM: apply SDR dim veil (0 in HDR) once
   when auth opens, keep a bright peak-luminance fingerprint icon until touch,
