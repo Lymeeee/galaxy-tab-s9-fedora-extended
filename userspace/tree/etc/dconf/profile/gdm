@@ -1,0 +1,5 @@
+user-db:user
+system-db:gdm
+system-db:local
+system-db:site
+file-db:/usr/share/gdm/greeter-dconf-defaults

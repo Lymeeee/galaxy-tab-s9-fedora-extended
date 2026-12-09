@@ -1,9 +1,11 @@
 # Load the port's system extension in the GDM greeter for the rounded corners
-# and require password on initial GDM login so pam_gnome_keyring unlocks
-# login.keyring for the session (lock screen, sudo and polkit still allow
-# fingerprint).
+# and always disable fingerprint authentication on GDM so GDM logins use
+# password (unlocking login.keyring) while user-session lock screen, GNOME
+# Settings, sudo and polkit still allow fingerprint via system-db:distro.
 [org/gnome/shell]
 enabled-extensions=['galaxy-tab-extension@tabs9linux']
 
 [org/gnome/login-screen]
 enable-fingerprint-authentication=false
+enable-smartcard-authentication=false
+enable-switchable-authentication=false
