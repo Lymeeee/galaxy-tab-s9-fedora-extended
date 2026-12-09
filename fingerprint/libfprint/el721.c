@@ -260,6 +260,13 @@ udfps_light (FpiDeviceEl721 *self, gboolean enabled, GError **error)
   return TRUE;
 }
 
+static void
+udfps_clear_light_request (FpiDeviceEl721 *self)
+{
+  self->light_requested = 0;
+  g_unlink (EL721_LIGHT_REQUEST);
+}
+
 static gboolean
 udfps_prepare_light (FpiDeviceEl721 *self, GError **error)
 {
@@ -916,16 +923,19 @@ poll_action (FpDevice *device, gpointer user_data)
   if (self->touch_inhibited)
     {
       if (!write_touch ("fod_enable", "1\n", &error) ||
-          !read_fod_state (&pressed, &released, &x, &y, &self->fod_sequence, &error))
+          !read_fod_state (&pressed, &released, &x, &y, &self->fod_sequence, &error) ||
+          !udfps_light (self, TRUE, &error))
         {
           action_fail (self, g_steal_pointer (&error));
           return;
         }
       /* Seed both sequence and latch: a keyboard finger already held down
-       * must not become a capture when the keyboard is dismissed. */
+       * must not become a capture when the keyboard is dismissed.  HBM stays
+       * on for the whole auth session once the overlay has presented its dim
+       * layer, so pressing and lifting only toggles the white aperture. */
       self->finger_present = pressed;
       self->touch_inhibited = FALSE;
-      g_message ("EL721 target available; waiting for a fresh contact");
+      g_message ("EL721 target available; session HBM active, waiting for a fresh contact");
     }
   /* Suspend disables the touch controller's FOD mode. Do not leave a stale
    * prompt armed after resume or silently re-enable it behind the lock UI. */
@@ -976,18 +986,17 @@ poll_action (FpDevice *device, gpointer user_data)
       if (!pressed)
         {
           self->capture_deadline = 0;
-          if (!udfps_light (self, FALSE, &error))
-            action_fail (self, g_steal_pointer (&error));
+          udfps_clear_light_request (self);
         }
       else if (el721_ui_light_ready (presented, self->light_requested, now))
         {
-          if (!udfps_light (self, TRUE, &error))
+          if (!self->udfps_lit && !udfps_light (self, TRUE, &error))
             action_fail (self, g_steal_pointer (&error));
           else
             {
               self->light_requested = 0;
-              /* The panel write itself takes time. Settle from completion, not from
-               * before the DDIC command, without blocking the cancellation loop. */
+              /* HBM is already settled for the session; wait briefly for the
+               * solid white aperture frame to scan out on the OLED. */
               self->capture_deadline = g_get_monotonic_time () + EL721_LIGHT_SETTLE_US;
             }
         }
@@ -1000,20 +1009,23 @@ poll_action (FpDevice *device, gpointer user_data)
     }
   light_step = el721_touch_light_step (&self->capture_deadline,
                                        g_get_monotonic_time (), pressed, capture);
-  if (light_step == EL721_LIGHT_ON || light_step == EL721_LIGHT_OFF)
+  if (light_step == EL721_LIGHT_ON)
     {
-      if (!(light_step == EL721_LIGHT_ON ? udfps_prepare_light (self, &error) :
-                                          udfps_light (self, FALSE, &error)))
+      if (!udfps_prepare_light (self, &error))
         {
           action_fail (self, g_steal_pointer (&error));
           return;
         }
-      g_message ("EL721 touch-to-light %s",
-                 light_step == EL721_LIGHT_ON ? "waiting for compositor" : "off; early release");
+      g_message ("EL721 aperture waiting for compositor");
+    }
+  else if (light_step == EL721_LIGHT_OFF)
+    {
+      udfps_clear_light_request (self);
+      g_message ("EL721 aperture off; early release (HBM held)");
     }
   if (light_step == EL721_LIGHT_CAPTURE)
     {
-      g_message ("EL721 touch-to-light settled; capturing");
+      g_message ("EL721 aperture settled; capturing");
       gboolean ok = self->action == EL721_ACTION_ENROLL ?
                     handle_enroll_do (self, &error) :
                     handle_identify_do (self, &error);
@@ -1035,13 +1047,9 @@ poll_action (FpDevice *device, gpointer user_data)
           schedule_poll (self);
           return;
         }
-      /* Enrollment may remain active for the next sample. A held finger
-       * must not keep HBM on or trigger another capture without a new edge. */
-      if (!udfps_light (self, FALSE, &error))
-        {
-          action_fail (self, g_steal_pointer (&error));
-          return;
-        }
+      /* Enrollment may remain active for the next sample: restore the icon
+       * while keeping session HBM steady until enrollment finishes. */
+      udfps_clear_light_request (self);
     }
   schedule_poll (self);
 }

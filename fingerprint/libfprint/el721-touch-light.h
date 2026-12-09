@@ -2,10 +2,9 @@
 #pragma once
 #include <glib.h>
 
-/* Shell now acknowledges two presented panel frames before HBM is enabled.
- * Allow a further 100 ms of optical settling after the panel write completes.
- * A shorter poll avoids adding another near-full interval to that deadline. */
-#define EL721_LIGHT_SETTLE_US (100 * 1000)
+/* HBM is already active for the whole auth session; allow a short settle
+ * after the compositor presents the solid white aperture frame. */
+#define EL721_LIGHT_SETTLE_US (40 * 1000)
 #define EL721_POLL_MS 20
 #define EL721_PRESENT_POLL_MS 5
 

@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.134
+Version:        0.17.135
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -381,6 +381,15 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Wed Dec 09 2026 Lymeeee <mr_xunyu@163.com> - 0.17.135-1
+- Switch FOD overlay to session-long HBM: apply SDR dim veil (0 in HDR) once
+  when auth opens, keep a bright peak-luminance fingerprint icon until touch,
+  and only swap icon to solid white circle on press with zero brightness jump.
+- Disable fingerprint authentication on the GDM greeter only (via gdm dconf)
+  so initial boot login unlocks login.keyring via password while lock screen,
+  sudo and polkit keep fingerprint enabled.
+- Point gts9wifi-update default libfprint tag to libfprint-1.94.100-gts9wifi-4.
+
 * Tue Dec 08 2026 Lymeeee <mr_xunyu@163.com> - 0.17.134-1
 - Expose /sys/class/backlight/ae94000.dsi.0/hbm_nits as 0666 in
   72-gts9wifi-panel-hbm-perms.rules so GDM's dynamic gdm-greeter user can
