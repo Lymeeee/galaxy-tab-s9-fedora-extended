@@ -432,10 +432,11 @@ export class FingerprintOverlay {
             return;
         }
 
+        const wasActive = this._active;
         this._active = true;
         if (this._dismissed)
             return;
-        if (!this._container.visible)
+        if (!wasActive || !this._container.visible)
             this._show(now);
         else
             this._raise();
