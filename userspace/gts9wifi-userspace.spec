@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.137
+Version:        0.17.138
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -258,7 +258,9 @@ fi
 %{_datadir}/libwacom/samsung-gts9wifi-spen.stylus
 %dir %{_datadir}/gnome-shell/extensions/galaxy-tab-extension@tabs9linux
 %{_datadir}/gnome-shell/extensions/galaxy-tab-extension@tabs9linux/*
+%config %{_sysconfdir}/dconf/profile/gdm
 %config %{_sysconfdir}/dconf/db/gdm.d/99-galaxy-tab-extension
+%config %{_sysconfdir}/dconf/db/gdm.d/locks/99-galaxy-tab-extension
 %{_datadir}/glib-2.0/schemas/org.gnome.shell.extensions.gts9wifi.gschema.xml
 %{_datadir}/glib-2.0/schemas/99-gts9wifi.gschema.override
 %dir %{_datadir}/gts9wifi
@@ -385,6 +387,14 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Wed Dec 09 2026 Lymeeee <mr_xunyu@163.com> - 0.17.138-1
+- Actually disable fingerprint authentication on GDM greeter by shipping an
+  /etc/dconf/profile/gdm override that omits system-db:distro (whose
+  authselect lock forced org.gnome.login-screen enable-fingerprint-authentication
+  back to true) and locking the login-screen auth keys in gdm.d.  User sessions
+  still use /etc/dconf/profile/user, keeping lock screen, Settings, sudo and
+  polkit fingerprint working.
+
 * Wed Dec 09 2026 Lymeeee <mr_xunyu@163.com> - 0.17.137-1
 - Speed up boot and SSC sensor bring-up: run gts9wifi-wait-sensor-proxy.service
   asynchronously (Type=exec with RuntimeMaxSec=210, dropping the fixed 2 s
