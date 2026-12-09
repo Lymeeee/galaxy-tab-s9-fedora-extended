@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.138
+Version:        0.17.139
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -387,6 +387,15 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Wed Dec 09 2026 Lymeeee <mr_xunyu@163.com> - 0.17.139-1
+- Tighten FOD dim veil entry/exit timing in fingerprintOverlay.js: watch
+  /run/gts9wifi-fingerprint via Gio.FileMonitor instead of relying on 16/50 ms
+  polling, wait 1 painted frame instead of 2 before signalling UI readiness,
+  and poll HBM exit at 8 ms.
+- Update default libfprint release tag in gts9wifi-update to
+  libfprint-1.94.100-gts9wifi-5 (keeps session HBM alive across failed verify
+  retries and polls UI readiness at 5 ms).
+
 * Wed Dec 09 2026 Lymeeee <mr_xunyu@163.com> - 0.17.138-1
 - Actually disable fingerprint authentication on GDM greeter by shipping an
   /etc/dconf/profile/gdm override that omits system-db:distro (whose
