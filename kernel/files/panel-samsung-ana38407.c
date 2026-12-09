@@ -245,6 +245,24 @@ static bool ana38407_is_dark(struct ana38407 *ctx)
 	return false;
 }
 
+static u16 ana38407_hbm_dbv_from_nits(u16 nits)
+{
+	if (nits <= ANA38407_NORMAL_MAX_NITS)
+		return ANA38407_HBM_MIN_DBV;
+	if (nits >= ANA38407_HBM_MAX_NITS)
+		return ANA38407_HBM_MAX_DBV;
+	if (nits <= ANA38407_HBM_MID_NITS)
+		return ANA38407_HBM_MIN_DBV +
+		       DIV_ROUND_CLOSEST((u32)(nits - ANA38407_NORMAL_MAX_NITS) *
+					 (ANA38407_HBM_MID_DBV - ANA38407_HBM_MIN_DBV),
+					 ANA38407_HBM_MID_NITS - ANA38407_NORMAL_MAX_NITS);
+
+	return ANA38407_HBM_MID_DBV +
+	       DIV_ROUND_CLOSEST((u32)(nits - ANA38407_HBM_MID_NITS) *
+				 (ANA38407_HBM_MAX_DBV - ANA38407_HBM_MID_DBV),
+				 ANA38407_HBM_MAX_NITS - ANA38407_HBM_MID_NITS);
+}
+
 static int ana38407_write_fod_locked(struct ana38407 *ctx, bool enable)
 {
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
@@ -272,6 +290,15 @@ static int ana38407_write_fod_locked(struct ana38407 *ctx, bool enable)
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xe0, 0x3c, 0xfd, 0xff,
 					     0x15, 0x00, 0x00, 0x66, 0xcc,
 					     0x00, 0xff, 0x12);
+	} else if (ctx->hbm_nits && !dark) {
+		/* Restore active HDR/EDR HBM instead of dropping to SDR. */
+		u16 dbv = ana38407_hbm_dbv_from_nits(ctx->hbm_nits);
+		u8 dbv_hi = dbv >> 8;
+		u8 dbv_lo = dbv & 0xff;
+
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x53, 0xe0);
+		mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0x51,
+						 dbv_hi, dbv_lo);
 	} else {
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x53, 0x28);
 		mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0x51,
@@ -341,6 +368,9 @@ static int ana38407_fod_cleanup_locked(struct ana38407 *ctx)
 		if (!ret)
 			ret = tmp;
 		ctx->fod_mode = false;
+		if (ctx->hbm_nits && !ana38407_is_dark(ctx))
+			mod_delayed_work(system_wq, &ctx->hbm_watchdog,
+					 msecs_to_jiffies(ANA38407_HBM_WATCHDOG_MS));
 	}
 
 	return ret;
@@ -365,24 +395,6 @@ static void ana38407_fod_watchdog_work(struct work_struct *work)
 	if (ret)
 		dev_warn(&ctx->dsi->dev,
 			 "failed to leave fingerprint display mode: %d\n", ret);
-}
-
-static u16 ana38407_hbm_dbv_from_nits(u16 nits)
-{
-	if (nits <= ANA38407_NORMAL_MAX_NITS)
-		return ANA38407_HBM_MIN_DBV;
-	if (nits >= ANA38407_HBM_MAX_NITS)
-		return ANA38407_HBM_MAX_DBV;
-	if (nits <= ANA38407_HBM_MID_NITS)
-		return ANA38407_HBM_MIN_DBV +
-		       DIV_ROUND_CLOSEST((u32)(nits - ANA38407_NORMAL_MAX_NITS) *
-					 (ANA38407_HBM_MID_DBV - ANA38407_HBM_MIN_DBV),
-					 ANA38407_HBM_MID_NITS - ANA38407_NORMAL_MAX_NITS);
-
-	return ANA38407_HBM_MID_DBV +
-	       DIV_ROUND_CLOSEST((u32)(nits - ANA38407_HBM_MID_NITS) *
-				 (ANA38407_HBM_MAX_DBV - ANA38407_HBM_MID_DBV),
-				 ANA38407_HBM_MAX_NITS - ANA38407_HBM_MID_NITS);
 }
 
 static int ana38407_write_hbm_locked(struct ana38407 *ctx, u16 nits)
@@ -929,13 +941,10 @@ static ssize_t fod_mode_store(struct device *dev,
 	}
 
 	if (enable) {
-		if (ctx->hbm_nits) {
-			cancel_delayed_work(&ctx->hbm_watchdog);
-			ctx->hbm_nits = 0;
-		}
+		/* Preserve ctx->hbm_nits so exiting FOD restores active HDR HBM. */
 		ret = ana38407_write_fod_locked(ctx, true);
 		if (ret) {
-			/* A failed sequence may have raised HBM; restore normal mode. */
+			/* A failed sequence may have raised HBM; restore prior mode. */
 			ana38407_write_fod_locked(ctx, false);
 			goto out_unlock;
 		}
@@ -1099,7 +1108,22 @@ static ssize_t hbm_nits_store(struct device *dev,
 		goto out_unlock;
 	}
 	if (ctx->fod_mode) {
-		ret = -EBUSY;
+		/* Record HDR HBM lease updates while FOD owns the DDIC. */
+		if (req == 0) {
+			cancel_delayed_work(&ctx->hbm_watchdog);
+			ctx->hbm_nits = 0;
+			ret = 0;
+		} else if (ctx->hbm_max_nits < ANA38407_HBM_MIN_NITS) {
+			cancel_delayed_work(&ctx->hbm_watchdog);
+			ctx->hbm_nits = 0;
+			ret = -EBUSY;
+		} else {
+			ctx->hbm_nits = min_t(unsigned int, req,
+					      ctx->hbm_max_nits);
+			mod_delayed_work(system_wq, &ctx->hbm_watchdog,
+					 msecs_to_jiffies(ANA38407_HBM_WATCHDOG_MS));
+			ret = 0;
+		}
 		goto out_unlock;
 	}
 
@@ -1171,6 +1195,8 @@ static ssize_t hbm_max_nits_store(struct device *dev,
 			ret = ana38407_write_hbm_locked(ctx, ceiling);
 			if (!ret)
 				ctx->hbm_nits = ceiling;
+		} else if (ctx->fod_mode) {
+			ctx->hbm_nits = ceiling;
 		} else {
 			ctx->hbm_nits = 0;
 			cancel_delayed_work(&ctx->hbm_watchdog);

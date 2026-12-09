@@ -42,17 +42,11 @@ const DIM_TARGET_MAX_NITS = NORMAL_MAX_NITS;
 const DIM_ALPHA_MIN = 0.22;
 const DIM_ALPHA_MAX = 0.92;
 // In HDR (EDR) mode Mutter already attenuates desktop content for 900 nit HBM,
-// so FOD (~750 nit) does not brighten the surround; use a light veil only.
-const DIM_ALPHA_HDR = 0.25;
+// so FOD needs no dimming veil at all.
+const DIM_ALPHA_HDR = 0;
 const TICK_IDLE_MS = 50;
 const TICK_ACTIVE_MS = 16;
-const DIM_FADE_IN_MS = 85;
-const DIM_FADE_IN_FAST_MS = 60;
-const DIM_FADE_OUT_MS = 160;
-// Hold the dim veil after fod_mode reads 0 so the OLED DDIC finishes switching
-// from 750 nit HBM back to normal brightness before the veil fades out.
-const HBM_EXIT_HOLD_MS = 50;
-const HBM_EXIT_MAX_WAIT_MS = 220;
+const HBM_EXIT_MAX_WAIT_MS = 120;
 // GNOME 50 removed the X11-only input-region chrome option; non-reactive
 // actors stay input-transparent without it.
 function topChromeOptions(trackFullscreen) {
@@ -191,7 +185,9 @@ export class FingerprintOverlay {
         this._active = false;
         this._hdrActive = false;
         this._pressed = false;
-        this._touchDown = false;
+        this._uiReady = false;
+        this._uiReadyPaints = 0;
+        this._uiReadyPaintId = 0;
         this._dimActive = false;
         this._dimOutTimerId = 0;
         this._dismissed = false;
@@ -234,7 +230,7 @@ export class FingerprintOverlay {
         this._icon = new St.Icon({
             icon_name: 'auth-fingerprint-symbolic',
             reactive: false,
-            style: 'color: rgba(255, 255, 255, 0.92);',
+            style: 'color: #ffffff;',
             visible: false,
         });
 
@@ -274,9 +270,10 @@ export class FingerprintOverlay {
             this._tickIntervalMs = 0;
         }
         this._cancelDimOut();
+        this._cancelUiReady();
         this._dimLayer?.remove_all_transitions();
         this._dimActive = false;
-        this._touchDown = false;
+        this._uiReady = false;
         this._cancelPending = false;
         this._clearSwallow();
         this._cancelPresentation();
@@ -334,6 +331,15 @@ export class FingerprintOverlay {
         if (show && this._peakColorState && 'color_state' in this._aperture)
             this._aperture.color_state = this._peakColorState;
         this._aperture.visible = show;
+    }
+
+    _syncIcon() {
+        if (!this._icon)
+            return;
+        const show = this._active && !this._pressed;
+        if (show && this._peakColorState && 'color_state' in this._icon)
+            this._icon.color_state = this._peakColorState;
+        this._icon.visible = show;
     }
 
     _setTickInterval(intervalMs) {
@@ -433,7 +439,7 @@ export class FingerprintOverlay {
             this._show(now);
         else
             this._raise();
-        if (now >= this._nextPulse) {
+        if (this._uiReady && now >= this._nextPulse) {
             this._pulse(true);
             this._nextPulse = now + 250_000;
         }
@@ -444,61 +450,53 @@ export class FingerprintOverlay {
             this._pressed = token > 0;
             this._presentedToken = 0;
             this._syncAperture();
-            if (this._icon)
-                this._icon.visible = this._active && !this._pressed;
+            this._syncIcon();
             this._area.queue_repaint();
-            if (token) {
-                this._fadeDimIn(this._dimActive ? DIM_FADE_IN_MS : DIM_FADE_IN_FAST_MS);
+            if (token)
                 this._schedulePresentation(token);
-            } else {
+            else
                 this._cancelPresentation();
-                if (!this._touchDown)
-                    this._scheduleDimOut();
-            }
         }
     }
 
     _show(now) {
         this._cancelDimOut();
+        this._cancelUiReady();
         this._cancelPending = false;
         this._clearSwallow();
         this._hdrActive = readInt(`${BACKLIGHT_DIR}/hbm_nits`, 0) > 0;
         this._layout();
+        this._applySessionDim();
         this._container.show();
         this._raise();
         this._setCapture(true);
         this._pressed = false;
-        this._touchDown = false;
+        this._uiReady = false;
         this._syncAperture();
+        this._syncIcon();
         this._setTickInterval(TICK_ACTIVE_MS);
-        if (this._icon)
-            this._icon.visible = true;
         this._area.queue_repaint();
-        this._pulse(true);
-        this._nextPulse = now + 250_000;
+        this._scheduleUiReady(now);
     }
 
     _finishHide() {
         this._cancelPresentation();
+        this._cancelUiReady();
         this._cancelPending = false;
         this._active = false;
         if (!this._swallowButton && !this._swallowTouchSeq)
             this._setCapture(false);
         this._hdrActive = false;
         this._pressed = false;
-        this._touchDown = false;
+        this._uiReady = false;
         this._syncAperture();
+        this._syncIcon();
         this._setTickInterval(TICK_IDLE_MS);
-        if (this._icon)
-            this._icon.visible = false;
         this._lightToken = 0;
         this._presentedToken = 0;
         this._area?.queue_repaint();
         this._pulse(false);
-        if (this._dimActive)
-            this._scheduleDimOut();
-        else
-            this._container.hide();
+        this._hideWhenHbmClears();
     }
 
     _clearSwallow() {
@@ -544,7 +542,8 @@ export class FingerprintOverlay {
         }
         this._dismissed = true;
         this._pressed = false;
-        this._touchDown = false;
+        this._uiReady = false;
+        this._cancelUiReady();
         this._syncAperture();
         if (swallowEvent)
             this._armSwallow(swallowEvent);
@@ -555,25 +554,49 @@ export class FingerprintOverlay {
             this._icon.visible = false;
         this._area?.queue_repaint();
         this._cancelPresentation();
-        if (this._dimActive)
-            this._scheduleDimOut();
-        else
-            this._container.hide();
+        this._hideWhenHbmClears();
     }
 
-    _fadeDimIn(durationMs) {
+    _applySessionDim() {
         if (!this._dimLayer)
             return;
         this._cancelDimOut();
-        if (readInt(`${BACKLIGHT_DIR}/hbm_nits`, 0) > 0)
-            this._hdrActive = true;
-        const targetOpacity = Math.round(computeHbmDimAlpha(this._hdrActive) * 255);
-        this._dimActive = true;
         this._dimLayer.remove_all_transitions();
-        this._dimLayer.ease({
-            opacity: targetOpacity,
-            duration: durationMs,
-            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+        const alpha = computeHbmDimAlpha(this._hdrActive);
+        if (alpha > 0) {
+            this._dimLayer.opacity = Math.round(alpha * 255);
+            this._dimActive = true;
+        } else {
+            this._dimLayer.opacity = 0;
+            this._dimActive = false;
+        }
+    }
+
+    _cancelUiReady() {
+        if (this._uiReadyPaintId) {
+            global.stage.disconnect(this._uiReadyPaintId);
+            this._uiReadyPaintId = 0;
+        }
+        this._uiReadyPaints = 0;
+    }
+
+    // Wait for two painted frames so the SDR dim veil is scanned out before
+    // el721 receives the UI lease and switches the OLED DDIC into HBM.
+    _scheduleUiReady(_now) {
+        this._cancelUiReady();
+        this._uiReadyPaints = 0;
+        this._uiReadyPaintId = global.stage.connect('after-paint', () => {
+            this._uiReadyPaints++;
+            if (this._uiReadyPaints < 2) {
+                this._area?.queue_repaint();
+                return;
+            }
+            this._cancelUiReady();
+            if (!this._active || this._dismissed || !this._container?.visible)
+                return;
+            this._uiReady = true;
+            this._pulse(true);
+            this._nextPulse = GLib.get_monotonic_time() + 250_000;
         });
     }
 
@@ -584,51 +607,34 @@ export class FingerprintOverlay {
         }
     }
 
-    _scheduleDimOut() {
-        if (!this._dimLayer || !this._dimActive) {
-            if (!this._active || this._dismissed)
-                this._container?.hide();
+    _hideDimNow() {
+        this._cancelDimOut();
+        if (this._dimLayer) {
+            this._dimLayer.remove_all_transitions();
+            this._dimLayer.opacity = 0;
+        }
+        this._dimActive = false;
+        if (!this._active || this._dismissed)
+            this._container?.hide();
+    }
+
+    _hideWhenHbmClears() {
+        if (!this._dimLayer || !this._dimActive ||
+            readInt(`${BACKLIGHT_DIR}/fod_mode`, 0) === 0) {
+            this._hideDimNow();
             return;
         }
         this._cancelDimOut();
         const startedAt = GLib.get_monotonic_time();
-        let hbmClearedAt = 0;
         this._dimOutTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 16, () => {
-            const now = GLib.get_monotonic_time();
-            const fodOn = readInt(`${BACKLIGHT_DIR}/fod_mode`, 0) > 0;
-            if (!fodOn && hbmClearedAt === 0)
-                hbmClearedAt = now;
-            const waitedMs = (now - startedAt) / 1000;
-            const heldMs = hbmClearedAt ? (now - hbmClearedAt) / 1000 : 0;
-            if ((hbmClearedAt && heldMs >= HBM_EXIT_HOLD_MS) ||
+            const waitedMs = (GLib.get_monotonic_time() - startedAt) / 1000;
+            if (readInt(`${BACKLIGHT_DIR}/fod_mode`, 0) === 0 ||
                 waitedMs >= HBM_EXIT_MAX_WAIT_MS) {
                 this._dimOutTimerId = 0;
-                this._fadeDimOut();
+                this._hideDimNow();
                 return GLib.SOURCE_REMOVE;
             }
             return GLib.SOURCE_CONTINUE;
-        });
-    }
-
-    _fadeDimOut() {
-        if (!this._dimLayer) {
-            this._dimActive = false;
-            if (!this._active || this._dismissed)
-                this._container?.hide();
-            return;
-        }
-        this._dimLayer.remove_all_transitions();
-        this._dimLayer.ease({
-            opacity: 0,
-            duration: DIM_FADE_OUT_MS,
-            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
-            onComplete: () => {
-                if (this._dimLayer && this._dimLayer.opacity === 0) {
-                    this._dimActive = false;
-                    if (!this._active || this._dismissed)
-                        this._container?.hide();
-                }
-            },
         });
     }
 
@@ -672,16 +678,6 @@ export class FingerprintOverlay {
         }
         if (!this._active || this._dismissed || !this._container?.visible)
             return Clutter.EVENT_PROPAGATE;
-        if (type === Clutter.EventType.TOUCH_END ||
-            type === Clutter.EventType.TOUCH_CANCEL ||
-            type === Clutter.EventType.BUTTON_RELEASE) {
-            if (this._touchDown) {
-                this._touchDown = false;
-                if (!this._lightToken && this._dimActive)
-                    this._scheduleDimOut();
-            }
-            return Clutter.EVENT_PROPAGATE;
-        }
         if (type !== Clutter.EventType.BUTTON_PRESS &&
             type !== Clutter.EventType.TOUCH_BEGIN)
             return Clutter.EVENT_PROPAGATE;
@@ -698,9 +694,6 @@ export class FingerprintOverlay {
         if (distance > target.hitRadius) {
             this._dismiss(event);
             return Clutter.EVENT_STOP;
-        } else {
-            this._touchDown = true;
-            this._fadeDimIn(DIM_FADE_IN_MS);
         }
         return Clutter.EVENT_PROPAGATE;
     }
@@ -759,7 +752,7 @@ export class FingerprintOverlay {
             }
             this._disconnectPaint();
             this._presentTimeoutId = GLib.timeout_add(
-                GLib.PRIORITY_DEFAULT, 45, () => {
+                GLib.PRIORITY_DEFAULT, 16, () => {
                     this._presentTimeoutId = 0;
                     this._present(token);
                     return GLib.SOURCE_REMOVE;
