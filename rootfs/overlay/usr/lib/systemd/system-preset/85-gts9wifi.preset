@@ -29,3 +29,7 @@ enable mnt-vendor-persist.mount
 enable vendor-dsp.mount
 enable vendor-firmware_mnt.mount
 enable gts9wifi-adsp-boot.service
+# Keep NetworkManager and gssproxy off the GDM / user-sessions critical path
+# (this tablet does not mount NFS on boot).
+disable nfs-client.target
+disable NetworkManager-wait-online.service
