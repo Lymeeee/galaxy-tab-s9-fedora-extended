@@ -31,6 +31,7 @@
 #define EL721_BATTERY_TEMP_FALLBACK "/sys/class/power_supply/sm5714-battery/temp"
 #define EL721_ACTION_TIMEOUT_US (90 * G_USEC_PER_SEC)
 #define EL721_UDFPS_REFRESH_US (5 * G_USEC_PER_SEC)
+#define EL721_RETRY_HOLD_MS 600
 #define EL721_ENROLL_STAGES 17
 #define EL721_OP_WAIT_INTERRUPT 4U
 #define EL721_OP_NOTIFY_DOWN 5U
@@ -281,6 +282,42 @@ udfps_prepare_light (FpiDeviceEl721 *self, GError **error)
   return TRUE;
 }
 
+static void udfps_end (FpiDeviceEl721 *self);
+static gboolean udfps_refresh (FpiDeviceEl721 *self, GError **error);
+
+static void
+udfps_cancel_hold (FpiDeviceEl721 *self)
+{
+  if (!self->udfps_hold_source)
+    return;
+  g_source_destroy (self->udfps_hold_source);
+  g_clear_pointer (&self->udfps_hold_source, g_source_unref);
+}
+
+static gboolean
+udfps_hold_timeout_cb (gpointer user_data)
+{
+  FpiDeviceEl721 *self = FPI_DEVICE_EL721 (user_data);
+
+  g_clear_pointer (&self->udfps_hold_source, g_source_unref);
+  if (self->action == EL721_ACTION_NONE && self->udfps_active)
+    {
+      g_message ("EL721 retry hold expired; releasing session HBM");
+      udfps_end (self);
+    }
+  return G_SOURCE_REMOVE;
+}
+
+static void
+udfps_arm_hold (FpiDeviceEl721 *self)
+{
+  udfps_cancel_hold (self);
+  self->udfps_hold_source = g_timeout_source_new (EL721_RETRY_HOLD_MS);
+  g_source_set_callback (self->udfps_hold_source, udfps_hold_timeout_cb,
+                         self, NULL);
+  g_source_attach (self->udfps_hold_source, NULL);
+}
+
 static gboolean
 udfps_begin (FpiDeviceEl721 *self, GError **error)
 {
@@ -289,8 +326,32 @@ udfps_begin (FpiDeviceEl721 *self, GError **error)
   guint x;
   guint y;
 
+  udfps_cancel_hold (self);
   if (self->udfps_active)
-    return TRUE;
+    {
+      if (!self->udfps_lit)
+        return TRUE;
+      g_unlink (EL721_CANCEL_REQUEST);
+      udfps_clear_light_request (self);
+      g_unlink (EL721_LIGHT_RELEASE);
+      self->enroll_armed = FALSE;
+      self->enroll_arm_status = 0;
+      self->capture_deadline = 0;
+      self->visual_refreshed = 0;
+      if (!write_touch ("fod_rect", "700 2250 960 2480\n", error) ||
+          !write_touch ("fod_enable", "0\n", error) ||
+          !read_fod_state (&pressed, &released, &x, &y, &self->fod_sequence,
+                           error) ||
+          !udfps_publish (self, error) ||
+          !udfps_refresh (self, error))
+        {
+          udfps_end (self);
+          return FALSE;
+        }
+      self->touch_inhibited = TRUE;
+      g_message ("EL721 reusing active session HBM for retry");
+      return TRUE;
+    }
 
   g_unlink (EL721_CANCEL_REQUEST);
   if (!write_touch ("fod_rect", "700 2250 960 2480\n", error) ||
@@ -342,6 +403,7 @@ udfps_refresh (FpiDeviceEl721 *self, GError **error)
 static void
 udfps_end (FpiDeviceEl721 *self)
 {
+  udfps_cancel_hold (self);
   if (!self->udfps_active)
     return;
   udfps_light (self, FALSE, NULL);
@@ -370,10 +432,23 @@ stop_poll (FpiDeviceEl721 *self)
 }
 
 static void
-action_cleanup (FpiDeviceEl721 *self)
+action_cleanup_ex (FpiDeviceEl721 *self, gboolean hold_udfps)
 {
   stop_poll (self);
-  udfps_end (self);
+  if (hold_udfps && self->udfps_active && self->udfps_lit)
+    {
+      udfps_clear_light_request (self);
+      write_touch ("fod_enable", "0\n", NULL);
+      self->touch_inhibited = TRUE;
+      self->capture_deadline = 0;
+      self->visual_refreshed = 0;
+      udfps_publish (self, NULL);
+      udfps_arm_hold (self);
+    }
+  else
+    {
+      udfps_end (self);
+    }
   set_sensor_power (self, FALSE, NULL);
   self->action = EL721_ACTION_NONE;
   self->finger_present = FALSE;
@@ -385,6 +460,12 @@ action_cleanup (FpiDeviceEl721 *self)
   g_clear_pointer (&self->match_prints, g_ptr_array_unref);
   self->match_continue = FALSE;
   fpi_device_report_finger_status (FP_DEVICE (self), FP_FINGER_STATUS_NONE);
+}
+
+static void
+action_cleanup (FpiDeviceEl721 *self)
+{
+  action_cleanup_ex (self, FALSE);
 }
 
 static void
@@ -459,7 +540,8 @@ static gboolean initialize_identify (FpiDeviceEl721 *self, GError **error);
 static void
 schedule_poll (FpiDeviceEl721 *self)
 {
-  guint interval = el721_touch_light_poll_ms (self->light_requested != 0);
+  guint interval = el721_touch_light_poll_ms (self->light_requested != 0 ||
+                                              self->touch_inhibited);
   self->poll_source = fpi_device_add_timeout (FP_DEVICE (self), interval,
                                                poll_action, NULL, NULL);
   g_source_ref (self->poll_source);
@@ -477,8 +559,10 @@ finish_identify (FpiDeviceEl721 *self, guint32 template_id)
   if (el721_gallery_matches_current (&self->gallery, template_id))
     match = g_object_ref (g_ptr_array_index (self->match_prints,
                                             self->gallery.current));
-  /* The capture path already required IdentifyFinal to succeed. */
-  action_cleanup (self);
+  /* The capture path already required IdentifyFinal to succeed.
+   * Keep session HBM alive briefly on no-match so consecutive PAM/polkit
+   * retries do not flash the dim veil and DDIC off and back on. */
+  action_cleanup_ex (self, match == NULL);
   if (current == FPI_DEVICE_ACTION_VERIFY)
     {
       fpi_device_verify_report (device, match ? FPI_MATCH_SUCCESS : FPI_MATCH_FAIL,
@@ -808,7 +892,7 @@ handle_identify_do (FpiDeviceEl721 *self, GError **error)
       /* libfprint permits exactly ONE result per action, including retries.
        * fprintd starts the next action. Rearming here left result_reported set
        * and made the next physical contact violate that contract. */
-      action_cleanup (self);
+      action_cleanup_ex (self, TRUE);
       el721_complete_match_retry (FP_DEVICE (self), current, retry);
       return TRUE;
     }
@@ -924,7 +1008,7 @@ poll_action (FpDevice *device, gpointer user_data)
     {
       if (!write_touch ("fod_enable", "1\n", &error) ||
           !read_fod_state (&pressed, &released, &x, &y, &self->fod_sequence, &error) ||
-          !udfps_light (self, TRUE, &error))
+          (!self->udfps_lit && !udfps_light (self, TRUE, &error)))
         {
           action_fail (self, g_steal_pointer (&error));
           return;

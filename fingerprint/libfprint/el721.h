@@ -21,6 +21,7 @@ struct _FpiDeviceEl721
   gchar *sysfs_path;
   El721Qtee *qtee;
   GSource *poll_source;
+  GSource *udfps_hold_source;
   El721Action action;
   gboolean finger_present;
   gboolean udfps_active;

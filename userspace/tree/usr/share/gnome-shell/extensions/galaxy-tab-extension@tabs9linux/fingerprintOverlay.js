@@ -18,8 +18,9 @@ import cairo from 'cairo';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as Config from 'resource:///org/gnome/shell/misc/config.js';
 
-const ACTIVE_LEASE = '/run/gts9wifi-fingerprint/active';
-const LIGHT_REQUEST = '/run/gts9wifi-fingerprint/light';
+const RUN_DIR = '/run/gts9wifi-fingerprint';
+const ACTIVE_LEASE = `${RUN_DIR}/active`;
+const LIGHT_REQUEST = `${RUN_DIR}/light`;
 const BUS_NAME = 'io.github.lymeeee.Gts9wifiFingerprintUI';
 const OBJECT_PATH = '/io/github/lymeeee/Gts9wifiFingerprintUI';
 const INTERFACE = BUS_NAME;
@@ -211,6 +212,7 @@ export class FingerprintOverlay {
         this._monitorsId = 0;
         this._sessionModeId = 0;
         this._capturedId = 0;
+        this._runMonitor = null;
     }
 
     enable() {
@@ -260,7 +262,31 @@ export class FingerprintOverlay {
         this._refreshGeometry();
         this._layout();
         this._ensureSession();
+        this._startRunMonitor();
         this._setTickInterval(TICK_IDLE_MS);
+    }
+
+    _startRunMonitor() {
+        this._stopRunMonitor();
+        try {
+            const dir = Gio.File.new_for_path(RUN_DIR);
+            this._runMonitor = dir.monitor_directory(
+                Gio.FileMonitorFlags.NONE, null);
+            this._runMonitor.connect('changed', () => {
+                if (this._container)
+                    this._tick();
+            });
+        } catch (error) {
+            console.warn(`Galaxy Tab fingerprint dir monitor failed: ${error}`);
+            this._runMonitor = null;
+        }
+    }
+
+    _stopRunMonitor() {
+        if (this._runMonitor) {
+            this._runMonitor.cancel();
+            this._runMonitor = null;
+        }
     }
 
     disable() {
@@ -269,6 +295,7 @@ export class FingerprintOverlay {
             this._tickId = 0;
             this._tickIntervalMs = 0;
         }
+        this._stopRunMonitor();
         this._cancelDimOut();
         this._cancelUiReady();
         this._dimLayer?.remove_all_transitions();
@@ -581,14 +608,14 @@ export class FingerprintOverlay {
         this._uiReadyPaints = 0;
     }
 
-    // Wait for two painted frames so the SDR dim veil is scanned out before
-    // el721 receives the UI lease and switches the OLED DDIC into HBM.
+    // Wait for one painted frame so the SDR dim veil is queued for scanout
+    // before el721 receives the UI lease and switches the OLED DDIC into HBM.
     _scheduleUiReady(_now) {
         this._cancelUiReady();
         this._uiReadyPaints = 0;
         this._uiReadyPaintId = global.stage.connect('after-paint', () => {
             this._uiReadyPaints++;
-            if (this._uiReadyPaints < 2) {
+            if (this._uiReadyPaints < 1) {
                 this._area?.queue_repaint();
                 return;
             }
@@ -627,7 +654,7 @@ export class FingerprintOverlay {
         }
         this._cancelDimOut();
         const startedAt = GLib.get_monotonic_time();
-        this._dimOutTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 16, () => {
+        this._dimOutTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 8, () => {
             const waitedMs = (GLib.get_monotonic_time() - startedAt) / 1000;
             if (readInt(`${BACKLIGHT_DIR}/fod_mode`, 0) === 0 ||
                 waitedMs >= HBM_EXIT_MAX_WAIT_MS) {
