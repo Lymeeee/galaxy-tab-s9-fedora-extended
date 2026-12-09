@@ -1,7 +1,6 @@
 # /etc override of the rootfs unit: do not order the sensor proxy before the
-# display manager.  The ADSP bring-up can take tens of seconds, and GDM must
-# not hold the Plymouth splash until the sensors are ready.  The service still
-# runs after the ADSP and finishes in the background.
+# display manager, and run it asynchronously (Type=exec) so ADSP/SSC bring-up
+# never holds multi-user.target, graphical.target, or the Plymouth splash.
 [Unit]
 Description=Recover Qualcomm SSC and start the desktop sensor proxy
 After=gts9wifi-install-sensor-packages.service
@@ -10,10 +9,9 @@ After=hexagonrpcd-adsp-sensorspd.service
 ConditionPathExists=/usr/bin/ssccli
 
 [Service]
-Type=oneshot
-ExecStartPre=/bin/sleep 2
+Type=exec
 ExecStart=/usr/libexec/gts9wifi-sensors-resume
-TimeoutStartSec=210
+RuntimeMaxSec=210
 
 [Install]
 WantedBy=multi-user.target

@@ -49,16 +49,16 @@ while [ "$i" -lt 30 ]; do
 done
 
 attempt=0
-while [ "$attempt" -lt 45 ]; do
+while [ "$attempt" -lt 90 ]; do
 	attempt=$((attempt + 1))
-	output=$(timeout 4 ssccli --sensor accelerometer --timeout 2 2>&1 || true)
+	output=$(timeout 2 ssccli --sensor accelerometer --timeout 1 2>&1 || true)
 	if printf '%s\n' "$output" |
 	   grep -q 'Accelerometer sensor measurement:'; then
 		systemctl restart iio-sensor-proxy.service
 		echo "gts9wifi-sensors-resume: SSC ready after attempt $attempt; restarted SensorProxy for a fresh QMI client"
 		exit 0
 	fi
-	sleep 2
+	sleep 0.5
 done
 
 echo "gts9wifi-sensors-resume: SSC did not recover after resume" >&2

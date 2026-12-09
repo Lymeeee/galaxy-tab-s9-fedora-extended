@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.136
+Version:        0.17.137
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -173,6 +173,9 @@ performance=gts9wifi-performance
 EOF
 fi
 systemctl disable gts9wifi-power.service >/dev/null 2>&1 || :
+# Keep NetworkManager and gssproxy off the GDM / user-sessions critical path
+# (this tablet does not mount NFS on boot).
+systemctl disable nfs-client.target NetworkManager-wait-online.service >/dev/null 2>&1 || :
 systemctl enable --now tuned.service tuned-ppd.service >/dev/null 2>&1 || :
 systemctl try-restart tuned-ppd.service >/dev/null 2>&1 || :
 # Keep the PMIC counter continuous; the anchor stores its own UTC relation.
@@ -295,6 +298,7 @@ fi
 %{_libexecdir}/gts9wifi-speaker-routing
 %{_libexecdir}/gts9wifi-speaker-protection
 %{_libexecdir}/gts9wifi-sd-uuid-fix
+%{_libexecdir}/gts9wifi-sensors-resume
 %dir %{_datadir}/alsa/ucm2/Qualcomm/sm8550/GTS9
 %{_datadir}/alsa/ucm2/Qualcomm/sm8550/GTS9/HiFi.conf
 %{_datadir}/alsa/ucm2/Qualcomm/sm8550/GTS9/Samsung-Galaxy-Tab-S9.conf
@@ -381,6 +385,14 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Wed Dec 09 2026 Lymeeee <mr_xunyu@163.com> - 0.17.137-1
+- Speed up boot and SSC sensor bring-up: run gts9wifi-wait-sensor-proxy.service
+  asynchronously (Type=exec with RuntimeMaxSec=210, dropping the fixed 2 s
+  ExecStartPre sleep), bundle gts9wifi-sensors-resume with faster polling
+  (1 s ssccli timeout, 0.5 s retry interval, 90 attempts), and disable
+  nfs-client.target and NetworkManager-wait-online.service so NetworkManager
+  and gssproxy no longer block the GDM critical path.
+
 * Wed Dec 09 2026 Lymeeee <mr_xunyu@163.com> - 0.17.136-1
 - Fix FOD icon and dark badge staying invisible on 2nd/3rd verify retries when
   a new active lease arrives while the overlay container is still visible
