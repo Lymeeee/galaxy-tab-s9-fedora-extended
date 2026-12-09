@@ -1,0 +1,217 @@
+diff --git a/src/ipa/simple/algorithms/awb.cpp b/src/ipa/simple/algorithms/awb.cpp
+index 3bdab6f..cf4b30a 100644
+--- a/src/ipa/simple/algorithms/awb.cpp
++++ b/src/ipa/simple/algorithms/awb.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "awb.h"
+ 
++#include <algorithm>
+ #include <numeric>
+ #include <stdint.h>
+ 
+@@ -23,6 +24,18 @@ LOG_DEFINE_CATEGORY(IPASoftAwb)
+ 
+ namespace ipa::soft::algorithms {
+ 
++int Awb::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
++{
++	rGainScale_ = static_cast<float>(
++		tuningData["rGainScale"].get<double>().value_or(1.0));
++	bGainScale_ = static_cast<float>(
++		tuningData["bGainScale"].get<double>().value_or(1.0));
++	maxBlueGain_ = static_cast<float>(
++		tuningData["maxBlueGain"].get<double>().value_or(4.0));
++
++	return 0;
++}
++
+ int Awb::configure(IPAContext &context,
+ 		   [[maybe_unused]] const IPAConfigInfo &configInfo)
+ {
+@@ -89,13 +102,16 @@ void Awb::process(IPAContext &context,
+ 
+ 	/*
+ 	 * Calculate red and blue gains for AWB.
+-	 * Clamp max gain at 4.0, this also avoids 0 division.
++	 * Apply optional per-camera tuning bias/limits (e.g. to counter
++	 * grey-world blue shift on front selfie cameras) and clamp gains.
+ 	 */
++	const float rawR = sum.r() <= sum.g() / 4 ? 4.0f : static_cast<float>(sum.g()) / sum.r();
++	const float rawB = sum.b() <= sum.g() / 4 ? 4.0f : static_cast<float>(sum.g()) / sum.b();
+ 	auto &gains = context.activeState.awb.gains;
+ 	gains = { {
+-		sum.r() <= sum.g() / 4 ? 4.0f : static_cast<float>(sum.g()) / sum.r(),
+-		1.0,
+-		sum.b() <= sum.g() / 4 ? 4.0f : static_cast<float>(sum.g()) / sum.b(),
++		std::clamp(rawR * rGainScale_, 0.5f, 4.0f),
++		1.0f,
++		std::clamp(rawB * bGainScale_, 0.5f, maxBlueGain_),
+ 	} };
+ 
+ 	RGB<double> rgbGains{ { 1 / gains.r(), 1 / gains.g(), 1 / gains.b() } };
+diff --git a/src/ipa/simple/algorithms/awb.h b/src/ipa/simple/algorithms/awb.h
+index ad993f3..81b570b 100644
+--- a/src/ipa/simple/algorithms/awb.h
++++ b/src/ipa/simple/algorithms/awb.h
+@@ -19,6 +19,7 @@ public:
+ 	Awb() = default;
+ 	~Awb() = default;
+ 
++	int init(IPAContext &context, const ValueNode &tuningData) override;
+ 	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
+ 	void prepare(IPAContext &context,
+ 		     const uint32_t frame,
+@@ -29,6 +30,11 @@ public:
+ 		     IPAFrameContext &frameContext,
+ 		     const SwIspStats *stats,
+ 		     ControlList &metadata) override;
++
++private:
++	float rGainScale_ = 1.0f;
++	float bGainScale_ = 1.0f;
++	float maxBlueGain_ = 4.0f;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+diff --git a/src/ipa/simple/algorithms/ccm.cpp b/src/ipa/simple/algorithms/ccm.cpp
+index ace9c35..ef9aa61 100644
+--- a/src/ipa/simple/algorithms/ccm.cpp
++++ b/src/ipa/simple/algorithms/ccm.cpp
+@@ -8,6 +8,9 @@
+ 
+ #include "ccm.h"
+ 
++#include <algorithm>
++#include <cmath>
++
+ #include <libcamera/base/log.h>
+ #include <libcamera/base/utils.h>
+ 
+@@ -53,9 +56,30 @@ void Ccm::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 		lastCt_ = ct;
+ 	}
+ 
++	/*
++	 * High-gain indoor/low-light frames carry heavy R/B shot noise that
++	 * aggressive OEM CCM off-diagonals amplify into chroma speckles.
++	 * Smoothly blend the CCM toward identity as analogue gain rises from
++	 * 2x to 12x; every row still sums to 1 so neutral greys stay neutral.
++	 */
++	Matrix<float, 3, 3> ccm = currentCcm_.value();
++	const double again = context.activeState.agc.again;
++	if (again > 2.0) {
++		const float t = static_cast<float>(
++			(std::log2(again) - 1.0) / (std::log2(12.0) - 1.0));
++		const float strength = 1.0f - 0.45f * std::clamp(t, 0.0f, 1.0f);
++		for (unsigned int r = 0; r < 3; r++) {
++			for (unsigned int c = 0; c < 3; c++) {
++				const float id = (r == c) ? 1.0f : 0.0f;
++				ccm[r][c] = strength * ccm[r][c] +
++					    (1.0f - strength) * id;
++			}
++		}
++	}
++
+ 	context.activeState.combinedMatrix =
+-		currentCcm_.value() * context.activeState.combinedMatrix;
+-	frameContext.ccm = currentCcm_.value();
++		ccm * context.activeState.combinedMatrix;
++	frameContext.ccm = ccm;
+ }
+ 
+ void Ccm::process([[maybe_unused]] IPAContext &context,
+diff --git a/src/ipa/simple/data/hi1337-gts9u-front.yaml b/src/ipa/simple/data/hi1337-gts9u-front.yaml
+index 5e4c594..9438083 100644
+--- a/src/ipa/simple/data/hi1337-gts9u-front.yaml
++++ b/src/ipa/simple/data/hi1337-gts9u-front.yaml
+@@ -6,6 +6,10 @@ algorithms:
+   - BlackLevel:
+   - Awb:
+       algorithm: grey
++      # Counter grey-world blue cast on warm skin tones and front optics.
++      rGainScale: 1.06
++      bGainScale: 0.86
++      maxBlueGain: 2.2
+   - Ccm:
+       # Front module. Matrices extracted from the OEM
+       # Chromatix tuning; every row sums to one so neutral scenes stay
+@@ -19,7 +23,7 @@ algorithms:
+         - ct: 2875
+           ccm: [ 1.4488, -0.2342, -0.2146,
+                 -0.3026,  1.2983,  0.0043,
+-                -0.2008, -1.3575,  2.5583 ]
++                -0.0848, -1.2444,  2.3292 ]
+           offsets: [ 0, 0, 0 ]
+         - ct: 3900
+           ccm: [ 2.1981, -0.7510, -0.4471,
+diff --git a/src/libcamera/shaders/bayer_1x_packed.frag b/src/libcamera/shaders/bayer_1x_packed.frag
+index 0b641a5..ffb8036 100644
+--- a/src/libcamera/shaders/bayer_1x_packed.frag
++++ b/src/libcamera/shaders/bayer_1x_packed.frag
+@@ -80,6 +80,19 @@ float apply_contrast(float value)
+ 		return 1.0 - 0.5 * pow((1.0 - value) / 0.5, contrastExp);
+ }
+ 
++float bayer_byte_x(float px)
++{
++	float clamped = clamp(px, 0.0, tex_size.x - 1.0);
++	return floor(BPP * clamped + 0.02) * tex_step.x;
++}
++
++float bilateral5(float c, vec4 n, float invSigma2)
++{
++	vec4 d = n - vec4(c);
++	vec4 w = 1.0 / (1.0 + d * d * invSigma2);
++	return (c + dot(n, w)) / (1.0 + w.x + w.y + w.z + w.w);
++}
++
+ void main(void)
+ {
+ 	vec3 rgb;
+@@ -212,19 +225,41 @@ void main(void)
+ 		fetch(xcoords[1], center_bytes.y),	/* B1: (1,0) */
+ 		fetch(xcoords[1], ycoords[1]),		/* D3: (1,1) */
+ 		fetch(xcoords[0], ycoords[1]));		/* D2: (-1,1) */
++	vec4 diag = vec4(patterns.z, patterns.w, temp.z, temp.w);
+ 	patterns = (patterns + temp) * 0.5;
+ 		/* .x = (A0 + A1) / 2.0, .y = (B0 + B1) / 2.0 */
+ 		/* .z = (D0 + D3) / 2.0, .w = (D1 + D2) / 2.0 */
+ 	patterns.w = (patterns.z + patterns.w) * 0.5;
+ 	patterns.z = (patterns.x + patterns.y) * 0.5;
+ 
++	/*
++	 * Edge-aware Bayer-domain bilateral denoising before AWB/CCM:
++	 * - On R (EE) and B (OO) sites, average the single noisy center sample
++	 *   with its 4 nearest same-color neighbors at (+-2, 0) and (0, +-2).
++	 *   This cuts R/B shot noise and recovers shadow bit depth before CCM
++	 *   amplifies chroma noise.
++	 * - On G (EO/OE) sites, lightly smooth C against the 4 already-fetched
++	 *   diagonal G neighbors with a tighter edge threshold to keep luma sharp.
++	 */
++	float c_denoised;
++	if (even_col == even_row) {
++		vec4 same4 = vec4(
++			fetch(bayer_byte_x(center_pixel.x - 2.0), center_bytes.y),
++			fetch(bayer_byte_x(center_pixel.x + 2.0), center_bytes.y),
++			fetch(center_bytes.x, center_bytes.y - 2.0 * tex_step.y),
++			fetch(center_bytes.x, center_bytes.y + 2.0 * tex_step.y));
++		c_denoised = bilateral5(C, same4, 450.0);
++	} else {
++		c_denoised = bilateral5(C, diag, 1100.0);
++	}
++
+ 	rgb = even_col ?
+ 		(even_row ?
+-			vec3(C, patterns.zw) :
+-			vec3(patterns.x, C, patterns.y)) :
++			vec3(c_denoised, patterns.zw) :
++			vec3(patterns.x, c_denoised, patterns.y)) :
+ 		(even_row ?
+-			vec3(patterns.y, C, patterns.x) :
+-			vec3(patterns.wz, C));
++			vec3(patterns.y, c_denoised, patterns.x) :
++			vec3(patterns.wz, c_denoised));
+ 
+ 	/*
+ 	 * \todo: Black level normalising, AWB and digital gain could be
