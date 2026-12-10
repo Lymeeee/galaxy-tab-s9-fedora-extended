@@ -334,3 +334,11 @@ CONFIG_LRU_GEN_ENABLED=y
 # cannot compile.  The port does not use BTF; skip it rather than pinning the
 # container toolchain.
 # CONFIG_DEBUG_INFO_BTF is not set
+
+# Expose PMK8550 VADC board thermistors, PMIC die temperatures, and VPH_PWR
+# voltage rail through standard /sys/class/hwmon for lm_sensors and desktop
+# system monitors.
+CONFIG_SENSORS_IIO_HWMON=y
+
+# Expose the UFS flash package internal temperature sensor via /sys/class/hwmon.
+CONFIG_SCSI_UFS_HWMON=y

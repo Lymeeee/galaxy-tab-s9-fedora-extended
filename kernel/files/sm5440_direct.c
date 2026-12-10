@@ -13,6 +13,7 @@
 
 #include <linux/bitops.h>
 #include <linux/delay.h>
+#include <linux/hwmon.h>
 #include <linux/i2c.h>
 #include <linux/kstrtox.h>
 #include <linux/module.h>
@@ -204,8 +205,10 @@ struct sm5440_direct {
 	int pps_cap_ma;
 	int cur_freq_khz;
 	int thermal_level;
+	int last_vbus_mv;
 	int last_ibus_ma;
 	int last_vbat_mv;
+	int last_die_temp;
 	unsigned int cv_low_polls;
 	unsigned int fails;
 	bool active;
@@ -828,6 +831,7 @@ static void sm5440_restore_switching(struct sm5440_direct *sm)
 	sm->cur_freq_khz = 0;
 	sm->thermal_level = 0;
 	sm->cv_low_polls = 0;
+	WRITE_ONCE(sm->last_vbus_mv, 0);
 	WRITE_ONCE(sm->active, false);
 }
 
@@ -1196,6 +1200,13 @@ static void sm5440_work(struct work_struct *work)
 	vbat = sm5440_adc_vbat_mv(sm);
 	die_temp = sm5440_adc_die_temp(sm);
 
+	if (vbus > 0 && ibus >= 0 && vbat > 0 && die_temp >= 0) {
+		WRITE_ONCE(sm->last_vbus_mv, vbus);
+		WRITE_ONCE(sm->last_ibus_ma, ibus);
+		WRITE_ONCE(sm->last_vbat_mv, vbat);
+		WRITE_ONCE(sm->last_die_temp, die_temp);
+	}
+
 	if (capacity < 0 || pack_temp < 0 || op_mode < 0 || status3 < 0 ||
 	    vbus < 0 || ibus < 0 || vbat < 0 || die_temp < 0 ||
 	    capacity >= 90 || pack_temp >= 450 ||
@@ -1440,6 +1451,127 @@ static int sm5440_pm_notify(struct notifier_block *nb, unsigned long action,
 	return NOTIFY_DONE;
 }
 
+static umode_t sm5440_hwmon_is_visible(const void *data,
+				       enum hwmon_sensor_types type,
+				       u32 attr, int channel)
+{
+	switch (type) {
+	case hwmon_temp:
+		if (channel == 0 && (attr == hwmon_temp_input ||
+				     attr == hwmon_temp_label))
+			return 0444;
+		break;
+	case hwmon_in:
+		if ((channel == 0 || channel == 1) &&
+		    (attr == hwmon_in_input || attr == hwmon_in_label))
+			return 0444;
+		break;
+	case hwmon_curr:
+		if (channel == 0 && (attr == hwmon_curr_input ||
+				     attr == hwmon_curr_label))
+			return 0444;
+		break;
+	default:
+		break;
+	}
+	return 0;
+}
+
+static int sm5440_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
+			     u32 attr, int channel, long *val)
+{
+	struct sm5440_direct *sm = dev_get_drvdata(dev);
+
+	if (!READ_ONCE(sm->active) || READ_ONCE(sm->last_vbus_mv) <= 0)
+		return -ENODATA;
+
+	switch (type) {
+	case hwmon_temp:
+		if (channel == 0 && attr == hwmon_temp_input) {
+			*val = (long)READ_ONCE(sm->last_die_temp) * 100;
+			return 0;
+		}
+		break;
+	case hwmon_in:
+		if (attr == hwmon_in_input) {
+			if (channel == 0) {
+				*val = READ_ONCE(sm->last_vbus_mv);
+				return 0;
+			}
+			if (channel == 1) {
+				*val = READ_ONCE(sm->last_vbat_mv);
+				return 0;
+			}
+		}
+		break;
+	case hwmon_curr:
+		if (channel == 0 && attr == hwmon_curr_input) {
+			*val = READ_ONCE(sm->last_ibus_ma);
+			return 0;
+		}
+		break;
+	default:
+		break;
+	}
+
+	return -EOPNOTSUPP;
+}
+
+static int sm5440_hwmon_read_string(struct device *dev,
+				    enum hwmon_sensor_types type,
+				    u32 attr, int channel, const char **str)
+{
+	switch (type) {
+	case hwmon_temp:
+		if (channel == 0 && attr == hwmon_temp_label) {
+			*str = "die_temp";
+			return 0;
+		}
+		break;
+	case hwmon_in:
+		if (attr == hwmon_in_label) {
+			if (channel == 0) {
+				*str = "vbus";
+				return 0;
+			}
+			if (channel == 1) {
+				*str = "vbat";
+				return 0;
+			}
+		}
+		break;
+	case hwmon_curr:
+		if (channel == 0 && attr == hwmon_curr_label) {
+			*str = "ibus";
+			return 0;
+		}
+		break;
+	default:
+		break;
+	}
+
+	return -EOPNOTSUPP;
+}
+
+static const struct hwmon_channel_info * const sm5440_hwmon_info[] = {
+	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT | HWMON_T_LABEL),
+	HWMON_CHANNEL_INFO(in, HWMON_I_INPUT | HWMON_I_LABEL,
+			   HWMON_I_INPUT | HWMON_I_LABEL),
+	HWMON_CHANNEL_INFO(curr, HWMON_C_INPUT | HWMON_C_LABEL),
+	NULL
+};
+
+static const struct hwmon_ops sm5440_hwmon_ops = {
+	.is_visible = sm5440_hwmon_is_visible,
+	.read = sm5440_hwmon_read,
+	.read_string = sm5440_hwmon_read_string,
+};
+
+static const struct hwmon_chip_info sm5440_hwmon_chip_info = {
+	.ops = &sm5440_hwmon_ops,
+	.info = sm5440_hwmon_info,
+};
+
 static int sm5440_probe(struct i2c_client *client)
 {
 	struct sm5440_direct *sm;
@@ -1505,6 +1637,17 @@ static int sm5440_probe(struct i2c_client *client)
 	ret = devm_add_action_or_reset(sm->dev, sm5440_unregister_psy_nb, sm);
 	if (ret)
 		return ret;
+
+	if (IS_REACHABLE(CONFIG_HWMON)) {
+		struct device *hwmon_dev;
+
+		hwmon_dev = devm_hwmon_device_register_with_info(
+			sm->dev, "sm5440_direct", sm,
+			&sm5440_hwmon_chip_info, NULL);
+		if (IS_ERR(hwmon_dev))
+			dev_warn(sm->dev, "failed to register hwmon: %ld\n",
+				 PTR_ERR(hwmon_dev));
+	}
 
 	schedule_delayed_work(&sm->work, msecs_to_jiffies(2000));
 
