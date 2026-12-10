@@ -407,6 +407,26 @@ restore_modules() {
     done
 }
 
+prune_boot_backups() {
+    local keep=$1 d
+    [ -d "$keep" ] || return 0
+    for d in "$STATE"/boot-backup/*; do
+        [ -e "$d" ] || continue
+        [ "$d" -ef "$keep" ] && continue
+        rm -rf "$d"
+    done
+}
+
+prune_cache_family() {
+    local dir=$1 keep=$2 prefix=$3 suffix=$4 f
+    [ -d "$dir" ] && [ -e "$keep" ] || return 0
+    for f in "$dir"/"$prefix"*"$suffix"; do
+        [ -e "$f" ] || continue
+        [ "$f" -ef "$keep" ] && continue
+        rm -f "$f"
+    done
+}
+
 do_reboot() {
     [ "$reboot_after" -eq 1 ] || return 0
     echo "rebooting..."
@@ -491,6 +511,8 @@ cmd_userspace() {
         dnf -y --nogpgcheck install "$rpm"
     fi
     update_end
+    prune_cache_family "$dir" "$rpm" "gts9wifi-userspace-" ".rpm"
+    [ -n "$drpm" ] && prune_cache_family "$dir" "$drpm" "gts9wifi-dynpart-" ".rpm" || true
     glib-compile-schemas /usr/share/glib-2.0/schemas >/dev/null 2>&1 || true
     udevadm control --reload-rules >/dev/null 2>&1 || true
     systemctl daemon-reload >/dev/null 2>&1 || true
@@ -810,6 +832,9 @@ cmd_kernel() {
         printf 'kernel=%s\n' "$krpm_name"
         printf 'bundle=%s\n' "$kzip_name"
     } > "$STATE/boot-version"
+    prune_boot_backups "$backup"
+    prune_cache_family "$dir" "$rpm" "linux-gts9wifi-" ".rpm"
+    prune_cache_family "$dir" "$zip" "gts9wifi-fedora-" ".zip"
     echo "kernel update complete; reboot to use it"
     do_reboot
 }

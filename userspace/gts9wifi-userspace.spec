@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.142
+Version:        0.17.143
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -387,6 +387,12 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Thu Dec 10 2026 Lymeeee <mr_xunyu@163.com> - 0.17.143-1
+- Prune older /var/lib/gts9wifi/boot-backup/* snapshots after a successful
+  kernel + boot bundle flash so only the latest rollback snapshot is kept.
+- Prune older cached kernel, boot bundle, and userspace/dynpart packages in
+  /var/lib/gts9wifi/cache/<tag>/ after successful installs.
+
 * Thu Dec 10 2026 Lymeeee <mr_xunyu@163.com> - 0.17.142-1
 - Allow dir watch on gts9wifi_fingerprint_run_t in SELinux policy so GNOME
   Shell's Gio.FileMonitor on /run/gts9wifi-fingerprint works without AVC
