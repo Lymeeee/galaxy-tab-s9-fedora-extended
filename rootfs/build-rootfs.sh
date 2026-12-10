@@ -21,7 +21,7 @@
 
 set -euo pipefail
 
-fedora_release="${FEDORA_RELEASE:-44}"
+fedora_release="${FEDORA_RELEASE:-45}"
 kver="${GTS9_KERNEL_VERSION:-7.2}"
 build_user="${GTS9_USER:-fedora}"
 # gnome = Fedora Workstation environment + gdm (the release image);

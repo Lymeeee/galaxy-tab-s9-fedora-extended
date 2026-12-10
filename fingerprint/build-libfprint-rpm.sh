@@ -1,12 +1,12 @@
 #!/bin/bash
-# Build Fedora 44's libfprint 1.94.100 with the EgisTec EL721 driver.
-# Run as root inside a fedora:44 aarch64 container; writes out-fingerprint/.
+# Build Fedora 45's libfprint 1.94.100 with the EgisTec EL721 driver.
+# Run as root inside a fedora:45 aarch64 container; writes out-fingerprint/.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/.." && pwd)
 out=${FINGERPRINT_OUTDIR:-$repo/out-fingerprint}
-srpm_url=${SRPM_URL:-https://dl.fedoraproject.org/pub/fedora/linux/updates/44/Everything/source/tree/Packages/l/libfprint-1.94.100-1.fc44.src.rpm}
+srpm_url=${SRPM_URL:-https://kojipkgs.fedoraproject.org/packages/libfprint/1.94.100/1.fc45/src/libfprint-1.94.100-1.fc45.src.rpm}
 qcbor_commit=4ace4620d549f22c1163c5b00d3ae0c0dae1d207
 quic_teec_commit=736419e25a2036aac3292a10a93e394a90750ca3
 top=$HOME/rpmbuild

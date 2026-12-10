@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.143
+Version:        0.17.144
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -387,6 +387,12 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Thu Dec 10 2026 Lymeeee <mr_xunyu@163.com> - 0.17.144-1
+- Add GNOME Shell 51 support to galaxy-tab-extension (metadata.json and
+  Clutter.get_default_backend() replacement in oskFocus.js).
+- Add --nosignature to rpm -Uvh in gts9wifi-update for Fedora 45 (RPM 6.1)
+  compatibility and point testing branch defaults to f45-testing releases.
+
 * Thu Dec 10 2026 Lymeeee <mr_xunyu@163.com> - 0.17.143-1
 - Prune older /var/lib/gts9wifi/boot-backup/* snapshots after a successful
   kernel + boot bundle flash so only the latest rollback snapshot is kept.

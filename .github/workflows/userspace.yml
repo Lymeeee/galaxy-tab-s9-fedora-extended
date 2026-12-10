@@ -6,7 +6,7 @@ on:
       release_tag:
         description: "Release tag to publish the userspace RPM to"
         required: false
-        default: "latest"
+        default: "f45-testing"
         type: string
   push:
     branches: [main]
@@ -29,7 +29,7 @@ jobs:
         run: |
           docker run --rm \
             -v "$PWD:/work" -w /work \
-            quay.io/fedora/fedora:44 \
+            quay.io/fedora/fedora:45 \
             bash -lc '
               set -euxo pipefail
               dnf -y install rpm-build systemd-rpm-macros glib2 glib2-devel libgtop2-devel gcc findutils tar gzip sed python3 desktop-file-utils python3-gobject gtk4 libadwaita nodejs dtc checkpolicy policycoreutils m4 alsa-topology-utils git >/dev/null
@@ -85,19 +85,24 @@ jobs:
       - name: Publish and keep only the newest userspace RPM
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
-          REL: ${{ inputs.release_tag || 'latest' }}
+          REL: ${{ inputs.release_tag || 'f45-testing' }}
         run: |
           set -euo pipefail
           [ -n "$REL" ] || { echo "release tag is empty" >&2; exit 1; }
-          gh release view "$REL" >/dev/null 2>&1 || \
-            gh release create "$REL" --target "$GITHUB_SHA" --latest \
-              --title "GTS9 Latest" \
-              --notes "Rolling channel: newest userspace/dynpart RPMs and kernel bundle."
-          gh release upload "$REL" --clobber out-userspace/*.rpm
           if [ "$REL" = latest ]; then
-            new=$(basename "$(echo out-userspace/*.rpm)")
-            gh release view latest --json assets --jq '.assets[].name' \
-              | grep -E '^gts9wifi-userspace-.*\.(aarch64|noarch)\.rpm$' \
-              | grep -vxF "$new" \
-              | while read -r old; do gh release delete-asset latest "$old" --yes; done || true
+            gh release view "$REL" >/dev/null 2>&1 || \
+              gh release create "$REL" --target "$GITHUB_SHA" --latest \
+                --title "GTS9 Latest" \
+                --notes "Rolling channel: newest userspace/dynpart RPMs and kernel bundle."
+          else
+            gh release view "$REL" >/dev/null 2>&1 || \
+              gh release create "$REL" --target "$GITHUB_SHA" --prerelease --latest=false \
+                --title "GTS9 Fedora 45 Testing ($REL)" \
+                --notes "Fedora 45 testing builds (isolated from latest)."
           fi
+          gh release upload "$REL" --clobber out-userspace/*.rpm
+          new=$(basename "$(echo out-userspace/*.rpm)")
+          gh release view "$REL" --json assets --jq '.assets[].name' \
+            | grep -E '^gts9wifi-userspace-.*\.(aarch64|noarch)\.rpm$' \
+            | grep -vxF "$new" \
+            | while read -r old; do gh release delete-asset "$REL" "$old" --yes; done || true

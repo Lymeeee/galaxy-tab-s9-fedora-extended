@@ -2,6 +2,12 @@ name: VA-API (qcom-va-driver)
 
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to publish qcom-va-driver RPM to"
+        required: false
+        default: "f45-testing"
+        type: string
   push:
     branches: [main]
     paths:
@@ -47,30 +53,39 @@ jobs:
           echo "=== Flatpak driver symbol versions ==="
           readelf --version-info out-vaapi-fp/qcom_drv_video.so | grep -E 'Name: (GLIBC|GLIBCXX)_' | sort -u
 
-      - name: Build Fedora 44 aarch64 RPM
+      - name: Build Fedora 45 aarch64 RPM
         run: |
           mkdir -p out-vaapi
           docker run --rm --platform linux/arm64 \
             -v "$PWD:/work" -w /work \
             -e QCOM_VA_COMMIT \
             -e FLATPAK_DRIVER_SO=/work/out-vaapi-fp/qcom_drv_video.so \
-            quay.io/fedora/fedora:44 \
+            quay.io/fedora/fedora:45 \
             bash /work/vaapi/build-vaapi.sh
 
-      - name: Publish to latest
+      - name: Publish to release
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          REL: ${{ inputs.release_tag || 'f45-testing' }}
         run: |
           set -euo pipefail
-          gh release view latest >/dev/null 2>&1 || \
-            gh release create latest --target "$GITHUB_SHA" --latest \
-              --title "GTS9 Latest" \
-              --notes "Rolling channel: newest userspace/dynpart/kernel/camera/vaapi builds."
-          old=$(gh release view latest --json assets --jq '.assets[].name' \
+          [ -n "$REL" ] || { echo "release tag is empty" >&2; exit 1; }
+          if [ "$REL" = latest ]; then
+            gh release view latest >/dev/null 2>&1 || \
+              gh release create latest --target "$GITHUB_SHA" --latest \
+                --title "GTS9 Latest" \
+                --notes "Rolling channel: newest userspace/dynpart/kernel/camera/vaapi builds."
+          else
+            gh release view "$REL" >/dev/null 2>&1 || \
+              gh release create "$REL" --target "$GITHUB_SHA" --prerelease --latest=false \
+                --title "GTS9 Fedora 45 Testing ($REL)" \
+                --notes "Fedora 45 testing builds (isolated from latest)."
+          fi
+          old=$(gh release view "$REL" --json assets --jq '.assets[].name' \
             | grep -E '^qcom-va-driver-[0-9].*\.aarch64\.rpm$' || true)
-          gh release upload latest --clobber \
+          gh release upload "$REL" --clobber \
             out-vaapi/*.rpm out-vaapi/VAAPI-SHA256SUMS out-vaapi/VAAPI-BUILD-METADATA.txt
           for name in $old; do
             [ -f "out-vaapi/$name" ] && continue
-            gh release delete-asset latest "$name" --yes || true
+            gh release delete-asset "$REL" "$name" --yes || true
           done

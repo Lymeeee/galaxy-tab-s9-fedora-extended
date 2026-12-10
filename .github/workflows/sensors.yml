@@ -7,7 +7,7 @@ jobs:
   rpm:
     runs-on: ubuntu-24.04-arm
     container:
-      image: fedora:44
+      image: fedora:45
     steps:
       - uses: actions/checkout@v4
 

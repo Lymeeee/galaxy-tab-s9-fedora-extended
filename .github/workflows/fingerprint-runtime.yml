@@ -6,7 +6,7 @@ on:
       release_tag:
         description: "Release tag to publish the runtime RPM to"
         required: false
-        default: "gts9wifi-fingerprint-0.1.6-1"
+        default: "gts9wifi-fingerprint-0.1.6-1-f45"
         type: string
   push:
     branches: [main]
@@ -29,13 +29,13 @@ jobs:
         run: |
           docker run --rm --platform linux/arm64 \
             -v "$PWD:/work" -w /work \
-            quay.io/fedora/fedora:44 \
+            quay.io/fedora/fedora:45 \
             bash /work/fingerprint/build-runtime-rpm.sh
 
       - name: Publish to the named release
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
-          REL: ${{ inputs.release_tag || 'gts9wifi-fingerprint-0.1.6-1' }}
+          REL: ${{ inputs.release_tag || 'gts9wifi-fingerprint-0.1.6-1-f45' }}
         run: |
           [ -n "$REL" ] || { echo "release tag is empty" >&2; exit 1; }
           gh release view "$REL" >/dev/null 2>&1 || \

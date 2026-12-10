@@ -2,6 +2,12 @@ name: Mutter EDR (HDR)
 
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to publish mutter RPMs to"
+        required: false
+        default: "f45-testing"
+        type: string
   push:
     branches: [main]
     paths:
@@ -24,22 +30,31 @@ jobs:
           mkdir -p out-mutter
           docker run --rm \
             -v "$PWD:/work" -w /work \
-            quay.io/fedora/fedora:44 \
+            quay.io/fedora/fedora:45 \
             bash /work/mutter/build-mutter.sh
 
-      - name: Publish to latest
+      - name: Publish to release
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          REL: ${{ inputs.release_tag || 'f45-testing' }}
         run: |
           set -euo pipefail
-          gh release view latest >/dev/null 2>&1 || \
-            gh release create latest --target "$GITHUB_SHA" --latest \
-              --title "GTS9 Latest" \
-              --notes "Rolling channel: newest userspace/dynpart/kernel/camera/mutter builds."
-          old=$(gh release view latest --json assets --jq '.assets[].name' \
+          [ -n "$REL" ] || { echo "release tag is empty" >&2; exit 1; }
+          if [ "$REL" = latest ]; then
+            gh release view latest >/dev/null 2>&1 || \
+              gh release create latest --target "$GITHUB_SHA" --latest \
+                --title "GTS9 Latest" \
+                --notes "Rolling channel: newest userspace/dynpart/kernel/camera/mutter builds."
+          else
+            gh release view "$REL" >/dev/null 2>&1 || \
+              gh release create "$REL" --target "$GITHUB_SHA" --prerelease --latest=false \
+                --title "GTS9 Fedora 45 Testing ($REL)" \
+                --notes "Fedora 45 testing builds (isolated from latest)."
+          fi
+          old=$(gh release view "$REL" --json assets --jq '.assets[].name' \
             | grep -E '^(mutter|mutter-common)-.*\.gts9wifi[0-9]+\.' || true)
-          gh release upload latest --clobber out-mutter/*.rpm out-mutter/MUTTER-SHA256SUMS
+          gh release upload "$REL" --clobber out-mutter/*.rpm out-mutter/MUTTER-SHA256SUMS
           for name in $old; do
             [ -f "out-mutter/$name" ] && continue
-            gh release delete-asset latest "$name" --yes || true
+            gh release delete-asset "$REL" "$name" --yes || true
           done
