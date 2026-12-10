@@ -767,11 +767,20 @@ out:
 static int sm5714_get_capacity(struct sm5714_battery *sm, int *val)
 {
 	int raw = sm5714_fg_read_sram(sm, SM5714_FG_SRAM_SOC);
+	int pct;
 
 	if (raw < 0)
 		return raw;
 
-	*val = clamp(((raw * 10) >> 8) / 10, 0, 100);
+	pct = clamp((raw + 128) >> 8, 0, 100);
+	if (pct >= 98 && pct < 100) {
+		int st2 = i2c_smbus_read_byte_data(sm->chg,
+						   SM5714_CHG_REG_STATUS2);
+		if (st2 > 0 && (st2 & SM5714_CHG_STATUS2_TOPOFF))
+			pct = 100;
+	}
+
+	*val = pct;
 	return 0;
 }
 
