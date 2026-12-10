@@ -128,30 +128,29 @@ apply_profile() { # apply_profile <name>
     [ "$profile" = sticky ] && profile=balanced
     case "$profile" in
         powersave)
-            # Ultra-low-power EAS: give A510 little cores headroom (1.79 GHz,
-            # fast 2 ms ramp) so light/medium tasks stay on little cores instead
-            # of spilling to mid cores; keep mid/prime strictly capped, real
-            # uclamp_max=320 + rt_default=128, GPU <= 401 MHz, Wi-Fi powersave on.
-            set_cpu_schedutil 2000 8000 12000
+            # Low-power EAS: strict mid/prime caps + uclamp_max=384, rt=256 so
+            # audio/input stays smooth while browsing/reading sips power;
+            # GPU <= 401 MHz @ 15 ms, Wi-Fi powersave on.
+            set_cpu_schedutil 2000 6000 10000
             set_cpu_min_freqs reset
             set_boost 0
-            set_cpu_max_freqs 1785600 1286400 1248000
-            set_uclamp 320 128
-            set_gpu 220000000 401000000 20
+            set_cpu_max_freqs 1785600 1401600 1363200
+            set_uclamp 384 256
+            set_gpu 220000000 401000000 15
             set_wifi on
             ;;
         balanced)
-            # SM8550 TSMC N4P sweet-spot EAS: let A510 little cores run full
-            # 2.02 GHz with 1 ms ramp so EAS fits up to ~15% tasks on little
-            # cores instead of hammering mid cores; cap mid/prime at their
-            # efficiency knees (1.92 / 1.98 GHz), uclamp_max=520 + rt_default=256,
-            # GPU <= 550 MHz @ 15 ms, Wi-Fi power_save off.
-            set_cpu_schedutil 1000 4000 8000
+            # SM8550 TSMC N4P sweet-spot EAS for 120 Hz desktop: do not cap
+            # uclamp_max globally so Mutter/GNOME transitions can briefly burst
+            # onto CPU7 within the 8.3 ms frame budget and return to sleep;
+            # mid A715/A710 (best perf/W on N4P) capped at 2.05 GHz knee, prime
+            # X3 at 2.34 GHz (boost off), fast 1/2/4 ms ramp, GPU <= 550 MHz @ 10 ms.
+            set_cpu_schedutil 1000 2000 4000
             set_cpu_min_freqs reset
             set_boost 0
-            set_cpu_max_freqs 2016000 1920000 1977600
-            set_uclamp 520 256
-            set_gpu 220000000 550000000 15
+            set_cpu_max_freqs 2016000 2054400 2342400
+            set_uclamp 1024 512
+            set_gpu 220000000 550000000 10
             set_wifi off
             ;;
         performance)
@@ -162,7 +161,7 @@ apply_profile() { # apply_profile <name>
             set_boost 1
             set_cpu_max_freqs reset
             set_cpu_min_freqs reset
-            set_uclamp 1024 512
+            set_uclamp 1024 1024
             set_gpu 220000000 719000000 10
             set_wifi off
             ;;

@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.140
+Version:        0.17.141
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -387,6 +387,13 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Thu Dec 10 2026 Lymeeee <mr_xunyu@163.com> - 0.17.141-1
+- Restore smooth 120 Hz desktop animations in balanced profile: lift
+  uclamp_max back to 1024 (rt=512), raise mid/prime efficiency caps to
+  2.05/2.34 GHz, tighten schedutil ramp to 1/2/4 ms and GPU polling to 10 ms.
+- Raise powersave uclamp_max/rt to 384/256 (1.79/1.40/1.36 GHz) and
+  performance rt_default to 1024.
+
 * Thu Dec 10 2026 Lymeeee <mr_xunyu@163.com> - 0.17.140-1
 - Re-tune gts9wifi-power and tuned profiles (powersave/balanced/performance)
   for SM8550-AC EAS efficiency: open A510 little-core frequency caps
