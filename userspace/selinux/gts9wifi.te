@@ -13,7 +13,7 @@ require {
     type tmpfs_t;
     type rpm_script_t;
     type setfiles_t;
-    class dir { add_name create getattr mounton open read relabelfrom relabelto remove_name rmdir search setattr write };
+    class dir { add_name create getattr mounton open read relabelfrom relabelto remove_name rmdir search setattr watch write };
     class file { create execute execute_no_trans getattr map open read relabelfrom relabelto rename setattr unlink write };
     class chr_file { getattr ioctl lock map open read relabelfrom relabelto write };
     class filesystem { associate };
@@ -35,7 +35,7 @@ allow fprintd_t gts9wifi_fingerprint_run_t:file {
 # and clear state; both are already unconfined domains.  systemd creates and
 # removes the RuntimeDirectory itself.
 allow { unconfined_t unconfined_service_t init_t } gts9wifi_fingerprint_run_t:dir {
-    add_name create getattr mounton open read remove_name rmdir search setattr write
+    add_name create getattr mounton open read remove_name rmdir search setattr watch write
 };
 allow { unconfined_t unconfined_service_t init_t } gts9wifi_fingerprint_run_t:file {
     create getattr open read rename setattr unlink write

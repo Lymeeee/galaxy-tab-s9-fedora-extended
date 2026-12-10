@@ -608,14 +608,14 @@ export class FingerprintOverlay {
         this._uiReadyPaints = 0;
     }
 
-    // Wait for one painted frame so the SDR dim veil is queued for scanout
-    // before el721 receives the UI lease and switches the OLED DDIC into HBM.
+    // Wait for two painted frames so the SDR dim veil is scanned out before
+    // el721 receives the UI lease and switches the OLED DDIC into HBM.
     _scheduleUiReady(_now) {
         this._cancelUiReady();
         this._uiReadyPaints = 0;
         this._uiReadyPaintId = global.stage.connect('after-paint', () => {
             this._uiReadyPaints++;
-            if (this._uiReadyPaints < 1) {
+            if (this._uiReadyPaints < 2) {
                 this._area?.queue_repaint();
                 return;
             }
