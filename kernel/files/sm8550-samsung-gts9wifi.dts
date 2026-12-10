@@ -311,6 +311,31 @@
 	};
 
 	/*
+	 * Expose all PMK8550 Gen3 VADC board NTC thermistors, PMIC die
+	 * temperatures, and the VPH_PWR rail through standard hwmon so
+	 * lm_sensors and system monitors can read them directly.
+	 */
+	board-sensors {
+		compatible = "iio-hwmon";
+		io-channels = <&pmk8550_vadc 0x144>,
+			      <&pmk8550_vadc 0x145>,
+			      <&pmk8550_vadc 0x148>,
+			      <&pmk8550_vadc 0x149>,
+			      <&pmk8550_vadc 0x44>,
+			      <&pmk8550_vadc 0x45>,
+			      <&pmk8550_vadc 0x46>,
+			      <&pmk8550_vadc 0x49>,
+			      <&pmk8550_vadc 0x03>,
+			      <&pmk8550_vadc 0x103>,
+			      <&pmk8550_vadc 0x203>,
+			      <&pmk8550_vadc 0x303>,
+			      <&pmk8550_vadc 0x403>,
+			      <&pmk8550_vadc 0x503>,
+			      <&pmk8550_vadc 0x603>,
+			      <&pmk8550_vadc 0x18e>;
+	};
+
+	/*
 	 * The stock DP driver drives these two discrete AUX-path controls:
 	 * GPIO183 is active-low enable and GPIO180 follows cable orientation.
 	 * The generic mainline SBU mux maps those exact semantics onto Type-C.
@@ -773,6 +798,12 @@
 		bias-pull-up;
 		power-source = <1>; /* 1.8 V */
 	};
+
+	blkt_thm_default: blkt-thm-default-state {
+		pins = "gpio2";
+		function = "normal";
+		bias-high-impedance;
+	};
 };
 
 &pmk8550_gpios {
@@ -783,6 +814,24 @@
 		output-enable;
 		bias-disable;
 		power-source = <0>;
+	};
+
+	pmk8550_gpio1_adc_default: gpio1-adc-default-state {
+		pins = "gpio1";
+		function = "normal";
+		bias-high-impedance;
+	};
+
+	pmk8550_gpio2_adc_default: gpio2-adc-default-state {
+		pins = "gpio2";
+		function = "normal";
+		bias-high-impedance;
+	};
+
+	pmk8550_gpio5_adc_default: gpio5-adc-default-state {
+		pins = "gpio5";
+		function = "normal";
+		bias-high-impedance;
 	};
 };
 
@@ -1138,6 +1187,53 @@
 		#size-cells = <0>;
 		#io-channel-cells = <1>;
 		#thermal-sensor-cells = <1>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pmk8550_gpio1_adc_default>,
+			    <&pmk8550_gpio2_adc_default>,
+			    <&pmk8550_gpio5_adc_default>,
+			    <&blkt_thm_default>;
+
+		channel@44 {
+			reg = <0x44>;
+			label = "pmk8550_xo_therm";
+			qcom,pre-scaling = <1 1>;
+			qcom,ratiometric;
+			qcom,hw-settle-time = <200>;
+			qcom,avg-samples = <4>;
+		};
+
+		channel@45 {
+			reg = <0x45>;
+			label = "wf_therm";
+			qcom,pre-scaling = <1 1>;
+			qcom,ratiometric;
+			qcom,hw-settle-time = <200>;
+			qcom,avg-samples = <4>;
+		};
+
+		channel@46 {
+			reg = <0x46>;
+			label = "cp_therm";
+			qcom,pre-scaling = <1 1>;
+			qcom,ratiometric;
+			qcom,hw-settle-time = <200>;
+			qcom,avg-samples = <4>;
+		};
+
+		channel@49 {
+			reg = <0x49>;
+			label = "pa_therm";
+			qcom,pre-scaling = <1 1>;
+			qcom,ratiometric;
+			qcom,hw-settle-time = <200>;
+			qcom,avg-samples = <4>;
+		};
+
+		channel@103 {
+			reg = <0x103>;
+			label = "pm8550_die_temp";
+			qcom,pre-scaling = <1 1>;
+		};
 
 		channel@144 {
 			reg = <0x144>;
@@ -1146,6 +1242,69 @@
 			qcom,ratiometric;
 			qcom,hw-settle-time = <200>;
 			qcom,avg-samples = <4>;
+		};
+
+		channel@145 {
+			reg = <0x145>;
+			label = "chg_thm";
+			qcom,pre-scaling = <1 1>;
+			qcom,ratiometric;
+			qcom,hw-settle-time = <200>;
+			qcom,avg-samples = <4>;
+		};
+
+		channel@148 {
+			reg = <0x148>;
+			label = "ap_therm";
+			qcom,pre-scaling = <1 1>;
+			qcom,ratiometric;
+			qcom,hw-settle-time = <200>;
+			qcom,avg-samples = <4>;
+		};
+
+		channel@149 {
+			reg = <0x149>;
+			label = "blkt_thm";
+			qcom,pre-scaling = <1 1>;
+			qcom,ratiometric;
+			qcom,hw-settle-time = <200>;
+			qcom,avg-samples = <4>;
+		};
+
+		channel@18e {
+			reg = <0x18e>;
+			label = "pm8550_vph_pwr";
+			qcom,pre-scaling = <1 3>;
+		};
+
+		channel@203 {
+			reg = <0x203>;
+			label = "pm8550vs_c_die_temp";
+			qcom,pre-scaling = <1 1>;
+		};
+
+		channel@303 {
+			reg = <0x303>;
+			label = "pm8550vs_d_die_temp";
+			qcom,pre-scaling = <1 1>;
+		};
+
+		channel@403 {
+			reg = <0x403>;
+			label = "pm8550vs_e_die_temp";
+			qcom,pre-scaling = <1 1>;
+		};
+
+		channel@503 {
+			reg = <0x503>;
+			label = "pm8550ve_die_temp";
+			qcom,pre-scaling = <1 1>;
+		};
+
+		channel@603 {
+			reg = <0x603>;
+			label = "pm8550vs_g_die_temp";
+			qcom,pre-scaling = <1 1>;
 		};
 	};
 };
