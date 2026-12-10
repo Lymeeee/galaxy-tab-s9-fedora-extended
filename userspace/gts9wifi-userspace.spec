@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.141
+Version:        0.17.142
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -387,6 +387,13 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Thu Dec 10 2026 Lymeeee <mr_xunyu@163.com> - 0.17.142-1
+- Allow dir watch on gts9wifi_fingerprint_run_t in SELinux policy so GNOME
+  Shell's Gio.FileMonitor on /run/gts9wifi-fingerprint works without AVC
+  denials.
+- Restore 2-frame paint settle in fingerprintOverlay.js before signalling UI
+  readiness so the OLED FOD dim veil and white aperture are scanned out cleanly.
+
 * Thu Dec 10 2026 Lymeeee <mr_xunyu@163.com> - 0.17.141-1
 - Restore smooth 120 Hz desktop animations in balanced profile: lift
   uclamp_max back to 1024 (rt=512), raise mid/prime efficiency caps to
