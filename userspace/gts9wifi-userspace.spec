@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.139
+Version:        0.17.140
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -387,6 +387,15 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Thu Dec 10 2026 Lymeeee <mr_xunyu@163.com> - 0.17.140-1
+- Re-tune gts9wifi-power and tuned profiles (powersave/balanced/performance)
+  for SM8550-AC EAS efficiency: open A510 little-core frequency caps
+  (1.79/2.02 GHz) with per-cluster schedutil rate limits, fix uclamp_min/max
+  ordering so uclamp_max and uclamp_min_rt_default actually apply, and drop
+  idle CPU/GPU floor clocks in performance mode.
+- Hold power-saver profile via org.freedesktop.UPower.PowerProfiles while
+  gts9wifi-charge-mode keeps the tablet awake for screen-off PPS charging.
+
 * Wed Dec 09 2026 Lymeeee <mr_xunyu@163.com> - 0.17.139-1
 - Tighten FOD dim veil entry/exit timing in fingerprintOverlay.js: watch
   /run/gts9wifi-fingerprint via Gio.FileMonitor instead of relying on 16/50 ms

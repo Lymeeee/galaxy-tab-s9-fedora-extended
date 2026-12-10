@@ -74,10 +74,11 @@
 #define SM5440_MAX_RETRY_MS		30000
 #define SM5440_QUIET_RETRY_MS		300000
 #define SM5440_MAX_FAILS		5
-#define SM5440_RESUME_DELAY_MS		3000
+#define SM5440_RESUME_DELAY_MS		2000
 #define SM5440_AC_OFFLINE_GRACE_MS	4000
 #define SM5440_HOLD_START_GRACE_MS	12000
 #define SM5440_HOLD_NOPPS_MS		20000
+#define SM5440_PSY_TRIGGER_MS		150
 
 /*
  * TCPM answers -EAGAIN while its state machine is not in SNK_READY, or while the
@@ -102,9 +103,29 @@
 #define SM5440_PPS_CAP_MA		5000
 #define SM5440_MIN_PPS_MA		1800
 #define SM5440_PPS_STEP_MA		250
+#define SM5440_PPS_FINE_STEP_MA		50
 #define SM5440_IBUS_MARGIN_MA		300
 #define SM5440_PPS_V_STEP_MV		20
-#define SM5440_REFRESH_TICKS		4
+#define SM5440_PPS_RAMP_MAX_STEP_MV	120
+#define SM5440_PPS_DROP_MAX_STEP_MV	80
+#define SM5440_REFRESH_MS		4000
+#define SM5440_IBUS_DEADBAND_MA		100
+#define SM5440_CV_VBAT_MV		4400
+#define SM5440_CV_EXIT_MA		1200
+#define SM5440_CV_EXIT_POLLS		3
+
+/* Thermal step-down bands inside the 2:1 charge pump (0.1 C units). */
+#define SM5440_THERM_L1_PACK_C		400
+#define SM5440_THERM_L1_PACK_REC_C	385
+#define SM5440_THERM_L1_DIE_C		950
+#define SM5440_THERM_L1_DIE_REC_C	900
+#define SM5440_THERM_L1_MA		3000
+
+#define SM5440_THERM_L2_PACK_C		425
+#define SM5440_THERM_L2_PACK_REC_C	410
+#define SM5440_THERM_L2_DIE_C		1020
+#define SM5440_THERM_L2_DIE_REC_C	970
+#define SM5440_THERM_L2_MA		2000
 
 /*
  * A user-space charge mode can pin the system awake so the PPS contract keeps
@@ -135,7 +156,9 @@ MODULE_PARM_DESC(live_pps_refresh,
 #define SM5440_FREQUENCY_SIOP1_KHZ	450
 #define SM5440_SIOP_LEV1_MA		1100
 #define SM5440_SIOP_LEV2_MA		1700
+#define SM5440_SIOP_HYST_MA		100
 #define SM5440_R_TTL_MILLIOHM		320
+#define SM5440_R_INIT_MILLIOHM		240
 #define SM5440_EXTRA_HEADROOM_MV	200
 /*
  * The vendor's own ceiling: its dc_vbus_ovp_th is 11 V and the direct-charge
@@ -175,17 +198,25 @@ struct sm5440_direct {
 	struct power_supply *tcpm;
 	struct power_supply *battery;
 	struct delayed_work work;
+	struct work_struct psy_event_work;
 	int target_mv;
 	int target_ma;
+	int pps_cap_ma;
+	int cur_freq_khz;
+	int thermal_level;
 	int last_ibus_ma;
 	int last_vbat_mv;
-	unsigned int pps_ticks;
+	unsigned int cv_low_polls;
 	unsigned int fails;
 	bool active;
+	bool negotiating;
+	bool reattach_reset;
+	bool cv_completed;
 	bool park_on_refresh;
 	bool suspending;
 	bool hold;
 	bool resume_cc_reset_pending;
+	unsigned long last_pps_req;
 	unsigned long hold_since;
 	unsigned long hold_deadline;
 	unsigned long last_poll;
@@ -199,6 +230,7 @@ struct sm5440_direct {
 	unsigned int bad_polls;
 	const char *hold_clear;
 	struct notifier_block pm_nb;
+	struct notifier_block psy_nb;
 };
 
 static int sm5440_update_bits(struct sm5440_direct *sm, u8 reg, u8 mask,
@@ -292,12 +324,14 @@ static int sm5440_psy_retry(struct sm5440_direct *sm,
 
 /*
  * The pump halves the bus, so the operating point has to carry twice the cell
- * voltage plus the drop across the cable and connector (r_ttl on this board)
- * plus a small margin, exactly as the vendor loop computes it.
+ * voltage plus the drop across the cable and connector plus a small margin.
+ * Start from a slightly conservative cable-drop estimate (R_INIT) so low-
+ * resistance 5 A cables do not overshoot at startup; the 1 s closed-loop ramp
+ * climbs to the exact operating point within 2-3 seconds.
  */
 static int sm5440_pps_target_mv(int ma, int vbat_uv)
 {
-	int headroom = DIV_ROUND_UP(ma * SM5440_R_TTL_MILLIOHM, 1000) +
+	int headroom = DIV_ROUND_UP(ma * SM5440_R_INIT_MILLIOHM, 1000) +
 		       SM5440_EXTRA_HEADROOM_MV;
 	int mv = DIV_ROUND_UP((vbat_uv / 1000) * 2 + headroom,
 			      SM5440_PPS_V_STEP_MV) * SM5440_PPS_V_STEP_MV;
@@ -333,14 +367,27 @@ static int sm5440_set_ibus_limit(struct sm5440_direct *sm, int ma)
 static int sm5440_negotiate_pps(struct sm5440_direct *sm, int vbat_uv,
 				int *target_ma, int *target_mv)
 {
-	int ma = clamp_val(max_pps_ma, SM5440_MIN_PPS_MA, SM5440_PPS_CAP_MA);
+	int max_ma = clamp_val(max_pps_ma, SM5440_MIN_PPS_MA,
+			       SM5440_PPS_CAP_MA);
+	int ma;
 	int ret;
 
-	ret = sm5440_psy_retry(sm, POWER_SUPPLY_PROP_ONLINE, 2);
-	if (ret)
-		return ret;
+	/* Align requested cap down to the USB-PD PPS 50 mA resolution. */
+	max_ma = (max_ma / SM5440_PPS_FINE_STEP_MA) * SM5440_PPS_FINE_STEP_MA;
 
-	for (; ma >= SM5440_MIN_PPS_MA; ma -= SM5440_PPS_STEP_MA) {
+	WRITE_ONCE(sm->negotiating, true);
+	ret = sm5440_psy_retry(sm, POWER_SUPPLY_PROP_ONLINE, 2);
+	if (ret) {
+		WRITE_ONCE(sm->negotiating, false);
+		return ret;
+	}
+
+	/*
+	 * Coarse 250 mA walk down from max_ma to locate the adapter's APDO
+	 * ceiling quickly.  Rejected steps return -EINVAL in TCPM without any
+	 * PD wire traffic.
+	 */
+	for (ma = max_ma; ma >= SM5440_MIN_PPS_MA; ma -= SM5440_PPS_STEP_MA) {
 		ret = sm5440_psy_retry(sm, POWER_SUPPLY_PROP_CURRENT_NOW,
 				       ma * 1000);
 		if (!ret || ret != -EINVAL)
@@ -349,6 +396,32 @@ static int sm5440_negotiate_pps(struct sm5440_direct *sm, int vbat_uv,
 	if (ret)
 		goto fixed;
 
+	/*
+	 * Fine 50 mA probe above the coarse match so adapters with non-250 mA
+	 * APDO caps (e.g. 3.25 A, 4.05 A, 4.1 A) are utilized to their exact
+	 * 50 mA step without wasting 1-2 W.
+	 */
+	if (ma < max_ma) {
+		int fine_top = min(ma + SM5440_PPS_STEP_MA -
+				   SM5440_PPS_FINE_STEP_MA, max_ma);
+		int fine;
+
+		for (fine = fine_top; fine > ma;
+		     fine -= SM5440_PPS_FINE_STEP_MA) {
+			int fine_ret = sm5440_psy_retry(
+				sm, POWER_SUPPLY_PROP_CURRENT_NOW, fine * 1000);
+
+			if (!fine_ret) {
+				ma = fine;
+				break;
+			}
+			if (fine_ret != -EINVAL) {
+				ret = fine_ret;
+				goto fixed;
+			}
+		}
+	}
+
 	*target_ma = ma;
 	*target_mv = sm5440_pps_target_mv(ma, vbat_uv);
 	ret = sm5440_psy_retry(sm, POWER_SUPPLY_PROP_VOLTAGE_NOW,
@@ -356,61 +429,101 @@ static int sm5440_negotiate_pps(struct sm5440_direct *sm, int vbat_uv,
 	if (ret)
 		goto fixed;
 
+	WRITE_ONCE(sm->negotiating, false);
 	dev_info(sm->dev, "PPS contract requested: %d mV/%d mA\n",
 		 *target_mv, *target_ma);
 	return 0;
 
 fixed:
 	sm5440_psy_retry(sm, POWER_SUPPLY_PROP_ONLINE, 1);
+	WRITE_ONCE(sm->negotiating, false);
 	return ret;
 }
 
 /*
- * Keep the operating point alive and track target current.
+ * Compute the closed-loop PPS VBUS target for live operation.
+ *
+ * Uses proportional stepping (up to 120 mV/step up, 80 mV/step down) so the
+ * pump converges to full current within 2-4 seconds instead of tens of
+ * seconds, while smoothly tapering voltage around SM5440_CV_VBAT_MV (4.40 V)
+ * during the CV phase.
+ */
+static int sm5440_compute_live_target_mv(struct sm5440_direct *sm,
+					 int ibus_ma, int vbat_mv)
+{
+	int target_mv = sm->target_mv;
+	int floor_mv;
+
+	if (ibus_ma <= 0 || vbat_mv <= 0)
+		return target_mv;
+
+	floor_mv = clamp(DIV_ROUND_UP(vbat_mv * 2 + 160,
+				      SM5440_PPS_V_STEP_MV) *
+			 SM5440_PPS_V_STEP_MV,
+			 8200, SM5440_MAX_PPS_MV);
+
+	if (vbat_mv > SM5440_CV_VBAT_MV + 10) {
+		int step = (vbat_mv - SM5440_CV_VBAT_MV >= 30) ?
+			   (SM5440_PPS_V_STEP_MV * 2) : SM5440_PPS_V_STEP_MV;
+
+		target_mv = max(target_mv - step, floor_mv);
+	} else if (ibus_ma > sm->target_ma + SM5440_IBUS_DEADBAND_MA) {
+		int over_ma = ibus_ma - sm->target_ma;
+		int step = DIV_ROUND_UP(over_ma * 200, 1000);
+
+		step = DIV_ROUND_UP(step, SM5440_PPS_V_STEP_MV) *
+		       SM5440_PPS_V_STEP_MV;
+		step = clamp(step, SM5440_PPS_V_STEP_MV,
+			     SM5440_PPS_DROP_MAX_STEP_MV);
+		target_mv = max(target_mv - step, floor_mv);
+	} else if (vbat_mv < SM5440_CV_VBAT_MV - 10 &&
+		   ibus_ma < sm->target_ma - SM5440_IBUS_DEADBAND_MA) {
+		int err_ma = sm->target_ma - ibus_ma;
+		int step = (err_ma * 220) / 1000;
+
+		step = (step / SM5440_PPS_V_STEP_MV) * SM5440_PPS_V_STEP_MV;
+		step = clamp(step, SM5440_PPS_V_STEP_MV,
+			     SM5440_PPS_RAMP_MAX_STEP_MV);
+		target_mv = min(target_mv + step, SM5440_MAX_PPS_MV);
+	}
+
+	if (target_mv < floor_mv)
+		target_mv = floor_mv;
+
+	return target_mv;
+}
+
+/*
+ * Keep the operating point alive and track target current/voltage.
  *
  * Every power_supply property write sends a full PPS Request in TCPM, which
  * resets the source's PPS keep-alive timer.  Send at most one PD negotiation
- * per refresh: write VOLTAGE_NOW when the operating point moves (it already
- * carries op_curr and refreshes the lease), and write CURRENT_NOW only when
- * the voltage is unchanged.
- *
- * When refreshing live (pump stays ON), step VBUS closed-loop against the
- * measured bus current so cable/connector drop does not cap power below the
- * negotiated current (e.g. 4.5 A / ~45 W), while keeping VBUS safely above
- * 2 * VBAT to avoid tripping REVBLK.
+ * per call: write CURRENT_NOW when thermal throttling changed target_ma (or
+ * for a pure keep-alive when voltage is unchanged), and write VOLTAGE_NOW
+ * when the closed-loop voltage moves.
  */
-static int sm5440_refresh_pps(struct sm5440_direct *sm, int ibus_ma,
-			      int vbat_mv, bool park)
+static int sm5440_refresh_pps(struct sm5440_direct *sm, int desired_mv,
+			      bool curr_dirty, bool park)
 {
-	int target_mv = sm->target_mv;
+	int target_mv = desired_mv;
 	int ret;
 
-	if (!park && ibus_ma > 0 && vbat_mv > 0) {
-		int floor_mv = clamp(DIV_ROUND_UP(vbat_mv * 2 + 200,
-						  SM5440_PPS_V_STEP_MV) *
-				     SM5440_PPS_V_STEP_MV,
-				     8200, SM5440_MAX_PPS_MV);
-
-		if (vbat_mv < 4380 && ibus_ma < sm->target_ma - 200) {
-			int step = (sm->target_ma - ibus_ma >= 600) ?
-				   (SM5440_PPS_V_STEP_MV * 2) :
-				   SM5440_PPS_V_STEP_MV;
-
-			target_mv = min(target_mv + step, SM5440_MAX_PPS_MV);
-		} else if (ibus_ma > sm->target_ma + 150 || vbat_mv > 4420) {
-			target_mv = max(target_mv - SM5440_PPS_V_STEP_MV,
-					floor_mv);
-		}
-
-		if (target_mv < floor_mv)
-			target_mv = floor_mv;
-	} else {
+	if (park) {
 		int battery_uv = sm5440_psy_get(sm->battery,
 						POWER_SUPPLY_PROP_VOLTAGE_NOW);
 		if (battery_uv < 0)
 			return battery_uv;
 
 		target_mv = sm5440_pps_target_mv(sm->target_ma, battery_uv);
+	}
+
+	if (curr_dirty) {
+		ret = sm5440_psy_retry(sm, POWER_SUPPLY_PROP_CURRENT_NOW,
+				       sm->target_ma * 1000);
+		if (ret)
+			return ret;
+		if (!park)
+			return 0;
 	}
 
 	if (abs(target_mv - sm->target_mv) >= SM5440_PPS_V_STEP_MV) {
@@ -422,24 +535,113 @@ static int sm5440_refresh_pps(struct sm5440_direct *sm, int ibus_ma,
 		return 0;
 	}
 
+	if (curr_dirty)
+		return 0;
+
 	return sm5440_psy_retry(sm, POWER_SUPPLY_PROP_CURRENT_NOW,
 				sm->target_ma * 1000);
 }
 
 static int sm5440_set_freq(struct sm5440_direct *sm, int khz)
 {
-	return i2c_smbus_write_byte_data(sm->client, SM5440_REG_CNTL7,
-					 (khz - 250) / 50);
+	int ret;
+
+	if (sm->cur_freq_khz == khz)
+		return 0;
+
+	ret = i2c_smbus_write_byte_data(sm->client, SM5440_REG_CNTL7,
+					(khz - 250) / 50);
+	if (!ret)
+		sm->cur_freq_khz = khz;
+	return ret;
 }
 
 static int sm5440_select_freq(struct sm5440_direct *sm, int ma)
 {
+	sm->cur_freq_khz = 0;
 	if (ma <= SM5440_SIOP_LEV1_MA)
 		return sm5440_set_freq(sm, SM5440_FREQUENCY_SIOP1_KHZ);
 	if (ma <= SM5440_SIOP_LEV2_MA)
 		return sm5440_set_freq(sm, SM5440_FREQUENCY_SIOP2_KHZ);
 
 	return sm5440_set_freq(sm, SM5440_FREQUENCY_KHZ);
+}
+
+/*
+ * Dynamically step switching frequency down with hysteresis as actual bus
+ * current falls (CV taper or thermal step-down) to cut flying-cap switching
+ * losses and IC heating.
+ */
+static void sm5440_update_freq(struct sm5440_direct *sm, int ibus_ma)
+{
+	int khz = sm->cur_freq_khz;
+
+	if (ibus_ma <= 0)
+		return;
+
+	if (khz == SM5440_FREQUENCY_SIOP1_KHZ) {
+		if (ibus_ma > SM5440_SIOP_LEV2_MA)
+			khz = SM5440_FREQUENCY_KHZ;
+		else if (ibus_ma > SM5440_SIOP_LEV1_MA)
+			khz = SM5440_FREQUENCY_SIOP2_KHZ;
+	} else if (khz == SM5440_FREQUENCY_SIOP2_KHZ) {
+		if (ibus_ma > SM5440_SIOP_LEV2_MA)
+			khz = SM5440_FREQUENCY_KHZ;
+		else if (ibus_ma <= SM5440_SIOP_LEV1_MA - SM5440_SIOP_HYST_MA)
+			khz = SM5440_FREQUENCY_SIOP1_KHZ;
+	} else {
+		if (ibus_ma <= SM5440_SIOP_LEV1_MA - SM5440_SIOP_HYST_MA)
+			khz = SM5440_FREQUENCY_SIOP1_KHZ;
+		else if (ibus_ma <= SM5440_SIOP_LEV2_MA - SM5440_SIOP_HYST_MA)
+			khz = SM5440_FREQUENCY_SIOP2_KHZ;
+	}
+
+	sm5440_set_freq(sm, khz);
+}
+
+/*
+ * Step input current down inside the high-efficiency 2:1 charge pump instead
+ * of abruptly falling back to the lower-efficiency switching charger at warm
+ * temperatures.
+ */
+static int sm5440_thermal_target_ma(struct sm5440_direct *sm,
+				    int pack_temp, int die_temp)
+{
+	int lvl = sm->thermal_level;
+
+	if (pack_temp >= SM5440_THERM_L2_PACK_C ||
+	    die_temp >= SM5440_THERM_L2_DIE_C) {
+		lvl = 2;
+	} else if (lvl == 2) {
+		if (pack_temp < SM5440_THERM_L2_PACK_REC_C &&
+		    die_temp < SM5440_THERM_L2_DIE_REC_C)
+			lvl = 1;
+	}
+
+	if (lvl < 2) {
+		if (pack_temp >= SM5440_THERM_L1_PACK_C ||
+		    die_temp >= SM5440_THERM_L1_DIE_C) {
+			lvl = 1;
+		} else if (lvl == 1 &&
+			   pack_temp < SM5440_THERM_L1_PACK_REC_C &&
+			   die_temp < SM5440_THERM_L1_DIE_REC_C) {
+			lvl = 0;
+		}
+	}
+
+	if (lvl != sm->thermal_level) {
+		sm->thermal_level = lvl;
+		dev_info(sm->dev,
+			 "direct-charge thermal level -> %d (pack=%d.%dC die=%d.%dC)\n",
+			 lvl, pack_temp / 10, abs(pack_temp % 10),
+			 die_temp / 10, abs(die_temp % 10));
+	}
+
+	if (lvl == 2)
+		return min(sm->pps_cap_ma, SM5440_THERM_L2_MA);
+	if (lvl == 1)
+		return min(sm->pps_cap_ma, SM5440_THERM_L1_MA);
+	return sm->pps_cap_ma;
 }
 
 static int sm5440_pump_off(struct sm5440_direct *sm)
@@ -520,7 +722,8 @@ static int sm5440_log_faults(struct sm5440_direct *sm);
  * If an adapter dips VBUS during a live Request and trips REVBLK, fall back
  * to parking the pump across refreshes for the remainder of this attach.
  */
-static int sm5440_renegotiate_pps(struct sm5440_direct *sm)
+static int sm5440_renegotiate_pps(struct sm5440_direct *sm, int desired_mv,
+				  bool curr_dirty)
 {
 	bool park = !live_pps_refresh || sm->park_on_refresh;
 	int ret;
@@ -528,11 +731,11 @@ static int sm5440_renegotiate_pps(struct sm5440_direct *sm)
 	if (!park) {
 		int op_mode, status3;
 
-		ret = sm5440_refresh_pps(sm, sm->last_ibus_ma,
-					 sm->last_vbat_mv, false);
+		ret = sm5440_refresh_pps(sm, desired_mv, curr_dirty, false);
 		if (ret)
 			return ret;
 
+		sm->last_pps_req = jiffies;
 		msleep(20);
 		op_mode = i2c_smbus_read_byte_data(sm->client,
 						   SM5440_REG_CNTL5);
@@ -557,10 +760,11 @@ static int sm5440_renegotiate_pps(struct sm5440_direct *sm)
 	if (ret)
 		return ret;
 
-	ret = sm5440_refresh_pps(sm, sm->last_ibus_ma, sm->last_vbat_mv, true);
+	ret = sm5440_refresh_pps(sm, desired_mv, curr_dirty, true);
 	if (ret)
 		return ret;
 
+	sm->last_pps_req = jiffies;
 	ret = sm5440_wait_vbus_settled(sm, sm->target_mv);
 	if (ret)
 		return ret;
@@ -617,10 +821,14 @@ static void sm5440_restore_switching(struct sm5440_direct *sm)
 	 * port is wedged inside TCPM and only a re-plug or reboot clears it -- but
 	 * retrying costs nothing and it is the only way out from here.
 	 */
+	WRITE_ONCE(sm->negotiating, true);
 	sm5440_psy_retry(sm, POWER_SUPPLY_PROP_ONLINE, 1);
+	WRITE_ONCE(sm->negotiating, false);
 	sm5714_battery_set_direct_charge(false);
-	sm->pps_ticks = 0;
-	sm->active = false;
+	sm->cur_freq_khz = 0;
+	sm->thermal_level = 0;
+	sm->cv_low_polls = 0;
+	WRITE_ONCE(sm->active, false);
 }
 
 static void sm5440_put_power_supply(void *data)
@@ -735,13 +943,16 @@ static int sm5440_start(struct sm5440_direct *sm)
 	if (ret)
 		goto restore;
 
-	sm->active = true;
+	WRITE_ONCE(sm->active, true);
 	sm->last_active = jiffies;
+	sm->last_pps_req = jiffies;
 	sm->target_mv = target_mv;
 	sm->target_ma = target_ma;
+	sm->pps_cap_ma = target_ma;
+	sm->thermal_level = 0;
+	sm->cv_low_polls = 0;
 	sm->last_ibus_ma = 0;
 	sm->last_vbat_mv = 0;
-	sm->pps_ticks = 0;
 	dev_info(sm->dev,
 		 "direct charge started: PPS %d mV/%d mA, ibus limit %d mA\n",
 		 target_mv, target_ma,
@@ -761,6 +972,14 @@ static bool sm5440_eligible(struct sm5440_direct *sm)
 	capacity = sm5440_psy_get(sm->battery, POWER_SUPPLY_PROP_CAPACITY);
 	temp = sm5440_psy_get(sm->battery, POWER_SUPPLY_PROP_TEMP);
 	voltage = sm5440_psy_get(sm->battery, POWER_SUPPLY_PROP_VOLTAGE_NOW);
+
+	if (sm->cv_completed) {
+		if (capacity >= 0 && capacity < 80 &&
+		    voltage >= 0 && voltage < 4250000)
+			sm->cv_completed = false;
+		else
+			return false;
+	}
 
 	return online > 0 && capacity >= 5 && capacity < 90 &&
 	       temp >= 100 && temp < 420 &&
@@ -804,6 +1023,8 @@ static void sm5440_hold_clear(struct sm5440_direct *sm, const char *reason)
  */
 static void sm5440_hold_update(struct sm5440_direct *sm)
 {
+	bool in_cc_reset = sm->cc_reset_until &&
+			   time_before(jiffies, sm->cc_reset_until);
 	int capacity, online;
 
 	online = sm5440_psy_get(sm->tcpm, POWER_SUPPLY_PROP_ONLINE);
@@ -814,16 +1035,18 @@ static void sm5440_hold_update(struct sm5440_direct *sm)
 	sm->cached_fast_charge = sm5714_battery_fast_charge_enabled();
 	sm->last_poll = jiffies;
 
-	if (online == 0) {
+	if (online == 0 && !in_cc_reset) {
 		if (!sm->offline_since)
 			sm->offline_since = jiffies;
 		if (time_after_eq(jiffies, sm->offline_since +
 				  msecs_to_jiffies(SM5440_AC_OFFLINE_GRACE_MS))) {
+			sm->fails = 0;
+			sm->cv_completed = false;
 			sm->park_on_refresh = false;
 			sm->last_active = 0;
 			sm->resume_cc_reset_pending = false;
 		}
-	} else if (online > 0) {
+	} else if (online > 0 || in_cc_reset) {
 		sm->offline_since = 0;
 	}
 
@@ -899,6 +1122,15 @@ static void sm5440_work(struct work_struct *work)
 	int vbat, vbus;
 	int ret;
 
+	if (READ_ONCE(sm->reattach_reset)) {
+		WRITE_ONCE(sm->reattach_reset, false);
+		sm->fails = 0;
+		sm->cv_completed = false;
+		sm->park_on_refresh = false;
+		sm->last_active = 0;
+		sm->resume_cc_reset_pending = false;
+	}
+
 	sm5440_hold_update(sm);
 
 	if (!sm->active) {
@@ -928,7 +1160,7 @@ static void sm5440_work(struct work_struct *work)
 					dev_info(sm->dev,
 						 "PPS unsupported after resume; triggered CC reset to re-negotiate PD\n");
 					sm->cc_reset_until =
-						jiffies + msecs_to_jiffies(4000);
+						jiffies + msecs_to_jiffies(6000);
 					sm->resume_until =
 						jiffies + msecs_to_jiffies(SM5440_RESUME_DELAY_MS);
 					sm->fails = 0;
@@ -953,28 +1185,6 @@ static void sm5440_work(struct work_struct *work)
 			 "fast charging off: back to the fixed contract\n");
 		delay = msecs_to_jiffies(SM5440_RETRY_MS);
 		goto out;
-	}
-
-	/*
-	 * PPS sources leave the programmable contract unless the sink refreshes
-	 * its Request periodically. Samsung's downstream loop does this every
-	 * 2.5 seconds; without it the EP-T4510 fell back after about five
-	 * seconds and the resulting VBUS step tripped REVBLK.  Four seconds keeps
-	 * a margin under that fallback while halving how often the pump has to be
-	 * parked for the negotiation -- parked time is charge current the pack
-	 * never gets, and the parked window itself is kept as short as the chip's
-	 * bus ADC allows (see sm5440_wait_vbus_settled / sm5440_pump_on).
-	 */
-	if (++sm->pps_ticks >= SM5440_REFRESH_TICKS) {
-		sm->pps_ticks = 0;
-		ret = sm5440_renegotiate_pps(sm);
-		if (ret) {
-			sm5440_log_faults(sm);
-			dev_warn(sm->dev, "failed to refresh PPS: %d\n", ret);
-			sm5440_restore_switching(sm);
-			delay = sm5440_backoff(sm);
-			goto out;
-		}
 	}
 
 	capacity = sm5440_psy_get(sm->battery, POWER_SUPPLY_PROP_CAPACITY);
@@ -1003,6 +1213,69 @@ static void sm5440_work(struct work_struct *work)
 		goto out;
 	}
 
+	/*
+	 * Graceful CV taper exit: once the cell sits near SM5440_CV_VBAT_MV
+	 * and bus current has tapered below SM5440_CV_EXIT_MA for several
+	 * consecutive polls, hand off cleanly to SM5714 without counting a
+	 * fault or bouncing back into direct charge.
+	 */
+	if (vbat >= SM5440_CV_VBAT_MV - 20 && ibus > 0 &&
+	    ibus < SM5440_CV_EXIT_MA) {
+		if (++sm->cv_low_polls >= SM5440_CV_EXIT_POLLS) {
+			dev_info(sm->dev,
+				 "direct charge CV taper complete (vbat=%dmV ibus=%dmA cap=%d%%)\n",
+				 vbat, ibus, capacity);
+			sm->cv_completed = true;
+			sm5440_restore_switching(sm);
+			delay = msecs_to_jiffies(SM5440_RETRY_MS);
+			goto out;
+		}
+	} else {
+		sm->cv_low_polls = 0;
+	}
+
+	/* Step switching frequency dynamically with measured bus current. */
+	sm5440_update_freq(sm, ibus);
+
+	/*
+	 * Thermal step-down inside the 2:1 pump keeps conversion efficiency
+	 * high (~96-98%) instead of dumping heat into the switching charger.
+	 */
+	{
+		int desired_ma = sm5440_thermal_target_ma(sm, pack_temp,
+							  die_temp);
+		bool curr_dirty = desired_ma != sm->target_ma;
+		bool park = !live_pps_refresh || sm->park_on_refresh;
+		bool need_keepalive = time_after_eq(
+			jiffies,
+			sm->last_pps_req + msecs_to_jiffies(SM5440_REFRESH_MS));
+		int desired_mv = sm->target_mv;
+
+		if (curr_dirty) {
+			sm->target_ma = desired_ma;
+			sm5440_set_ibus_limit(sm, sm->target_ma);
+		}
+
+		if (!park)
+			desired_mv = sm5440_compute_live_target_mv(sm, ibus,
+								   vbat);
+
+		if (need_keepalive || curr_dirty ||
+		    (!park && abs(desired_mv - sm->target_mv) >=
+			      SM5440_PPS_V_STEP_MV)) {
+			ret = sm5440_renegotiate_pps(sm, desired_mv,
+						     curr_dirty);
+			if (ret) {
+				sm5440_log_faults(sm);
+				dev_warn(sm->dev, "failed to refresh PPS: %d\n",
+					 ret);
+				sm5440_restore_switching(sm);
+				delay = sm5440_backoff(sm);
+				goto out;
+			}
+		}
+	}
+
 	/* Rewriting CNTL1 services the hardware watchdog. */
 	ret = sm5440_update_bits(sm, SM5440_REG_CNTL1,
 				 SM5440_CNTL1_WDT_EN,
@@ -1020,11 +1293,12 @@ static void sm5440_work(struct work_struct *work)
 	sm->last_active = jiffies;
 
 	dev_info_ratelimited(sm->dev,
-			     "direct: pack=%d.%dC vbus=%dmV ibus=%dmA "
-			     "vbat=%dmV die=%d.%dC\n",
+			     "direct: pack=%d.%dC vbus=%dmV ibus=%dmA/%dmA "
+			     "vbat=%dmV die=%d.%dC freq=%dkHz\n",
 			     pack_temp / 10, abs(pack_temp % 10),
-			     vbus, ibus, vbat,
-			     die_temp / 10, abs(die_temp % 10));
+			     vbus, ibus, sm->target_ma, vbat,
+			     die_temp / 10, abs(die_temp % 10),
+			     sm->cur_freq_khz);
 out:
 	/*
 	 * A fresh hold should start the pump promptly, but a charger that keeps
@@ -1040,6 +1314,66 @@ out:
 	/* The PM notifier owns rescheduling while the system is suspending. */
 	if (!sm->suspending)
 		schedule_delayed_work(&sm->work, delay);
+}
+
+static void sm5440_psy_event_work(struct work_struct *work)
+{
+	struct sm5440_direct *sm =
+		container_of(work, struct sm5440_direct, psy_event_work);
+	int online;
+
+	if (READ_ONCE(sm->suspending) || READ_ONCE(sm->negotiating))
+		return;
+
+	online = sm5440_psy_get(sm->tcpm, POWER_SUPPLY_PROP_ONLINE);
+	if (online < 0)
+		return;
+
+	if (online == 0) {
+		if (READ_ONCE(sm->cached_online) > 0 ||
+		    READ_ONCE(sm->fails) > 0 || READ_ONCE(sm->active)) {
+			WRITE_ONCE(sm->reattach_reset, true);
+			mod_delayed_work(system_wq, &sm->work,
+					 msecs_to_jiffies(100));
+		}
+		return;
+	}
+
+	/*
+	 * Charger attached or PD contract updated: wake the worker promptly
+	 * if we are not already running and not sitting in a backoff window
+	 * for the same attached non-PPS source.
+	 */
+	if (!READ_ONCE(sm->active) &&
+	    (READ_ONCE(sm->cached_online) <= 0 || READ_ONCE(sm->fails) == 0)) {
+		if (READ_ONCE(sm->cached_online) <= 0)
+			WRITE_ONCE(sm->reattach_reset, true);
+		mod_delayed_work(system_wq, &sm->work,
+				 msecs_to_jiffies(SM5440_PSY_TRIGGER_MS));
+	}
+}
+
+static int sm5440_psy_notify(struct notifier_block *nb, unsigned long event,
+			     void *data)
+{
+	struct sm5440_direct *sm = container_of(nb, struct sm5440_direct, psy_nb);
+	struct power_supply *psy = data;
+
+	if (event != PSY_EVENT_PROP_CHANGED || psy != sm->tcpm)
+		return NOTIFY_OK;
+
+	if (!READ_ONCE(sm->suspending) && !READ_ONCE(sm->negotiating))
+		schedule_work(&sm->psy_event_work);
+
+	return NOTIFY_OK;
+}
+
+static void sm5440_unregister_psy_nb(void *data)
+{
+	struct sm5440_direct *sm = data;
+
+	power_supply_unreg_notifier(&sm->psy_nb);
+	cancel_work_sync(&sm->psy_event_work);
 }
 
 static void sm5440_cancel_work(void *data)
@@ -1080,7 +1414,8 @@ static int sm5440_pm_notify(struct notifier_block *nb, unsigned long action,
 					     sm->cached_capacity);
 			return NOTIFY_BAD;
 		}
-		sm->suspending = true;
+		WRITE_ONCE(sm->suspending, true);
+		cancel_work_sync(&sm->psy_event_work);
 		cancel_delayed_work_sync(&sm->work);
 		if (sm->active) {
 			sm5440_pump_off(sm);
@@ -1090,7 +1425,7 @@ static int sm5440_pm_notify(struct notifier_block *nb, unsigned long action,
 		}
 		break;
 	case PM_POST_SUSPEND:
-		sm->suspending = false;
+		WRITE_ONCE(sm->suspending, false);
 		sm->resume_until = jiffies +
 				   msecs_to_jiffies(SM5440_RESUME_DELAY_MS);
 		sm->resume_cc_reset_pending = true;
@@ -1148,6 +1483,7 @@ static int sm5440_probe(struct i2c_client *client)
 		return ret;
 
 	INIT_DELAYED_WORK(&sm->work, sm5440_work);
+	INIT_WORK(&sm->psy_event_work, sm5440_psy_event_work);
 	ret = devm_add_action_or_reset(sm->dev, sm5440_cancel_work, sm);
 	if (ret)
 		return ret;
@@ -1161,7 +1497,16 @@ static int sm5440_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 
-	schedule_delayed_work(&sm->work, msecs_to_jiffies(10000));
+	sm->psy_nb.notifier_call = sm5440_psy_notify;
+	ret = power_supply_reg_notifier(&sm->psy_nb);
+	if (ret)
+		return dev_err_probe(sm->dev, ret,
+				     "cannot register the power_supply notifier\n");
+	ret = devm_add_action_or_reset(sm->dev, sm5440_unregister_psy_nb, sm);
+	if (ret)
+		return ret;
+
+	schedule_delayed_work(&sm->work, msecs_to_jiffies(2000));
 
 	dev_info(sm->dev,
 		 "SM5440 direct charger device ID %#x, fast charging %s (cap %u mA)\n",

@@ -1020,7 +1020,7 @@ static int sm5714_usbpd_resume(struct device *dev)
 				 msecs_to_jiffies(1500));
 	} else if (sm->irq_masked) {
 		mod_delayed_work(system_wq, &sm->irq_retry_work,
-				 msecs_to_jiffies(100));
+				 msecs_to_jiffies(10));
 	}
 
 	return 0;
@@ -1090,6 +1090,8 @@ out_unlock:
 	mutex_unlock(&sm->lock);
 
 	if (!ret) {
+		unsigned int cc_cntl3;
+
 		/*
 		 * Let TCPM observe CC=OPEN so it transitions through
 		 * SNK_UNATTACHED -> DRP_TOGGLING -> start_toggling() and runs a
@@ -1097,6 +1099,24 @@ out_unlock:
 		 */
 		tcpm_cc_change(sm->port);
 		tcpm_vbus_change(sm->port);
+
+		/*
+		 * Ensure the SM5714 CC comparators are never left disabled at
+		 * CC_CNTL3=0x88 if TCPM did not immediately call
+		 * start_toggling() (e.g. slow VBUS bleed or adapter restart).
+		 */
+		msleep(50);
+		mutex_lock(&sm->lock);
+		if (!sm->removing && !sm->suspended && !sm->quiet &&
+		    !regmap_read(sm->regmap, SM5714_REG_CC_CNTL3, &cc_cntl3) &&
+		    (cc_cntl3 & BIT(3))) {
+			regmap_write(sm->regmap, SM5714_REG_CC_CNTL1, 0x40);
+			regmap_write(sm->regmap, SM5714_REG_CC_CNTL3, 0x80);
+			dev_info(sm->dev,
+				 "restored SM5714 DRP comparators after CC reset\n");
+		}
+		mutex_unlock(&sm->lock);
+
 		mod_delayed_work(system_dfl_wq, &sm->cc_resync_work,
 				 msecs_to_jiffies(2500));
 	}
