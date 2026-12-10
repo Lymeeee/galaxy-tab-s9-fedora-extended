@@ -79,7 +79,7 @@
 #define SM5440_AC_OFFLINE_GRACE_MS	4000
 #define SM5440_HOLD_START_GRACE_MS	12000
 #define SM5440_HOLD_NOPPS_MS		20000
-#define SM5440_PSY_TRIGGER_MS		150
+#define SM5440_ATTACH_SETTLE_MS		1500
 
 /*
  * TCPM answers -EAGAIN while its state machine is not in SNK_READY, or while the
@@ -219,11 +219,14 @@ struct sm5440_direct {
 	bool suspending;
 	bool hold;
 	bool resume_cc_reset_pending;
+	bool runtime_cc_reset_done;
 	unsigned long last_pps_req;
 	unsigned long hold_since;
 	unsigned long hold_deadline;
 	unsigned long last_poll;
 	unsigned long last_active;
+	unsigned long last_pps_jiffies;
+	unsigned long attach_settle_until;
 	unsigned long resume_until;
 	unsigned long cc_reset_until;
 	unsigned long offline_since;
@@ -300,6 +303,14 @@ static int sm5440_psy_get(struct power_supply *psy,
 
 	ret = power_supply_get_property(psy, prop, &val);
 	return ret ? ret : val.intval;
+}
+
+static bool sm5440_tcpm_is_pd(struct sm5440_direct *sm)
+{
+	int usb_type = sm5440_psy_get(sm->tcpm, POWER_SUPPLY_PROP_USB_TYPE);
+
+	return usb_type == POWER_SUPPLY_USB_TYPE_PD ||
+	       usb_type == POWER_SUPPLY_USB_TYPE_PD_PPS;
 }
 
 static int sm5440_psy_set(struct power_supply *psy,
@@ -937,6 +948,14 @@ static int sm5440_start(struct sm5440_direct *sm)
 	if (ret)
 		goto restore;
 
+	if (sm5440_psy_get(sm->tcpm, POWER_SUPPLY_PROP_USB_TYPE) !=
+	    POWER_SUPPLY_USB_TYPE_PD_PPS) {
+		dev_warn(sm->dev,
+			 "PPS contract lost before pump start; aborting\n");
+		ret = -EAGAIN;
+		goto restore;
+	}
+
 	ret = sm5440_update_bits(sm, SM5440_REG_CNTL1,
 				 SM5440_CNTL1_WDT_EN,
 				 SM5440_CNTL1_WDT_EN);
@@ -949,6 +968,7 @@ static int sm5440_start(struct sm5440_direct *sm)
 
 	WRITE_ONCE(sm->active, true);
 	sm->last_active = jiffies;
+	sm->last_pps_jiffies = jiffies;
 	sm->last_pps_req = jiffies;
 	sm->target_mv = target_mv;
 	sm->target_ma = target_ma;
@@ -985,7 +1005,8 @@ static bool sm5440_eligible(struct sm5440_direct *sm)
 			return false;
 	}
 
-	return online > 0 && capacity >= 5 && capacity < 90 &&
+	return online > 0 && sm5440_tcpm_is_pd(sm) &&
+	       capacity >= 5 && capacity < 90 &&
 	       temp >= 100 && temp < 420 &&
 	       voltage >= 3500000 && voltage < 4350000;
 }
@@ -1048,7 +1069,10 @@ static void sm5440_hold_update(struct sm5440_direct *sm)
 			sm->cv_completed = false;
 			sm->park_on_refresh = false;
 			sm->last_active = 0;
+			sm->last_pps_jiffies = 0;
 			sm->resume_cc_reset_pending = false;
+			sm->runtime_cc_reset_done = false;
+			WRITE_ONCE(sm->attach_settle_until, 0);
 		}
 	} else if (online > 0 || in_cc_reset) {
 		sm->offline_since = 0;
@@ -1155,14 +1179,36 @@ static void sm5440_work(struct work_struct *work)
 			goto out;
 		}
 		sm->resume_until = 0;
+		{
+			unsigned long settle_until =
+				READ_ONCE(sm->attach_settle_until);
+
+			if (settle_until && time_before(jiffies, settle_until)) {
+				delay = min_t(unsigned long,
+					      settle_until - jiffies + 1,
+					      msecs_to_jiffies(SM5440_POLL_MS));
+				goto out;
+			}
+			WRITE_ONCE(sm->attach_settle_until, 0);
+		}
 		ret = sm5440_start(sm);
 		if (ret) {
 			dev_warn(sm->dev, "direct-charge start failed: %d\n", ret);
-			if (ret == -EOPNOTSUPP && sm->resume_cc_reset_pending) {
+			if (ret == -EOPNOTSUPP &&
+			    (sm->resume_cc_reset_pending ||
+			     (sm->last_pps_jiffies &&
+			      !sm->runtime_cc_reset_done))) {
+				bool from_resume = sm->resume_cc_reset_pending;
+
 				sm->resume_cc_reset_pending = false;
+				if (!from_resume)
+					sm->runtime_cc_reset_done = true;
 				if (!sm5714_usbpd_reset_cc_source()) {
 					dev_info(sm->dev,
-						 "PPS unsupported after resume; triggered CC reset to re-negotiate PD\n");
+						 "PPS unsupported %s; triggered CC reset to re-negotiate PD\n",
+						 from_resume ?
+						 "after resume" :
+						 "after active PPS session");
 					sm->cc_reset_until =
 						jiffies + msecs_to_jiffies(6000);
 					sm->resume_until =
@@ -1302,6 +1348,7 @@ static void sm5440_work(struct work_struct *work)
 	sm->last_ibus_ma = ibus;
 	sm->last_vbat_mv = vbat;
 	sm->last_active = jiffies;
+	sm->last_pps_jiffies = jiffies;
 
 	dev_info_ratelimited(sm->dev,
 			     "direct: pack=%d.%dC vbus=%dmV ibus=%dmA/%dmA "
@@ -1351,16 +1398,22 @@ static void sm5440_psy_event_work(struct work_struct *work)
 	}
 
 	/*
-	 * Charger attached or PD contract updated: wake the worker promptly
-	 * if we are not already running and not sitting in a backoff window
-	 * for the same attached non-PPS source.
+	 * Charger attached or PD contract updated: debounce until the initial
+	 * fixed-PD negotiation (5 V -> 9 V, cable discovery, any multi-port
+	 * Source_Capabilities rebroadcast) has stayed quiet before requesting
+	 * PPS, avoiding protocol collisions that can push adapters to drop
+	 * PPS APDOs.
 	 */
 	if (!READ_ONCE(sm->active) &&
 	    (READ_ONCE(sm->cached_online) <= 0 || READ_ONCE(sm->fails) == 0)) {
 		if (READ_ONCE(sm->cached_online) <= 0)
 			WRITE_ONCE(sm->reattach_reset, true);
+		if (!sm5440_tcpm_is_pd(sm))
+			return;
+		WRITE_ONCE(sm->attach_settle_until,
+			   jiffies + msecs_to_jiffies(SM5440_ATTACH_SETTLE_MS));
 		mod_delayed_work(system_wq, &sm->work,
-				 msecs_to_jiffies(SM5440_PSY_TRIGGER_MS));
+				 msecs_to_jiffies(SM5440_ATTACH_SETTLE_MS));
 	}
 }
 
