@@ -11,14 +11,17 @@ usage() {
     exit 2
 }
 
-set_cpu_schedutil() { # set_cpu_schedutil <rate_limit_us>
-    for d in /sys/devices/system/cpu/cpufreq/policy*; do
+set_cpu_schedutil() { # set_cpu_schedutil <p0_us> <p3_us> <p7_us>
+    for pair in "policy0:$1" "policy3:$2" "policy7:$3"; do
+        pol="${pair%%:*}"
+        rate="${pair#*:}"
+        d="/sys/devices/system/cpu/cpufreq/$pol"
         [ -d "$d" ] || continue
         case " $(cat "$d/scaling_available_governors" 2>/dev/null) " in
             *" schedutil "*) printf 'schedutil\n' >"$d/scaling_governor" 2>/dev/null || true ;;
         esac
         if [ -w "$d/schedutil/rate_limit_us" ]; then
-            printf '%s\n' "$1" >"$d/schedutil/rate_limit_us" 2>/dev/null || true
+            printf '%s\n' "$rate" >"$d/schedutil/rate_limit_us" 2>/dev/null || true
         fi
     done
 }
@@ -59,9 +62,27 @@ set_cpu_max_freqs() { # set_cpu_max_freqs <reset | p0_khz p3_khz p7_khz>
     done
 }
 
-set_uclamp_max() { # 0..1024: global EAS utilization ceiling
-    if [ -w /proc/sys/kernel/sched_util_clamp_max ]; then
-        printf '%s\n' "$1" >/proc/sys/kernel/sched_util_clamp_max 2>/dev/null || true
+set_uclamp() { # set_uclamp <max 0..1024> <rt_min_default 0..1024>
+    # Kernel enforces sched_util_clamp_min <= sched_util_clamp_max.
+    # Lower min first when tightening, or raise max first when widening.
+    cur_max=$(cat /proc/sys/kernel/sched_util_clamp_max 2>/dev/null || echo 1024)
+    if [ "$1" -lt "$cur_max" ]; then
+        if [ -w /proc/sys/kernel/sched_util_clamp_min ]; then
+            printf '%s\n' "$1" >/proc/sys/kernel/sched_util_clamp_min 2>/dev/null || true
+        fi
+        if [ -w /proc/sys/kernel/sched_util_clamp_max ]; then
+            printf '%s\n' "$1" >/proc/sys/kernel/sched_util_clamp_max 2>/dev/null || true
+        fi
+    else
+        if [ -w /proc/sys/kernel/sched_util_clamp_max ]; then
+            printf '%s\n' "$1" >/proc/sys/kernel/sched_util_clamp_max 2>/dev/null || true
+        fi
+        if [ -w /proc/sys/kernel/sched_util_clamp_min ]; then
+            printf '%s\n' "$1" >/proc/sys/kernel/sched_util_clamp_min 2>/dev/null || true
+        fi
+    fi
+    if [ -w /proc/sys/kernel/sched_util_clamp_min_rt_default ]; then
+        printf '%s\n' "$2" >/proc/sys/kernel/sched_util_clamp_min_rt_default 2>/dev/null || true
     fi
 }
 
@@ -107,42 +128,42 @@ apply_profile() { # apply_profile <name>
     [ "$profile" = sticky ] && profile=balanced
     case "$profile" in
         powersave)
-            # Ultra-low-power EAS (~1.5-2 W): 12 ms schedutil, uclamp_max=320,
-            # boost off, strict low-freq caps on all clusters, GPU <= 401 MHz,
-            # Wi-Fi power_save on.
-            set_cpu_schedutil 12000
+            # Ultra-low-power EAS: give A510 little cores headroom (1.79 GHz,
+            # fast 2 ms ramp) so light/medium tasks stay on little cores instead
+            # of spilling to mid cores; keep mid/prime strictly capped, real
+            # uclamp_max=320 + rt_default=128, GPU <= 401 MHz, Wi-Fi powersave on.
+            set_cpu_schedutil 2000 8000 12000
             set_cpu_min_freqs reset
             set_boost 0
-            set_cpu_max_freqs 1113600 1286400 1248000
-            set_uclamp_max 320
+            set_cpu_max_freqs 1785600 1286400 1248000
+            set_uclamp 320 128
             set_gpu 220000000 401000000 20
             set_wifi on
             ;;
         balanced)
-            # SM8550 TSMC N4P sweet-spot EAS (~3 W target): 8 ms schedutil
-            # lingers in low OPPs, uclamp_max=460 stays under mid-core capacity
-            # (578 * 0.8) so CPU7 (X3) rarely wakes; cap each cluster right at
-            # its efficiency knee: A510 1.34 GHz, A715+A710 1.92 GHz (just under
-            # 2.05 GHz knee), X3 1.98 GHz (just under 2.0 GHz voltage cliff),
+            # SM8550 TSMC N4P sweet-spot EAS: let A510 little cores run full
+            # 2.02 GHz with 1 ms ramp so EAS fits up to ~15% tasks on little
+            # cores instead of hammering mid cores; cap mid/prime at their
+            # efficiency knees (1.92 / 1.98 GHz), uclamp_max=520 + rt_default=256,
             # GPU <= 550 MHz @ 15 ms, Wi-Fi power_save off.
-            set_cpu_schedutil 8000
+            set_cpu_schedutil 1000 4000 8000
             set_cpu_min_freqs reset
             set_boost 0
-            set_cpu_max_freqs 1344000 1920000 1977600
-            set_uclamp_max 460
+            set_cpu_max_freqs 2016000 1920000 1977600
+            set_uclamp 520 256
             set_gpu 220000000 550000000 15
             set_wifi off
             ;;
         performance)
-            # Full unleashed EAS: 0.5 ms ramp, uclamp_max=1024, full 3.36 GHz
-            # boost and uncapped clusters, elevated floor clocks, GPU 475-719 MHz,
-            # Wi-Fi power_save off.
-            set_cpu_schedutil 500
+            # Full unleashed EAS: 0.5 ms little/mid ramp, full 3.36 GHz boost
+            # and uncapped clusters, hardware min clocks so idle/light frames
+            # do not burn power or trip thermal throttling early; GPU 220-719 MHz.
+            set_cpu_schedutil 500 500 1000
             set_boost 1
             set_cpu_max_freqs reset
-            set_cpu_min_freqs 1017600 1056000 1248000
-            set_uclamp_max 1024
-            set_gpu 475000000 719000000 10
+            set_cpu_min_freqs reset
+            set_uclamp 1024 512
+            set_gpu 220000000 719000000 10
             set_wifi off
             ;;
         *)
@@ -157,7 +178,7 @@ apply_profile() { # apply_profile <name>
 show_status() {
     echo "saved profile: $(cat "$STATE" 2>/dev/null || echo balanced)"
     echo "cpu boost: $(cat /sys/devices/system/cpu/cpufreq/boost 2>/dev/null || echo n/a)"
-    echo "uclamp_max: $(cat /proc/sys/kernel/sched_util_clamp_max 2>/dev/null || echo n/a)"
+    echo "uclamp_min/max/rt: $(cat /proc/sys/kernel/sched_util_clamp_min 2>/dev/null || echo n/a)/$(cat /proc/sys/kernel/sched_util_clamp_max 2>/dev/null || echo n/a)/$(cat /proc/sys/kernel/sched_util_clamp_min_rt_default 2>/dev/null || echo n/a)"
     for d in /sys/devices/system/cpu/cpufreq/policy*; do
         [ -d "$d" ] || continue
         printf 'cpu %s: %s (min=%s max=%s)\n' "$(basename "$d")" \

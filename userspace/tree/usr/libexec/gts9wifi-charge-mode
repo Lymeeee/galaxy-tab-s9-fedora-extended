@@ -105,6 +105,7 @@ class ChargeMode:
         self.suspend_pending = 0
         self.sleep_asleep = None
         self.inhibit_fd = None
+        self.profile_cookie = None
         self.wake_grace_until = 0.0
         self.nopps_ac = False
         self.usbpd_irq = irq_for('7-0033')
@@ -200,6 +201,34 @@ class ChargeMode:
             except OSError:
                 pass
 
+    def acquire_power_saver(self):
+        if self.profile_cookie is not None:
+            return
+        res = self.call(
+            self.system, 'org.freedesktop.UPower.PowerProfiles',
+            '/org/freedesktop/UPower/PowerProfiles',
+            'org.freedesktop.UPower.PowerProfiles', 'HoldProfile',
+            GLib.Variant('(sss)', (
+                'power-saver',
+                'Reduce AP draw during screen-off PPS direct charging',
+                'gts9wifi-charge-mode',
+            )))
+        if res is not None:
+            try:
+                self.profile_cookie = int(res.unpack()[0])
+            except (TypeError, IndexError, ValueError):
+                pass
+
+    def release_power_saver(self):
+        cookie = self.profile_cookie
+        self.profile_cookie = None
+        if cookie is not None:
+            self.call(
+                self.system, 'org.freedesktop.UPower.PowerProfiles',
+                '/org/freedesktop/UPower/PowerProfiles',
+                'org.freedesktop.UPower.PowerProfiles', 'ReleaseProfile',
+                GLib.Variant('(u)', (cookie,)))
+
     def blank(self):
         if not self.display_off():
             self.call(
@@ -262,6 +291,7 @@ class ChargeMode:
             except OSError:
                 pass
         self.release_inhibit()
+        self.release_power_saver()
         self.wake_grace_until = 0.0
         self.engaged = False
         self.saved_fast = None
@@ -270,6 +300,7 @@ class ChargeMode:
     def engage(self):
         if self.engaged:
             self.acquire_inhibit()
+            self.acquire_power_saver()
             self.blank_if_locked_blank_screen()
             return
         fast = read_text(FAST)
@@ -282,6 +313,7 @@ class ChargeMode:
             self.restore()
             return
         self.acquire_inhibit()
+        self.acquire_power_saver()
         if write_text(GSD_RESTORE, gsd):
             try:
                 self.gsd.set_string(GSD_KEY, 'nothing')
@@ -505,6 +537,7 @@ def main():
         mode.saved_gsd = None
         mode.engaged = False
         mode.inhibit_fd = None
+        mode.profile_cookie = None
         mode.wake_grace_until = 0.0
         mode.gsd = Gio.Settings.new(GSD_SCHEMA)
         mode.restore()

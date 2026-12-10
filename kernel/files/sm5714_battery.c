@@ -438,43 +438,83 @@ static int sm5714_configure_charging(struct sm5714_battery *sm)
 	/*
 	 * Match chg_set_enq4fet(): lower the input limit before closing Q4,
 	 * then restore the limit advertised by the MUIC classification.
+	 * When Q4 is already closed, skip the temporary 500 mA dip so repeated
+	 * contract updates do not cause unnecessary input current dropouts.
 	 */
-	ret = i2c_smbus_write_byte_data(sm->chg, SM5714_CHG_REG_VBUSCNTL,
-					sm5714_input_current_reg(500));
-	if (ret)
-		goto out_unlock;
+	{
+		u8 vbus_reg = sm5714_input_current_reg(input_ma);
+		u8 fast_reg = sm5714_fast_current_reg(fast_ma);
+		int cntl1, old_vbus, old_fast;
+		bool q4_closed;
 
-	ret = i2c_smbus_write_byte_data(sm->chg, SM5714_CHG_REG_CHGCNTL2,
-					sm5714_fast_current_reg(fast_ma));
-	if (ret)
-		goto out_unlock;
+		cntl1 = i2c_smbus_read_byte_data(sm->chg, SM5714_CHG_REG_CNTL1);
+		if (cntl1 < 0) {
+			ret = cntl1;
+			goto out_unlock;
+		}
+		q4_closed = !!(cntl1 & SM5714_CHG_CNTL1_ENQ4FET);
 
-	/*
-	 * Re-arm the float voltage as well: the charger block loses its
-	 * programming when the cable has been out long enough for the chip to
-	 * power-cycle, so probe-time programming alone is not enough.
-	 */
-	ret = sm5714_set_float_voltage(sm);
-	if (ret)
-		goto out_unlock;
+		old_vbus = i2c_smbus_read_byte_data(sm->chg,
+						    SM5714_CHG_REG_VBUSCNTL);
+		old_fast = i2c_smbus_read_byte_data(sm->chg,
+						    SM5714_CHG_REG_CHGCNTL2);
 
-	if (input_ma > 500)
-		usleep_range(DIV_ROUND_UP(input_ma - 500, 250) * 1000,
-			     DIV_ROUND_UP(input_ma - 500, 250) * 1000 + 1000);
+		/*
+		 * Re-arm the float voltage as well: the charger block loses its
+		 * programming when the cable has been out long enough for the
+		 * chip to power-cycle, so probe-time programming alone is not
+		 * enough.
+		 */
+		ret = sm5714_set_float_voltage(sm);
+		if (ret)
+			goto out_unlock;
 
-	ret = sm5714_chg_update_bits(sm, SM5714_CHG_REG_CNTL1,
-				     SM5714_CHG_CNTL1_ENQ4FET,
-				     SM5714_CHG_CNTL1_ENQ4FET);
-	if (ret)
-		goto out_unlock;
+		if (q4_closed && old_vbus == vbus_reg && old_fast == fast_reg) {
+			ret = 0;
+			goto out_unlock;
+		}
 
-	ret = i2c_smbus_write_byte_data(sm->chg, SM5714_CHG_REG_VBUSCNTL,
-					sm5714_input_current_reg(input_ma));
-	if (!ret)
+		if (!q4_closed) {
+			ret = i2c_smbus_write_byte_data(
+				sm->chg, SM5714_CHG_REG_VBUSCNTL,
+				sm5714_input_current_reg(500));
+			if (ret)
+				goto out_unlock;
+		}
+
+		if (old_fast != fast_reg) {
+			ret = i2c_smbus_write_byte_data(
+				sm->chg, SM5714_CHG_REG_CHGCNTL2, fast_reg);
+			if (ret)
+				goto out_unlock;
+		}
+
+		if (!q4_closed) {
+			if (input_ma > 500)
+				usleep_range(
+					DIV_ROUND_UP(input_ma - 500, 250) * 1000,
+					DIV_ROUND_UP(input_ma - 500, 250) * 1000 +
+					1000);
+
+			ret = sm5714_chg_update_bits(sm, SM5714_CHG_REG_CNTL1,
+						     SM5714_CHG_CNTL1_ENQ4FET,
+						     SM5714_CHG_CNTL1_ENQ4FET);
+			if (ret)
+				goto out_unlock;
+		}
+
+		if (!q4_closed || old_vbus != vbus_reg) {
+			ret = i2c_smbus_write_byte_data(
+				sm->chg, SM5714_CHG_REG_VBUSCNTL, vbus_reg);
+			if (ret)
+				goto out_unlock;
+		}
+
 		dev_info(sm->dev,
 			 "enabled charging for USB type %d at %u mV "
 			 "(%u mA input, %u mA fast)\n",
 			 usb_type, typec_mv ?: 5000, input_ma, fast_ma);
+	}
 
 out_unlock:
 	mutex_unlock(&sm->chg_lock);
