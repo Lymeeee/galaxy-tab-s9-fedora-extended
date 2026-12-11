@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.144
+Version:        0.17.145
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -123,6 +123,9 @@ if [ -w /sys/bus/i2c/devices/10-0056/power/wakeup ]; then
     echo enabled > /sys/bus/i2c/devices/10-0056/power/wakeup 2>/dev/null || :
 fi
 systemctl daemon-reload >/dev/null 2>&1 || :
+if command -v systemd-tmpfiles >/dev/null 2>&1; then
+    systemd-tmpfiles --create 90-gts9wifi-thp.conf >/dev/null 2>&1 || :
+fi
 # The dynpart mount units depend on a mapper device unit this kernel never
 # creates; mount the mapper directly from the userspace helper instead.
 systemctl disable vendor.mount vendor-dsp.mount vendor-firmware_mnt.mount \
@@ -341,6 +344,13 @@ fi
 %{_udevrulesdir}/90-gts9wifi-hide-camss-video.rules
 %{_udevrulesdir}/90-gts9wifi-usb-pm.rules
 %{_prefix}/lib/modprobe.d/90-gts9wifi-blacklist-qcrypto.conf
+%dir %{_prefix}/lib/systemd/system.conf.d
+%{_prefix}/lib/systemd/system.conf.d/90-gts9wifi-glibc-thp.conf
+%dir %{_prefix}/lib/systemd/user.conf.d
+%{_prefix}/lib/systemd/user.conf.d/90-gts9wifi-glibc-thp.conf
+%{_prefix}/lib/environment.d/90-gts9wifi-glibc-thp.conf
+%{_prefix}/lib/tmpfiles.d/90-gts9wifi-thp.conf
+%config(noreplace) %{_sysconfdir}/profile.d/90-gts9wifi-glibc-thp.sh
 %config(noreplace) %{_sysconfdir}/NetworkManager/dispatcher.d/90-gts9wifi-no-bgscan
 %config(noreplace) %{_sysconfdir}/NetworkManager/conf.d/90-gts9wifi-powersave.conf
 %config(noreplace) %{_sysconfdir}/systemd/zram-generator.conf.d/10-gts9wifi-zstd.conf
@@ -387,6 +397,12 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Fri Dec 11 2026 Lymeeee <mr_xunyu@163.com> - 0.17.145-1
+- Disable glibc 2.43+ AArch64 default 2 MiB THP malloc arenas via
+  GLIBC_TUNABLES=glibc.malloc.hugetlb=0 (systemd system/user DefaultEnvironment,
+  environment.d, and profile.d) and switch kernel THP policy to madvise via
+  tmpfiles.d to prevent multi-threaded RSS bloat on 8 GiB tablets.
+
 * Thu Dec 10 2026 Lymeeee <mr_xunyu@163.com> - 0.17.144-1
 - Add GNOME Shell 51 support to galaxy-tab-extension (metadata.json and
   Clutter.get_default_backend() replacement in oskFocus.js).
