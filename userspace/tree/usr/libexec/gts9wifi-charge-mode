@@ -188,7 +188,7 @@ class ChargeMode:
                 GLib.VariantType('(h)'),
                 Gio.DBusCallFlags.NONE, 1000, None, None)
             if fd_list is not None:
-                self.inhibit_fd = fd_list.steal(res.unpack()[0])
+                self.inhibit_fd = fd_list.get(res.unpack()[0])
         except GLib.Error as e:
             log(f'cannot acquire sleep inhibitor: {e.message}')
 

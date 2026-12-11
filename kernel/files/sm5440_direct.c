@@ -211,6 +211,7 @@ struct sm5440_direct {
 	int last_die_temp;
 	unsigned int cv_low_polls;
 	unsigned int fails;
+	unsigned int pps_notsupp_fails;
 	bool active;
 	bool negotiating;
 	bool reattach_reset;
@@ -1066,6 +1067,7 @@ static void sm5440_hold_update(struct sm5440_direct *sm)
 		if (time_after_eq(jiffies, sm->offline_since +
 				  msecs_to_jiffies(SM5440_AC_OFFLINE_GRACE_MS))) {
 			sm->fails = 0;
+			sm->pps_notsupp_fails = 0;
 			sm->cv_completed = false;
 			sm->park_on_refresh = false;
 			sm->last_active = 0;
@@ -1153,6 +1155,7 @@ static void sm5440_work(struct work_struct *work)
 	if (READ_ONCE(sm->reattach_reset)) {
 		WRITE_ONCE(sm->reattach_reset, false);
 		sm->fails = 0;
+		sm->pps_notsupp_fails = 0;
 		sm->cv_completed = false;
 		sm->park_on_refresh = false;
 		sm->last_active = 0;
@@ -1198,8 +1201,20 @@ static void sm5440_work(struct work_struct *work)
 			    (sm->resume_cc_reset_pending ||
 			     (sm->last_pps_jiffies &&
 			      !sm->runtime_cc_reset_done))) {
-				bool from_resume = sm->resume_cc_reset_pending;
+				bool from_resume;
 
+				/*
+				 * TCPM can transiently answer -EOPNOTSUPP right
+				 * after SNK_READY/VDM discovery or resume; retry
+				 * before issuing a disruptive CC source reset.
+				 */
+				if (++sm->pps_notsupp_fails < 3) {
+					delay = msecs_to_jiffies(2000);
+					goto out;
+				}
+				from_resume = sm->resume_cc_reset_pending;
+
+				sm->pps_notsupp_fails = 0;
 				sm->resume_cc_reset_pending = false;
 				if (!from_resume)
 					sm->runtime_cc_reset_done = true;
@@ -1217,11 +1232,14 @@ static void sm5440_work(struct work_struct *work)
 					delay = msecs_to_jiffies(SM5440_POLL_MS);
 					goto out;
 				}
+			} else if (ret != -EOPNOTSUPP) {
+				sm->pps_notsupp_fails = 0;
 			}
 			delay = sm5440_backoff(sm);
 			goto out;
 		}
 		sm->fails = 0;
+		sm->pps_notsupp_fails = 0;
 		sm->resume_cc_reset_pending = false;
 		sm->cc_reset_until = 0;
 		goto out;
@@ -1493,6 +1511,7 @@ static int sm5440_pm_notify(struct notifier_block *nb, unsigned long action,
 		sm->resume_until = jiffies +
 				   msecs_to_jiffies(SM5440_RESUME_DELAY_MS);
 		sm->resume_cc_reset_pending = true;
+		sm->pps_notsupp_fails = 0;
 		sm->cc_reset_until = 0;
 		sm->offline_since = 0;
 		sm->fails = 0;
