@@ -55,7 +55,7 @@
 #define  SM5714_CHG_BATREG_MASK		GENMASK(5, 0)
 #define SM5714_CHG_REG_BSTCNTL1		0x23
 #define  SM5714_CHG_BSTCNTL1_OTG_MASK	(GENMASK(7, 6) | GENMASK(3, 0))
-#define  SM5714_CHG_BSTCNTL1_5V1_900MA	0x46
+#define  SM5714_CHG_BSTCNTL1_5V1_1500MA	0xc6
 #define SM5714_CHG_REG_DEVICEID		0x50
 
 /* MUIC block (8-bit registers, at SM5714_MUIC_I2C_ADDR). */
@@ -669,7 +669,7 @@ int sm5714_battery_set_otg(bool active)
 			ret = sm5714_chg_update_bits(
 				sm, SM5714_CHG_REG_BSTCNTL1,
 				SM5714_CHG_BSTCNTL1_OTG_MASK,
-				SM5714_CHG_BSTCNTL1_5V1_900MA);
+				SM5714_CHG_BSTCNTL1_5V1_1500MA);
 		if (!ret)
 			ret = sm5714_chg_update_bits(
 				sm, SM5714_CHG_REG_CNTL2,
@@ -683,7 +683,7 @@ int sm5714_battery_set_otg(bool active)
 
 		if (!ret)
 			dev_info(sm->dev,
-				 "enabled USB OTG boost at 5.1 V / 900 mA\n");
+				 "enabled USB OTG boost at 5.1 V / 1500 mA\n");
 	} else {
 		mutex_lock(&sm->chg_lock);
 		ret = sm5714_chg_update_bits(

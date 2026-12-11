@@ -1,0 +1,40 @@
+From: Lymeeee <mr_xunyu@163.com>
+Date: Fri, 11 Dec 2026 17:36:00 +0800
+Subject: [PATCH] phy: qcom: qmp-combo: bring USB3 PCS out of power-down in usb_power_on
+
+qmp_combo_usb_power_off() clears SW_PWRDN (active-low) in
+QPHY_PCS_POWER_DOWN_CONTROL to power down the USB3 PCS, while
+qmp_combo_usb_power_on() relies on qmp_combo_com_init() having set
+SW_PWRDN.
+
+When the DisplayPort PHY already holds qmp->init_count > 0 (such as
+during dock unplug/replug or concurrent USB/DP re-initialization),
+qmp_combo_com_init(qmp, false) returns early without touching
+QPHY_PCS_POWER_DOWN_CONTROL.  qmp_combo_usb_power_on() then starts the
+USB3 SerDes/PCS while PCS is still powered down and times out polling
+PHYSTATUS:
+
+  qcom-qmp-combo-phy 88e8000.phy: phy initialization timed-out
+  phy phy-88e8000.phy.2: phy init failed --> -110
+
+Assert SW_PWRDN (power-up) at the start of qmp_combo_usb_power_on() so
+USB3 PCS power control is symmetric with qmp_combo_usb_power_off().
+
+Signed-off-by: Lymeeee <mr_xunyu@163.com>
+---
+ drivers/phy/qualcomm/phy-qcom-qmp-combo.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+@@ -4229,6 +4229,9 @@ static int qmp_combo_usb_power_on(struct phy *phy)
+ 	unsigned int val;
+ 	int ret;
+ 
++	/* Bring USB3 PCS out of POWER DOWN state (active low) */
++	qphy_setbits(pcs, cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL], SW_PWRDN);
++
+ 	qmp_configure(qmp->dev, serdes, cfg->serdes_tbl, cfg->serdes_tbl_num);
+ 
+ 	/* Tx, Rx, and PCS configurations */
