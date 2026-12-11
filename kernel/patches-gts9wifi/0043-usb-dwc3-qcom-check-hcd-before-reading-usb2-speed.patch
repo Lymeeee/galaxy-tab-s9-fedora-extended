@@ -1,0 +1,36 @@
+From: Lymeeee <mr_xunyu@163.com>
+Date: Fri, 11 Dec 2026 17:35:00 +0800
+Subject: [PATCH] usb: dwc3: qcom: check hcd before reading usb2 speed on suspend
+
+When dwc3_host_init() registers the child xhci-hcd platform device,
+platform_device_add() succeeds even if xhci-hcd probe later fails (for
+example with -ETIMEDOUT on "Host halt failed, -110").  dwc->xhci then
+remains non-NULL while platform_get_drvdata(dwc->xhci) is NULL.
+
+When dwc3-qcom subsequently runtime-suspends, dwc3_qcom_suspend() sees
+dwc3_qcom_is_host(qcom) == true and calls dwc3_qcom_read_usb2_speed(),
+which unconditionally dereferences hcd->self.root_hub (offset 0x58),
+triggering a NULL pointer dereference Oops inside genpd_runtime_suspend()
+and permanently wedging a600000.usb (and its usb30_prim_gdsc /
+usb3_phy_gdsc power domains) in runtime_status=suspending.
+
+Guard against a NULL hcd or root_hub in dwc3_qcom_read_usb2_speed() and
+return USB_SPEED_UNKNOWN.
+
+Signed-off-by: Lymeeee <mr_xunyu@163.com>
+---
+ drivers/usb/dwc3/dwc3-qcom.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/usb/dwc3/dwc3-qcom.c b/drivers/usb/dwc3/dwc3-qcom.c
+--- a/drivers/usb/dwc3/dwc3-qcom.c
++++ b/drivers/usb/dwc3/dwc3-qcom.c
+@@ -239,6 +239,8 @@ static enum usb_device_speed dwc3_qcom_read_usb2_speed(struct dwc3_qcom *qcom, i
+ 	 * FIXME: Fix this layering violation.
+ 	 */
+ 	hcd = platform_get_drvdata(dwc->xhci);
++	if (!hcd || !hcd->self.root_hub)
++		return USB_SPEED_UNKNOWN;
+ 
+ #ifdef CONFIG_USB
+ 	udev = usb_hub_find_child(hcd->self.root_hub, port_index + 1);
