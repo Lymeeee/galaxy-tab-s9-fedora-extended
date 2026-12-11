@@ -124,6 +124,21 @@ static int sm5714_usbpd_set_cc_hold(struct sm5714_usbpd *sm, u8 hold)
 				  GENMASK(5, 4), hold);
 }
 
+/*
+ * Flush the SM5714 RX buffer and reset its hardware PD protocol layer.
+ * Caller must hold sm->lock.
+ */
+static int sm5714_usbpd_protocol_layer_reset(struct sm5714_usbpd *sm)
+{
+	int ret;
+
+	ret = regmap_write(sm->regmap, SM5714_REG_RX_BUF_ST, 0x10);
+	if (ret)
+		return ret;
+
+	return regmap_write(sm->regmap, SM5714_REG_PD_CNTL4, 0x01);
+}
+
 static void sm5714_usbpd_cc_resync_work(struct work_struct *work)
 {
 	struct sm5714_usbpd *sm =
@@ -629,12 +644,21 @@ static int sm5714_usbpd_set_current_limit(struct tcpc_dev *tcpc,
 static int sm5714_usbpd_set_pd_rx(struct tcpc_dev *tcpc, bool on)
 {
 	struct sm5714_usbpd *sm = tcpc_to_sm5714(tcpc);
+	unsigned int state3;
+	int ret;
 
 	if (sm->quiet)
 		return 0;
 
-	return regmap_write(sm->regmap, SM5714_REG_PD_CNTL1,
-			    on ? 0x08 : 0x00);
+	mutex_lock(&sm->lock);
+	if (on && !regmap_read(sm->regmap, SM5714_REG_PD_STATE3, &state3) &&
+	    (state3 & 0x06))
+		sm5714_usbpd_protocol_layer_reset(sm);
+	ret = regmap_write(sm->regmap, SM5714_REG_PD_CNTL1,
+			   on ? 0x08 : 0x00);
+	mutex_unlock(&sm->lock);
+
+	return ret;
 }
 
 static bool sm5714_usbpd_consume_retained_sink_dfp(struct tcpc_dev *tcpc)
@@ -812,12 +836,20 @@ static int sm5714_usbpd_handle_interrupts(struct sm5714_usbpd *sm)
 		sm5714_usbpd_receive(sm);
 	if (intr[3] & SM5714_INT4_TX_DONE)
 		tcpm_pd_transmit_complete(sm->port, TCPC_TX_SUCCESS);
-	else if (intr[3] & SM5714_INT4_TX_DISCARD)
+	else if (intr[3] & SM5714_INT4_HCRST_DONE) {
+		sm5714_usbpd_protocol_layer_reset(sm);
+		tcpm_pd_transmit_complete(sm->port, TCPC_TX_SUCCESS);
+	} else if (intr[3] & SM5714_INT4_TX_DISCARD)
 		tcpm_pd_transmit_complete(sm->port, TCPC_TX_DISCARDED);
 	else if (intr[3] & SM5714_INT4_TX_SOP_ERR)
 		tcpm_pd_transmit_complete(sm->port, TCPC_TX_FAILED);
-	if (intr[3] & SM5714_INT4_HRST_RX)
+	if (intr[3] & SM5714_INT4_HRST_RX) {
+		sm->pr_swap_src_to_snk = false;
+		sm->pr_swap_snk_to_src = false;
+		sm5714_usbpd_set_cc_hold(sm, 0);
+		sm5714_usbpd_protocol_layer_reset(sm);
 		tcpm_pd_hard_reset(sm->port);
+	}
 out:
 	mutex_unlock(&sm->lock);
 
@@ -831,8 +863,30 @@ out:
 	    intr[1] & SM5714_INT2_SRC_ADV)
 		tcpm_cc_change(sm->port);
 	if (intr[0] & SM5714_INT1_VBUS_POK ||
-	    intr[1] & SM5714_INT2_VBUS_0V)
-		tcpm_vbus_change(sm->port);
+	    intr[1] & SM5714_INT2_VBUS_0V) {
+		bool skip_dup_vbus_off = false;
+
+		/*
+		 * During a Source-to-Sink PR_SWAP, VBUS_POK drops first and
+		 * VBUS_0V fires ~200 ms later once the rail finishes bleeding.
+		 * Because this driver does not implement is_vbus_vsafe0v(),
+		 * TCPM already treats the first VBUS off as VSAFE0V; reporting
+		 * a second VBUS off in PR_SWAP_SRC_SNK_SOURCE_OFF_CC_DEBOUNCED
+		 * hits _tcpm_pd_vbus_off()'s default branch and aborts PR_SWAP
+		 * to SNK_UNATTACHED.
+		 */
+		if (!(intr[0] & SM5714_INT1_VBUS_POK) && !sm->cached_vbus) {
+			unsigned int status1;
+
+			if (!regmap_read(sm->regmap, SM5714_REG_STATUS1,
+					 &status1) &&
+			    !(status1 & SM5714_INT1_VBUS_POK) &&
+			    !sm5714_battery_is_otg_active())
+				skip_dup_vbus_off = true;
+		}
+		if (!skip_dup_vbus_off)
+			tcpm_vbus_change(sm->port);
+	}
 
 	/*
 	 * A VBUS transient while the OTG boost settles can make TCPM drop an
@@ -842,7 +896,7 @@ out:
 	 * the event settle, then resync once; if the partner really is gone,
 	 * the resync only re-reports the open CC state.
 	 */
-	if (!sm->quiet && !sm->suspended &&
+	if (!sm->quiet && !sm->suspended && !sm->pr_swap_src_to_snk &&
 	    (intr[0] & SM5714_INT1_DETACH ||
 	     intr[1] & SM5714_INT2_VBUS_0V))
 		mod_delayed_work(system_dfl_wq, &sm->cc_resync_work,
