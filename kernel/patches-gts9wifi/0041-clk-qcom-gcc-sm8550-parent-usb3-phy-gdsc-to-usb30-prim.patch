@@ -1,0 +1,38 @@
+From: Lymeeee <mr_xunyu@163.com>
+Date: Fri, 11 Dec 2026 16:15:00 +0800
+Subject: [PATCH] clk: qcom: gcc-sm8550: parent usb3_phy_gdsc to usb30_prim_gdsc
+
+On SM8550, gcc_usb3_prim_phy_aux_clk (0x39060) belongs to the USB30_PRIM
+power domain (usb30_prim_gdsc, 0x39004), while the USB3/DP QMP combo PHY
+(88e8000.phy) only attaches to usb3_phy_gdsc (0x50018).
+
+When DWC3 (a600000.usb) runtime-suspends while idle and collapses
+usb30_prim_gdsc, any subsequent DisplayPort PHY init (such as boot-time
+DP connector detection or plugging in a DP-only cable without a USB hub)
+fails in qmp_combo_com_init() with:
+
+  gcc_usb3_prim_phy_aux_clk status stuck at 'off'
+  Failed to enable clk 'aux': -16
+  phy phy-88e8000.phy.3: phy init failed --> -16
+
+Mark usb3_phy_gdsc as a subdomain of usb30_prim_gdsc so usb30_prim_gdsc
+stays powered whenever the QMP combo PHY is active, while still letting
+a600000.usb runtime-suspend (dropping its DDR interconnect vote) and
+allowing both GDSCs to collapse together in deep suspend.
+
+Signed-off-by: Lymeeee <mr_xunyu@163.com>
+---
+ drivers/clk/qcom/gcc-sm8550.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/clk/qcom/gcc-sm8550.c b/drivers/clk/qcom/gcc-sm8550.c
+--- a/drivers/clk/qcom/gcc-sm8550.c
++++ b/drivers/clk/qcom/gcc-sm8550.c
+@@ -3069,6 +3069,7 @@ static struct gdsc usb30_prim_gdsc = {
+ 
+ static struct gdsc usb3_phy_gdsc = {
+ 	.gdscr = 0x50018,
++	.parent = &usb30_prim_gdsc.pd,
+ 	.pd = {
+ 		.name = "usb3_phy_gdsc",
+ 	},
