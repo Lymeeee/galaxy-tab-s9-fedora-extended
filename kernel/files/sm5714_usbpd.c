@@ -101,6 +101,7 @@ struct sm5714_usbpd {
 	bool pr_swap_snk_to_src;
 	bool retained_sink_dfp;
 	bool retained_dock_reset;
+	bool cc_reset_recovery_pending;
 	unsigned int negotiated_mv;
 	unsigned int negotiated_ma;
 };
@@ -130,12 +131,43 @@ static void sm5714_usbpd_cc_resync_work(struct work_struct *work)
 			     cc_resync_work);
 	unsigned int cc;
 
-	if (IS_ERR_OR_NULL(sm->port))
+	if (IS_ERR_OR_NULL(sm->port) || sm->removing || sm->suspended ||
+	    sm->quiet)
 		return;
 
-	if (!regmap_read(sm->regmap, SM5714_REG_CC_STATUS, &cc))
+	if (!regmap_read(sm->regmap, SM5714_REG_CC_STATUS, &cc)) {
 		dev_info(sm->dev, "resynchronizing TCPM, CC status 0x%02x\n",
 			 cc);
+		if (sm->cc_reset_recovery_pending) {
+			sm->cc_reset_recovery_pending = false;
+			if (!cc) {
+				dev_warn(sm->dev,
+					 "CC status stuck at 0x00 after CC reset; kickstarting Sink->DRP\n");
+				mutex_lock(&sm->lock);
+				if (!sm->removing && !sm->suspended &&
+				    !sm->quiet) {
+					regmap_write(sm->regmap,
+						     SM5714_REG_CC_CNTL1, 0x45);
+					regmap_write(sm->regmap,
+						     SM5714_REG_CC_CNTL3, 0x82);
+					msleep(100);
+					if (regmap_read(sm->regmap,
+							SM5714_REG_CC_STATUS,
+							&cc) ||
+					    (cc & SM5714_CC_ATTACH_MASK) !=
+					    SM5714_CC_ATTACH_SOURCE) {
+						regmap_write(sm->regmap,
+							     SM5714_REG_CC_CNTL1,
+							     0x40);
+						regmap_write(sm->regmap,
+							     SM5714_REG_CC_CNTL3,
+							     0x80);
+					}
+				}
+				mutex_unlock(&sm->lock);
+			}
+		}
+	}
 	tcpm_cc_change(sm->port);
 	tcpm_vbus_change(sm->port);
 }
@@ -792,6 +824,9 @@ out:
 	if (ret)
 		return ret;
 
+	if (intr[0] & (SM5714_INT1_ATTACH | SM5714_INT1_VBUS_POK))
+		sm->cc_reset_recovery_pending = false;
+
 	if (intr[0] & (SM5714_INT1_ATTACH | SM5714_INT1_DETACH) ||
 	    intr[1] & SM5714_INT2_SRC_ADV)
 		tcpm_cc_change(sm->port);
@@ -1110,11 +1145,15 @@ out_unlock:
 		if (!sm->removing && !sm->suspended && !sm->quiet &&
 		    !regmap_read(sm->regmap, SM5714_REG_CC_CNTL3, &cc_cntl3) &&
 		    (cc_cntl3 & BIT(3))) {
+			regmap_write(sm->regmap, SM5714_REG_CC_CNTL1, 0x45);
+			regmap_write(sm->regmap, SM5714_REG_CC_CNTL3, 0x82);
+			msleep(50);
 			regmap_write(sm->regmap, SM5714_REG_CC_CNTL1, 0x40);
 			regmap_write(sm->regmap, SM5714_REG_CC_CNTL3, 0x80);
 			dev_info(sm->dev,
 				 "restored SM5714 DRP comparators after CC reset\n");
 		}
+		sm->cc_reset_recovery_pending = true;
 		mutex_unlock(&sm->lock);
 
 		mod_delayed_work(system_dfl_wq, &sm->cc_resync_work,

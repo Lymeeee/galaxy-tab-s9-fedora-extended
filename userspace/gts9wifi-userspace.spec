@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.143
+Version:        0.17.144
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -387,6 +387,10 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Fri Dec 11 2026 Lymeeee <mr_xunyu@163.com> - 0.17.144-1
+- Fix Gio.UnixFDList.get() usage in gts9wifi-charge-mode so logind sleep
+  inhibitors are acquired without AttributeError.
+
 * Thu Dec 10 2026 Lymeeee <mr_xunyu@163.com> - 0.17.143-1
 - Prune older /var/lib/gts9wifi/boot-backup/* snapshots after a successful
   kernel + boot bundle flash so only the latest rollback snapshot is kept.
