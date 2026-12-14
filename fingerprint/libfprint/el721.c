@@ -18,6 +18,8 @@
 #include <glib/gstdio.h>
 
 #define EL721_FIRMWARE "/var/lib/gts9wifi/fingerprint/firmware"
+#define EL721_LEARNED_DIR "/var/lib/gts9wifi/fingerprint/learned"
+#define EL721_LEARNED_MAX_SIZE 0x226000U
 #define EL721_TOUCH_ROOT "/sys/bus/i2c/devices"
 #define EL721_TOUCH_NAME "fts1ba90a"
 #define EL721_PANEL "/sys/class/backlight/ae94000.dsi.0"
@@ -491,6 +493,86 @@ action_fail (FpiDeviceEl721 *self, GError *error)
     }
 }
 
+static gchar *
+learned_template_path (const gchar *cache_key)
+{
+  if (!cache_key || !cache_key[0])
+    return NULL;
+  return g_strdup_printf ("%s/%s.bin", EL721_LEARNED_DIR, cache_key);
+}
+
+static void
+learned_template_load (El721GalleryEntry *entry)
+{
+  g_autofree gchar *path = NULL;
+  gchar *contents = NULL;
+  gsize len = 0;
+
+  if (!entry || !entry->cache_key)
+    return;
+  path = learned_template_path (entry->cache_key);
+  if (!path || !g_file_get_contents (path, &contents, &len, NULL))
+    return;
+  if (len == 0 || len > EL721_LEARNED_MAX_SIZE)
+    {
+      g_free (contents);
+      g_unlink (path);
+      return;
+    }
+  g_clear_pointer (&entry->opaque, g_bytes_unref);
+  entry->opaque = g_bytes_new_take (contents, len);
+  g_message ("EL721 loaded self-learned template slot=%u size=%zu", entry->slot, len);
+}
+
+static void
+learned_template_save (const El721GalleryEntry *entry, GBytes *updated)
+{
+  g_autofree gchar *path = NULL;
+  g_autoptr(GError) err = NULL;
+  const guint8 *data;
+  gsize len = 0;
+
+  if (!entry || !entry->cache_key || !updated)
+    return;
+  data = g_bytes_get_data (updated, &len);
+  if (!data || len == 0 || len > EL721_LEARNED_MAX_SIZE)
+    return;
+  if (g_mkdir_with_parents (EL721_LEARNED_DIR, 0700) != 0)
+    {
+      g_warning ("EL721 failed to create learned dir %s: %s",
+                 EL721_LEARNED_DIR, g_strerror (errno));
+      return;
+    }
+  path = learned_template_path (entry->cache_key);
+  if (!path)
+    return;
+  if (!g_file_set_contents_full (path, (const gchar *) data, (gssize) len,
+                                 G_FILE_SET_CONTENTS_CONSISTENT, 0600, &err))
+    {
+      g_warning ("EL721 failed to persist learned template slot=%u: %s",
+                 entry->slot, err ? err->message : "unknown");
+      return;
+    }
+  g_message ("EL721 saved self-learned template slot=%u size=%zu", entry->slot, len);
+}
+
+static void
+learned_template_discard (El721GalleryEntry *entry)
+{
+  g_autofree gchar *path = NULL;
+
+  if (!entry || !entry->cache_key)
+    return;
+  path = learned_template_path (entry->cache_key);
+  if (path)
+    g_unlink (path);
+  if (entry->original_opaque)
+    {
+      g_clear_pointer (&entry->opaque, g_bytes_unref);
+      entry->opaque = g_bytes_ref (entry->original_opaque);
+    }
+}
+
 static gboolean
 build_gallery (FpiDeviceEl721 *self, GError **error)
 {
@@ -523,6 +605,8 @@ build_gallery (FpiDeviceEl721 *self, GError **error)
       /* Validate every entry before any secure import or optical activation. */
       if (!el721_gallery_add (&self->gallery, data, error))
         return FALSE;
+      learned_template_load (g_ptr_array_index (self->gallery.entries,
+                                                self->gallery.entries->len - 1));
     }
   if (!prints->len)
     {
@@ -921,6 +1005,7 @@ handle_identify_do (FpiDeviceEl721 *self, GError **error)
   else if (reply.opcode == 0)
     {
       guint32 template_id = reply.template_id;
+      g_autoptr(GBytes) learned = g_steal_pointer (&reply.data);
       el721_reply_clear (&reply);
       if (!el721_gallery_matches_current (&self->gallery, template_id))
         {
@@ -928,6 +1013,8 @@ handle_identify_do (FpiDeviceEl721 *self, GError **error)
                                "EL721 match returned a slot outside the loaded identity");
           return FALSE;
         }
+      if (learned)
+        learned_template_save (el721_gallery_current (&self->gallery), learned);
       finish_identify (self, template_id);
       return TRUE;
     }
@@ -1216,7 +1303,7 @@ el721_enroll (FpDevice *device)
 static gboolean
 initialize_identify (FpiDeviceEl721 *self, GError **error)
 {
-  const El721GalleryEntry *entry = el721_gallery_current (&self->gallery);
+  El721GalleryEntry *entry = el721_gallery_current (&self->gallery);
   const guint8 *bytes;
   gsize size;
   El721Reply reply = { 0 };
@@ -1234,6 +1321,19 @@ initialize_identify (FpiDeviceEl721 *self, GError **error)
                                  bytes, size, NULL, 0,
                                  &reply, error))
     goto out;
+  if (reply.result && entry->original_opaque && entry->opaque != entry->original_opaque)
+    {
+      g_warning ("EL721 IdentifyInit rejected learned template (result=%u); falling back to original",
+                 reply.result);
+      el721_reply_clear (&reply);
+      learned_template_discard (entry);
+      bytes = g_bytes_get_data (entry->opaque, &size);
+      if (!el721_qtee_identify_init (self->qtee,
+                                     (const guint8 *) entry->identity, strlen (entry->identity),
+                                     bytes, size, NULL, 0,
+                                     &reply, error))
+        goto out;
+    }
   if (reply.result)
     {
       g_set_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL,

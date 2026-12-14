@@ -11,6 +11,8 @@ typedef struct
   gchar *identity;
   guint32 slot;
   GBytes *opaque;
+  GBytes *original_opaque;
+  gchar *cache_key;
 } El721GalleryEntry;
 
 typedef struct
@@ -25,6 +27,8 @@ el721_gallery_entry_free (gpointer data)
   El721GalleryEntry *entry = data;
   g_free (entry->identity);
   g_clear_pointer (&entry->opaque, g_bytes_unref);
+  g_clear_pointer (&entry->original_opaque, g_bytes_unref);
+  g_free (entry->cache_key);
   g_free (entry);
 }
 
@@ -45,6 +49,16 @@ el721_gallery_add (El721Gallery *gallery, GVariant *data, GError **error)
       el721_gallery_entry_free (entry);
       return FALSE;
     }
+  {
+    g_autoptr(GChecksum) ck = g_checksum_new (G_CHECKSUM_SHA256);
+    gsize raw_len = 0;
+    const guint8 *raw = g_bytes_get_data (entry->opaque, &raw_len);
+    g_checksum_update (ck, (const guchar *) entry->identity, strlen (entry->identity));
+    g_checksum_update (ck, (const guchar *) &entry->slot, sizeof (entry->slot));
+    g_checksum_update (ck, raw, raw_len);
+    entry->cache_key = g_strdup (g_checksum_get_string (ck));
+    entry->original_opaque = g_bytes_ref (entry->opaque);
+  }
   if (!gallery->entries)
     gallery->entries = g_ptr_array_new_with_free_func (el721_gallery_entry_free);
   g_ptr_array_add (gallery->entries, entry);
