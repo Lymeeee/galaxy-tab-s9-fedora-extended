@@ -12,6 +12,40 @@ Subject: [PATCH] backends: add sysfs-HBM EDR (HDR) support with CIE L*
  src/backends/native/meta-output-kms.c         | 81 +++++++++++++++++++
  5 files changed, 178 insertions(+), 9 deletions(-)
 
+diff --git a/clutter/clutter/clutter-color-state-params.c b/clutter/clutter/clutter-color-state-params.c
+--- a/clutter/clutter/clutter-color-state-params.c
++++ b/clutter/clutter/clutter-color-state-params.c
+@@ -545,7 +545,7 @@ luminances_equal (const ClutterLuminance *lum,
+          luminance_value_approx_equal (lum->max, other_lum->max, 0.1f) &&
+          luminance_value_approx_equal (lum->mastering_max,
+                                        other_lum->mastering_max, 0.1f) &&
+-         luminance_value_approx_equal (lum->ref, other_lum->ref, 0.1f);
++         luminance_value_approx_equal (lum->ref, other_lum->ref, 0.001f);
+ }
+ 
+ static guint
+@@ -591,6 +591,9 @@ needs_lum_mapping (const ClutterLuminance *lum,
+   if (needs_tone_mapping (lum, target_lum))
+     return FALSE;
+ 
++  if (lum->max > lum->ref && target_lum->max > target_lum->ref)
++    return !G_APPROX_VALUE (lum->max, target_lum->max, 0.1f);
++
+   return !G_APPROX_VALUE (target_lum->ref * lum->max,
+                           lum->ref * target_lum->max,
+                           0.1f);
+@@ -1185,6 +1188,11 @@ static float
+ get_lum_mapping (const ClutterLuminance *lum,
+                        const ClutterLuminance *target_lum)
+ {
++  /* Preserve absolute HDR luminance (0..target_lum->max) independent of the
++   * SDR reference-white brightness slider. */
++  if (lum->max > lum->ref && target_lum->max > target_lum->ref)
++    return lum->max / target_lum->max;
++
+   /* this is a very basic, non-contrast preserving way of matching the reference
+    * luminance level */
+   return (target_lum->ref / lum->ref) * (lum->max / target_lum->max);
 diff --git a/src/backends/meta-backlight-ref-white.c b/src/backends/meta-backlight-ref-white.c
 index 209ca66..6b9b67e 100644
 --- a/src/backends/meta-backlight-ref-white.c
@@ -30,7 +64,7 @@ index 209ca66..6b9b67e 100644
 +
 +#define GTS9_EDR_SLIDER_MIN 0
 +#define GTS9_EDR_SLIDER_MAX 1000
-+#define GTS9_EDR_SDR_MIN_NITS 10.0f
++#define GTS9_EDR_SDR_MIN_NITS 2.0f
 +#define GTS9_EDR_SDR_MAX_NITS 420.0f
 +#define GTS9_EDR_REF_WHITE_NITS 200.0f
  
