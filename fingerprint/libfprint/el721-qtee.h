@@ -115,6 +115,8 @@ gboolean    el721_qtee_identify_do   (El721Qtee   *session,
 gboolean    el721_qtee_identify_final (El721Qtee  *session,
                                       El721Reply  *reply,
                                       GError     **error);
+GBytes     *el721_qtee_late_template_update (El721Qtee *session,
+                                             GError   **error);
 gboolean    el721_qtee_cancel        (El721Qtee   *session,
                                      El721Reply   *reply,
                                      GError      **error);
