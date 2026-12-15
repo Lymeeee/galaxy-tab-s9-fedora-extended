@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.147
+Version:        0.17.148
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -397,6 +397,11 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Tue Dec 15 2026 Lymeeee <mr_xunyu@163.com> - 0.17.148-1
+- Hold the FOD dim veil for 35 ms (2 TE frames) after fod_mode clears and ease
+  it out over 180 ms in fingerprintOverlay.js so the desktop does not flash
+  bright while the ANA38407 DDIC latches and ramps down from 900 nit HBM.
+
 * Fri Dec 11 2026 Lymeeee <mr_xunyu@163.com> - 0.17.145-1
 - Disable glibc 2.43+ AArch64 default 2 MiB THP malloc arenas via
   GLIBC_TUNABLES=glibc.malloc.hugetlb=0 (systemd system/user DefaultEnvironment,
