@@ -919,6 +919,7 @@ handle_identify_do (FpiDeviceEl721 *self, GError **error)
   guint8 touch_flags = 2;
   gint32 temperature;
   gboolean terminal = FALSE;
+  g_autoptr(GBytes) learned = NULL;
   g_autoptr(GString) steps = g_string_new ("4");
   for (guint step = 0; step < EL721_CAPTURE_STEPS_MAX; step++)
     {
@@ -956,10 +957,25 @@ handle_identify_do (FpiDeviceEl721 *self, GError **error)
                            "EL721 identify capture did not terminate");
       goto fail;
     }
+  if (reply.result == 0 && reply.opcode == 0)
+    {
+      learned = g_steal_pointer (&reply.data);
+      if (!learned)
+        {
+          /* Optical UDFPS (sensor_type 8/9) defers self-learning out of
+           * IdentifyDo; stock HAL fetches the updated template via control
+           * op 89 (BAUTH_OP_CODE_LATE_TEMPLATE_UPDATE) before IdentifyFinal. */
+          g_autoptr(GError) ltu_err = NULL;
+          learned = el721_qtee_late_template_update (self->qtee, &ltu_err);
+          if (ltu_err)
+            g_warning ("EL721 late template update failed: %s", ltu_err->message);
+        }
+    }
   if (!el721_qtee_identify_final (self->qtee, &final, error))
     goto fail;
-  g_message ("EL721 verify result=%u final=%u matched_slot=%u score=%u steps=%s candidate=%u/%u",
-             reply.result, final.result, reply.template_id, reply.quality, steps->str,
+  g_message ("EL721 verify result=%u final=%u matched_slot=%u score=%u learned=%zu steps=%s candidate=%u/%u",
+             reply.result, final.result, reply.template_id, reply.quality,
+             learned ? g_bytes_get_size (learned) : 0, steps->str,
              self->gallery.current + 1, self->gallery.entries->len);
   if (final.result)
     {
@@ -1005,7 +1021,6 @@ handle_identify_do (FpiDeviceEl721 *self, GError **error)
   else if (reply.opcode == 0)
     {
       guint32 template_id = reply.template_id;
-      g_autoptr(GBytes) learned = g_steal_pointer (&reply.data);
       el721_reply_clear (&reply);
       if (!el721_gallery_matches_current (&self->gallery, template_id))
         {

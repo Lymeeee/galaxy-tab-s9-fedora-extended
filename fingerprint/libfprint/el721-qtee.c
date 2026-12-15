@@ -97,6 +97,8 @@
  * the matcher configuration.  Operation 90 only stores the table index, so
  * EnrollInit subsequently answers 29 because the matcher is still absent. */
 #define CONTROL_SELECT_MODEL 88U
+#define CONTROL_LATE_TEMPLATE_UPDATE 89U
+#define LATE_TEMPLATE_UPDATE_MAX 0x226000U
 #define EL721_MODEL "X916"
 #define EL721_MODEL_FIELD 10U
 #define EL721_BDS_MAX (4U * 1024U * 1024U)
@@ -2899,6 +2901,22 @@ gboolean
 el721_qtee_identify_final (El721Qtee *session, El721Reply *reply, GError **error)
 {
   return final_command (session, CMD_IDENTIFY_FINAL, reply, error);
+}
+
+GBytes *
+el721_qtee_late_template_update (El721Qtee *session, GError **error)
+{
+  g_autofree guint8 *buf = g_malloc0 (LATE_TEMPLATE_UPDATE_MAX);
+  gsize returned_size = 0;
+
+  if (!el721_qtee_control_full (session, CONTROL_LATE_TEMPLATE_UPDATE, 0,
+                                NULL, 0, NULL, 0,
+                                buf, LATE_TEMPLATE_UPDATE_MAX, &returned_size,
+                                TRUE, error))
+    return NULL;
+  if (returned_size == 0)
+    return NULL;
+  return g_bytes_new (buf, returned_size);
 }
 
 gboolean
