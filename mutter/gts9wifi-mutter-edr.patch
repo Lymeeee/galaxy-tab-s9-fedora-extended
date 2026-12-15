@@ -256,12 +256,13 @@ diff --git a/src/backends/native/meta-output-kms.c b/src/backends/native/meta-ou
  #include "backends/meta-color-device.h"
  #include "backends/meta-color-manager.h"
  #include "backends/meta-crtc.h"
-@@ -46,11 +48,21 @@
+@@ -46,11 +48,23 @@
  #define SYNC_TOLERANCE_HZ 0.001f
  #define REFRESH_MATCH_TOLERANCE_HZ 0.5f
  
 +#define GTS9_HBM_NITS_PATH "/sys/class/backlight/ae94000.dsi.0/hbm_nits"
 +#define GTS9_HBM_PEAK_NITS 900
++#define GTS9_HBM_ENABLE_DELAY_MS 100
 +#define GTS9_HBM_LEASE_RENEW_S 20
 +
  struct _MetaOutputKms
@@ -272,13 +273,14 @@ diff --git a/src/backends/native/meta-output-kms.c b/src/backends/native/meta-ou
 +
 +  MetaLauncher *launcher;
 +  gulong session_active_handler_id;
++  guint hbm_enable_source_id;
 +  guint hbm_lease_source_id;
 +  gboolean hbm_active;
 +  gboolean hbm_handed_off;
  };
  
  G_DEFINE_TYPE (MetaOutputKms, meta_output_kms, META_TYPE_OUTPUT_NATIVE)
-@@ -394,6 +406,107 @@
+@@ -394,6 +408,139 @@
    return (MetaConnectorType) drm_connector_type;
  }
  
@@ -322,6 +324,26 @@ diff --git a/src/backends/native/meta-output-kms.c b/src/backends/native/meta-ou
 +  return G_SOURCE_CONTINUE;
 +}
 +
++static gboolean
++gts9_hbm_enable_cb (gpointer user_data)
++{
++  MetaOutputKms *output_kms = META_OUTPUT_KMS (user_data);
++
++  output_kms->hbm_enable_source_id = 0;
++
++  if (!output_kms->hbm_active ||
++      !meta_output_kms_is_session_active (output_kms))
++    return G_SOURCE_REMOVE;
++
++  gts9_write_hbm_nits (GTS9_HBM_PEAK_NITS);
++  if (!output_kms->hbm_lease_source_id)
++    output_kms->hbm_lease_source_id =
++      g_timeout_add_seconds (GTS9_HBM_LEASE_RENEW_S,
++                             gts9_hbm_lease_renew_cb, output_kms);
++
++  return G_SOURCE_REMOVE;
++}
++
 +static void
 +on_session_active_changed (MetaLauncher  *launcher,
 +                           GParamSpec    *pspec,
@@ -332,6 +354,7 @@ diff --git a/src/backends/native/meta-output-kms.c b/src/backends/native/meta-ou
 +
 +  if (meta_launcher_is_session_active (launcher))
 +    {
++      g_clear_handle_id (&output_kms->hbm_enable_source_id, g_source_remove);
 +      gts9_write_hbm_nits (GTS9_HBM_PEAK_NITS);
 +      if (!output_kms->hbm_lease_source_id)
 +        output_kms->hbm_lease_source_id =
@@ -340,6 +363,7 @@ diff --git a/src/backends/native/meta-output-kms.c b/src/backends/native/meta-ou
 +    }
 +  else
 +    {
++      g_clear_handle_id (&output_kms->hbm_enable_source_id, g_source_remove);
 +      g_clear_handle_id (&output_kms->hbm_lease_source_id, g_source_remove);
 +      gts9_write_hbm_nits (0);
 +    }
@@ -371,22 +395,32 @@ diff --git a/src/backends/native/meta-output-kms.c b/src/backends/native/meta-ou
 +{
 +  meta_output_kms_ensure_launcher (output_kms, backend);
 +  output_kms->hbm_active = enable;
++  g_clear_handle_id (&output_kms->hbm_enable_source_id, g_source_remove);
 +  g_clear_handle_id (&output_kms->hbm_lease_source_id, g_source_remove);
 +
 +  if (!meta_output_kms_is_session_active (output_kms))
 +    return;
 +
-+  gts9_write_hbm_nits (enable ? GTS9_HBM_PEAK_NITS : 0);
 +  if (enable)
-+    output_kms->hbm_lease_source_id =
-+      g_timeout_add_seconds (GTS9_HBM_LEASE_RENEW_S,
-+                             gts9_hbm_lease_renew_cb, output_kms);
++    {
++      /* Defer raising the OLED DDIC to 900 nit HBM until Mutter has switched
++       * the output color state, restored the user's SDR reference-white level,
++       * and scanned out the attenuated EDR frame; otherwise the previous
++       * un-attenuated SDR frame flashes briefly at 900 nit. */
++      output_kms->hbm_enable_source_id =
++        g_timeout_add (GTS9_HBM_ENABLE_DELAY_MS,
++                       gts9_hbm_enable_cb, output_kms);
++    }
++  else
++    {
++      gts9_write_hbm_nits (0);
++    }
 +}
 +
  static MetaBacklight *
  meta_output_kms_create_backlight (MetaOutput  *output,
                                    GError     **error)
-@@ -428,11 +541,17 @@
+@@ -428,11 +575,17 @@
     */
    if (color_mode == META_COLOR_MODE_BT2100)
      {
@@ -404,7 +438,7 @@ diff --git a/src/backends/native/meta-output-kms.c b/src/backends/native/meta-ou
    meta_color_device_set_reference_luminance_factor (color_device,
                                                      orig_ref_white);
  
-@@ -592,6 +711,17 @@
+@@ -592,6 +745,17 @@
          }
      }
  
@@ -422,7 +456,7 @@ diff --git a/src/backends/native/meta-output-kms.c b/src/backends/native/meta-ou
    output_info->supports_privacy_screen =
      (connector_state->privacy_screen_state != META_PRIVACY_SCREEN_UNAVAILABLE);
  
-@@ -605,6 +735,14 @@
+@@ -605,6 +769,15 @@
    output_kms = META_OUTPUT_KMS (output);
    output_kms->kms_connector = kms_connector;
  
@@ -431,13 +465,14 @@ diff --git a/src/backends/native/meta-output-kms.c b/src/backends/native/meta-ou
 +      MetaOutputKms *old_output_kms = META_OUTPUT_KMS (old_output);
 +
 +      old_output_kms->hbm_handed_off = TRUE;
++      g_clear_handle_id (&old_output_kms->hbm_enable_source_id, g_source_remove);
 +      g_clear_handle_id (&old_output_kms->hbm_lease_source_id, g_source_remove);
 +    }
 +
    if (connector_state->current_crtc_id)
      {
        for (l = meta_gpu_get_crtcs (gpu); l; l = l->next)
-@@ -667,11 +805,34 @@
+@@ -667,11 +840,35 @@
  }
  
  static void
@@ -445,6 +480,7 @@ diff --git a/src/backends/native/meta-output-kms.c b/src/backends/native/meta-ou
 +{
 +  MetaOutputKms *output_kms = META_OUTPUT_KMS (object);
 +
++  g_clear_handle_id (&output_kms->hbm_enable_source_id, g_source_remove);
 +  g_clear_handle_id (&output_kms->hbm_lease_source_id, g_source_remove);
 +  g_clear_signal_handler (&output_kms->session_active_handler_id,
 +                          output_kms->launcher);

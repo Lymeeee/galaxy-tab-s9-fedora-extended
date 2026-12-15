@@ -48,6 +48,8 @@ const DIM_ALPHA_HDR = 0;
 const TICK_IDLE_MS = 50;
 const TICK_ACTIVE_MS = 16;
 const HBM_EXIT_MAX_WAIT_MS = 120;
+const HBM_EXIT_SETTLE_MS = 35;
+const HBM_EXIT_FADE_MS = 180;
 // GNOME 50 removed the X11-only input-region chrome option; non-reactive
 // actors stay input-transparent without it.
 function topChromeOptions(trackFullscreen) {
@@ -191,6 +193,7 @@ export class FingerprintOverlay {
         this._uiReadyPaintId = 0;
         this._dimActive = false;
         this._dimOutTimerId = 0;
+        this._dimFadeGen = 0;
         this._dismissed = false;
         this._lightToken = 0;
         this._presentedToken = 0;
@@ -633,23 +636,57 @@ export class FingerprintOverlay {
             GLib.source_remove(this._dimOutTimerId);
             this._dimOutTimerId = 0;
         }
+        this._dimFadeGen++;
+        this._dimLayer?.remove_all_transitions();
     }
 
     _hideDimNow() {
         this._cancelDimOut();
-        if (this._dimLayer) {
-            this._dimLayer.remove_all_transitions();
+        if (this._dimLayer)
             this._dimLayer.opacity = 0;
-        }
         this._dimActive = false;
         if (!this._active || this._dismissed)
             this._container?.hide();
     }
 
-    _hideWhenHbmClears() {
-        if (!this._dimLayer || !this._dimActive ||
-            readInt(`${BACKLIGHT_DIR}/fod_mode`, 0) === 0) {
+    _fadeOutDim() {
+        this._cancelDimOut();
+        if (!this._dimLayer || !this._dimActive || this._dimLayer.opacity === 0) {
             this._hideDimNow();
+            return;
+        }
+        const gen = this._dimFadeGen;
+        // Wait for the DDIC to latch DCS 0x53 0x28 + 0x51 (~2 TE frames), then
+        // fade the veil out in step with the panel's hardware dimming ramp so
+        // the desktop never flashes at 900 nit HBM.
+        this._dimOutTimerId = GLib.timeout_add(
+            GLib.PRIORITY_DEFAULT, HBM_EXIT_SETTLE_MS, () => {
+                this._dimOutTimerId = 0;
+                if (gen !== this._dimFadeGen || !this._dimLayer)
+                    return GLib.SOURCE_REMOVE;
+                this._dimLayer.ease({
+                    opacity: 0,
+                    duration: HBM_EXIT_FADE_MS,
+                    mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+                    onComplete: () => {
+                        if (gen !== this._dimFadeGen)
+                            return;
+                        this._dimActive = false;
+                        if (!this._active || this._dismissed)
+                            this._container?.hide();
+                    },
+                });
+                return GLib.SOURCE_REMOVE;
+            });
+    }
+
+    _hideWhenHbmClears() {
+        if (!this._dimLayer || !this._dimActive) {
+            this._hideDimNow();
+            return;
+        }
+        if (readInt(`${BACKLIGHT_DIR}/fod_mode`, 0) === 0) {
+            this._fadeOutDim();
             return;
         }
         this._cancelDimOut();
@@ -659,7 +696,7 @@ export class FingerprintOverlay {
             if (readInt(`${BACKLIGHT_DIR}/fod_mode`, 0) === 0 ||
                 waitedMs >= HBM_EXIT_MAX_WAIT_MS) {
                 this._dimOutTimerId = 0;
-                this._hideDimNow();
+                this._fadeOutDim();
                 return GLib.SOURCE_REMOVE;
             }
             return GLib.SOURCE_CONTINUE;
