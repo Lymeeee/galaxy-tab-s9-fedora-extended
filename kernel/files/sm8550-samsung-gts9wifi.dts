@@ -2198,27 +2198,6 @@
 };
 
 /*
- * Samsung Pogo Pin Keyboard Cover (EF-DX710 / STM32 on QUPv3 SE15 / i2c15)
- */
-&i2c15 {
-    clock-frequency = <100000>;
-    status = "okay";
-
-    pogo_keyboard: keyboard@2a {
-        compatible = "samsung,gts9u-stm32-pogo";
-        reg = <0x2a>;
-        vddo-supply = <&pogo_vddo>;
-        boot-gpios = <&tlmm 12 GPIO_ACTIVE_HIGH>;
-        reset-gpios = <&tlmm 13 GPIO_ACTIVE_LOW>;
-        connected-gpios = <&tlmm 62 GPIO_ACTIVE_HIGH>;
-        data-ready-gpios = <&tlmm 75 GPIO_ACTIVE_LOW>;
-        pinctrl-names = "default";
-        pinctrl-0 = <&pogo_control>, <&pogo_irqs>;
-        wakeup-source;
-    };
-};
-
-/*
  * Nudge the three Cortex-A510 little cores (cpu0-2) up slightly from 326 to
  * 370 DMIPS/MHz (cpu_capacity ~221 vs 195, fits_capacity ~177 vs 156) so
  * light-to-moderate tasks stay on the little cluster instead of spilling onto
@@ -2251,4 +2230,25 @@
 
 &cpu6 {
 	capacity-dmips-mhz = <650>;
+};
+
+/*
+ * Samsung Pogo Pin Keyboard Cover (EF-DX710 / STM32 on QUPv3 SE15 / i2c15)
+ */
+&i2c15 {
+    clock-frequency = <100000>;
+    status = "okay";
+
+    pogo_keyboard: keyboard@2a {
+        compatible = "samsung,gts9u-stm32-pogo";
+        reg = <0x2a>;
+        vddo-supply = <&pogo_vddo>;
+        boot-gpios = <&tlmm 12 GPIO_ACTIVE_HIGH>;
+        reset-gpios = <&tlmm 13 GPIO_ACTIVE_LOW>;
+        connected-gpios = <&tlmm 62 GPIO_ACTIVE_HIGH>;
+        data-ready-gpios = <&tlmm 75 GPIO_ACTIVE_LOW>;
+        pinctrl-names = "default";
+        pinctrl-0 = <&pogo_control>, <&pogo_irqs>;
+        wakeup-source;
+    };
 };
