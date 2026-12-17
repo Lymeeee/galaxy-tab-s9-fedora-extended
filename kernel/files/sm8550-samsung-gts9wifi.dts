@@ -2217,3 +2217,20 @@
         wakeup-source;
     };
 };
+
+/*
+ * Prefer the two Cortex-A715 mid cores (cpu3-4, 693 DMIPS/MHz) over the two
+ * Cortex-A710 mid cores (cpu5-6) within the shared policy3 clock domain.
+ * Upstream sm8550.dtsi sets capacity-dmips-mhz = 693 on all four, so EAS
+ * treats them as identical; lowering A710 by ~6% (650 -> cpu_capacity ~542
+ * vs 578) makes find_energy_efficient_cpu() pick cpu3-4 first via
+ * max_spare_cap_cpu while keeping cpu5-6 online for 3-4 thread bursts
+ * instead of spilling onto the power-hungry Cortex-X3 (cpu7).
+ */
+&cpu5 {
+	capacity-dmips-mhz = <650>;
+};
+
+&cpu6 {
+	capacity-dmips-mhz = <650>;
+};
