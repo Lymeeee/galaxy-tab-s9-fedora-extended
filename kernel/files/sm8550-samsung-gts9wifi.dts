@@ -2219,6 +2219,24 @@
 };
 
 /*
+ * Nudge the three Cortex-A510 little cores (cpu0-2) up slightly from 326 to
+ * 370 DMIPS/MHz (cpu_capacity ~221 vs 195, fits_capacity ~177 vs 156) so
+ * light-to-moderate tasks stay on the little cluster instead of spilling onto
+ * policy3, without pushing heavy 120 Hz UI threads onto A510.
+ */
+&cpu0 {
+	capacity-dmips-mhz = <370>;
+};
+
+&cpu1 {
+	capacity-dmips-mhz = <370>;
+};
+
+&cpu2 {
+	capacity-dmips-mhz = <370>;
+};
+
+/*
  * Prefer the two Cortex-A715 mid cores (cpu3-4, 693 DMIPS/MHz) over the two
  * Cortex-A710 mid cores (cpu5-6) within the shared policy3 clock domain.
  * Upstream sm8550.dtsi sets capacity-dmips-mhz = 693 on all four, so EAS

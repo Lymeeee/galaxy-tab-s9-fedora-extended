@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.148
+Version:        0.17.149
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -312,6 +312,10 @@ fi
 %{_unitdir}/alsa-restore.service.d/90-gts9wifi-speaker-routing.conf
 %{_userunitdir}/gts9wifi-power-key.service
 %{_userunitdir}/gts9wifi-charge-mode.service
+%dir %{_userunitdir}/background.slice.d
+%{_userunitdir}/background.slice.d/90-gts9wifi-efficiency.conf
+%dir %{_unitdir}/system.slice.d
+%{_unitdir}/system.slice.d/90-gts9wifi-efficiency.conf
 %{_udevrulesdir}/72-gts9wifi-power-key.rules
 %{_bindir}/gts9wifi-power
 %{_unitdir}/gts9wifi-fast-charge-default.service
@@ -397,6 +401,11 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Thu Dec 17 2026 Lymeeee <mr_xunyu@163.com> - 0.17.149-1
+- Confine system.slice to CPUs 0-4 (A510 + A715) and user background.slice
+  to CPUs 0-2 (A510) via systemd slice drop-ins so background daemons and
+  indexers stay off A710 (cpu5-6) and X3 (cpu7).
+
 * Tue Dec 15 2026 Lymeeee <mr_xunyu@163.com> - 0.17.148-1
 - Hold the FOD dim veil for 35 ms (2 TE frames) after fod_mode clears and ease
   it out over 180 ms in fingerprintOverlay.js so the desktop does not flash
