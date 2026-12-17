@@ -107,7 +107,7 @@
 #define SM5440_PPS_FINE_STEP_MA		50
 #define SM5440_IBUS_MARGIN_MA		300
 #define SM5440_PPS_V_STEP_MV		20
-#define SM5440_PPS_RAMP_MAX_STEP_MV	120
+#define SM5440_PPS_RAMP_MAX_STEP_MV	360
 #define SM5440_PPS_DROP_MAX_STEP_MV	80
 #define SM5440_REFRESH_MS		4000
 #define SM5440_IBUS_DEADBAND_MA		100
@@ -160,15 +160,16 @@ MODULE_PARM_DESC(live_pps_refresh,
 #define SM5440_SIOP_HYST_MA		100
 #define SM5440_R_TTL_MILLIOHM		320
 #define SM5440_R_INIT_MILLIOHM		240
+#define SM5440_R_MIN_MILLIOHM		100
+#define SM5440_R_MAX_MILLIOHM		1500
+#define SM5440_PUMP_PATH_MILLIOHM	150
 #define SM5440_EXTRA_HEADROOM_MV	200
 /*
- * The vendor's own ceiling: its dc_vbus_ovp_th is 11 V and the direct-charge
- * loop never asks for more than dc_vbus_ovp_th - 500.  The operating point needs
- * that room -- at the board's 3 A the cable and connector drop alone is
- * 3 A x 320 mOhm = 960 mV on top of twice the cell voltage -- so clamping lower
- * would starve the pump exactly where the current matters.
+ * The vendor's own ceiling: its dc_vbus_ovp_th is 11 V.  Allow up to 10.7 V
+ * (300 mV margin below hardware VBUS_OVP) so high-resistance long cables can
+ * pull extra IR-drop compensation safely without tripping OVP on sudden load-off.
  */
-#define SM5440_MAX_PPS_MV		10500
+#define SM5440_MAX_PPS_MV		10700
 
 /*
  * Direct charging is opt-in.
@@ -203,6 +204,7 @@ struct sm5440_direct {
 	int target_mv;
 	int target_ma;
 	int pps_cap_ma;
+	int r_cable_mohm;
 	int cur_freq_khz;
 	int thermal_level;
 	int last_vbus_mv;
@@ -337,16 +339,40 @@ static int sm5440_psy_retry(struct sm5440_direct *sm,
 	return ret;
 }
 
+static int sm5440_cable_mohm(const struct sm5440_direct *sm)
+{
+	return sm->r_cable_mohm ?: SM5440_R_INIT_MILLIOHM;
+}
+
+static void sm5440_update_cable_resistance(struct sm5440_direct *sm,
+					   int vbus_mv, int ibus_ma)
+{
+	int drop_mv, sample_mohm;
+
+	if (ibus_ma < 800 || vbus_mv <= 0 || sm->target_mv <= vbus_mv)
+		return;
+
+	drop_mv = sm->target_mv - vbus_mv;
+	sample_mohm = clamp((drop_mv * 1000) / ibus_ma,
+			    SM5440_R_MIN_MILLIOHM, SM5440_R_MAX_MILLIOHM);
+	if (!sm->r_cable_mohm)
+		sm->r_cable_mohm = sample_mohm;
+	else
+		sm->r_cable_mohm = (sm->r_cable_mohm * 3 + sample_mohm) / 4;
+}
+
 /*
  * The pump halves the bus, so the operating point has to carry twice the cell
  * voltage plus the drop across the cable and connector plus a small margin.
- * Start from a slightly conservative cable-drop estimate (R_INIT) so low-
- * resistance 5 A cables do not overshoot at startup; the 1 s closed-loop ramp
- * climbs to the exact operating point within 2-3 seconds.
+ * Start from a slightly conservative cable-drop estimate (R_INIT) on a fresh
+ * attach, and reuse the learned cable resistance on subsequent restarts so
+ * high-resistance long cables immediately get proper IR compensation.
  */
-static int sm5440_pps_target_mv(int ma, int vbat_uv)
+static int sm5440_pps_target_mv(const struct sm5440_direct *sm, int ma,
+				int vbat_uv)
 {
-	int headroom = DIV_ROUND_UP(ma * SM5440_R_INIT_MILLIOHM, 1000) +
+	int r_mohm = sm5440_cable_mohm(sm);
+	int headroom = DIV_ROUND_UP(ma * r_mohm, 1000) +
 		       SM5440_EXTRA_HEADROOM_MV;
 	int mv = DIV_ROUND_UP((vbat_uv / 1000) * 2 + headroom,
 			      SM5440_PPS_V_STEP_MV) * SM5440_PPS_V_STEP_MV;
@@ -438,7 +464,7 @@ static int sm5440_negotiate_pps(struct sm5440_direct *sm, int vbat_uv,
 	}
 
 	*target_ma = ma;
-	*target_mv = sm5440_pps_target_mv(ma, vbat_uv);
+	*target_mv = sm5440_pps_target_mv(sm, ma, vbat_uv);
 	ret = sm5440_psy_retry(sm, POWER_SUPPLY_PROP_VOLTAGE_NOW,
 			       *target_mv * 1000);
 	if (ret)
@@ -458,13 +484,13 @@ fixed:
 /*
  * Compute the closed-loop PPS VBUS target for live operation.
  *
- * Uses proportional stepping (up to 120 mV/step up, 80 mV/step down) so the
- * pump converges to full current within 2-4 seconds instead of tens of
- * seconds, while smoothly tapering voltage around SM5440_CV_VBAT_MV (4.40 V)
- * during the CV phase.
+ * Uses the learned cable resistance plus pump path resistance for proportional
+ * stepping (up to 360 mV/step up when far from OVP, 80 mV/step down) so even
+ * high-resistance long cables converge quickly, while smoothly tapering voltage
+ * around SM5440_CV_VBAT_MV (4.40 V) during the CV phase.
  */
 static int sm5440_compute_live_target_mv(struct sm5440_direct *sm,
-					 int ibus_ma, int vbat_mv)
+					 int vbus_mv, int ibus_ma, int vbat_mv)
 {
 	int target_mv = sm->target_mv;
 	int floor_mv;
@@ -494,11 +520,14 @@ static int sm5440_compute_live_target_mv(struct sm5440_direct *sm,
 	} else if (vbat_mv < SM5440_CV_VBAT_MV - 10 &&
 		   ibus_ma < sm->target_ma - SM5440_IBUS_DEADBAND_MA) {
 		int err_ma = sm->target_ma - ibus_ma;
-		int step = (err_ma * 220) / 1000;
+		int r_eff = sm5440_cable_mohm(sm) + SM5440_PUMP_PATH_MILLIOHM;
+		int max_step = (vbus_mv > SM5440_MAX_PPS_MV - 200) ?
+			       (SM5440_PPS_V_STEP_MV * 2) :
+			       SM5440_PPS_RAMP_MAX_STEP_MV;
+		int step = (err_ma * r_eff) / 1000;
 
 		step = (step / SM5440_PPS_V_STEP_MV) * SM5440_PPS_V_STEP_MV;
-		step = clamp(step, SM5440_PPS_V_STEP_MV,
-			     SM5440_PPS_RAMP_MAX_STEP_MV);
+		step = clamp(step, SM5440_PPS_V_STEP_MV, max_step);
 		target_mv = min(target_mv + step, SM5440_MAX_PPS_MV);
 	}
 
@@ -529,7 +558,7 @@ static int sm5440_refresh_pps(struct sm5440_direct *sm, int desired_mv,
 		if (battery_uv < 0)
 			return battery_uv;
 
-		target_mv = sm5440_pps_target_mv(sm->target_ma, battery_uv);
+		target_mv = sm5440_pps_target_mv(sm, sm->target_ma, battery_uv);
 	}
 
 	if (curr_dirty) {
@@ -1070,6 +1099,7 @@ static void sm5440_hold_update(struct sm5440_direct *sm)
 			sm->pps_notsupp_fails = 0;
 			sm->cv_completed = false;
 			sm->park_on_refresh = false;
+			sm->r_cable_mohm = 0;
 			sm->last_active = 0;
 			sm->last_pps_jiffies = 0;
 			sm->resume_cc_reset_pending = false;
@@ -1158,6 +1188,7 @@ static void sm5440_work(struct work_struct *work)
 		sm->pps_notsupp_fails = 0;
 		sm->cv_completed = false;
 		sm->park_on_refresh = false;
+		sm->r_cable_mohm = 0;
 		sm->last_active = 0;
 		sm->resume_cc_reset_pending = false;
 	}
@@ -1276,7 +1307,7 @@ static void sm5440_work(struct work_struct *work)
 	    capacity >= 90 || pack_temp >= 450 ||
 	    !(op_mode & SM5440_CNTL5_CHG_ON) ||
 	    !(status3 & SM5440_STATUS3_VBUSPOK) ||
-	    vbus > 10800 || vbat > 4450 || die_temp >= 1100) {
+	    vbus > 10850 || vbat > 4450 || die_temp >= 1100) {
 		dev_warn(sm->dev,
 			 "stopping direct charge: cap=%d temp=%d mode=%#x "
 			 "st3=%#x vbus=%d ibus=%d vbat=%d die=%d\n",
@@ -1311,6 +1342,7 @@ static void sm5440_work(struct work_struct *work)
 
 	/* Step switching frequency dynamically with measured bus current. */
 	sm5440_update_freq(sm, ibus);
+	sm5440_update_cable_resistance(sm, vbus, ibus);
 
 	/*
 	 * Thermal step-down inside the 2:1 pump keeps conversion efficiency
@@ -1332,8 +1364,8 @@ static void sm5440_work(struct work_struct *work)
 		}
 
 		if (!park)
-			desired_mv = sm5440_compute_live_target_mv(sm, ibus,
-								   vbat);
+			desired_mv = sm5440_compute_live_target_mv(sm, vbus,
+								   ibus, vbat);
 
 		if (need_keepalive || curr_dirty ||
 		    (!park && abs(desired_mv - sm->target_mv) >=
