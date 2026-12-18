@@ -23,18 +23,19 @@ for the gnome-gts9wifi settings page, which only handles switches.
 ---
 --- a/drivers/power/supply/sm5714_battery.c	2026-10-19 00:31:51.974056895 +0300
 +++ b/drivers/power/supply/sm5714_battery.c	2026-10-19 00:31:51.975112028 +0300
-@@ -91,6 +91,10 @@
+@@ -91,8 +91,11 @@
  #define SM5714_FG_SRAM_CURRENT_AVG	0x09
  
  #define SM5714_POLL_INTERVAL_MS		1000
-+
+ #define SM5714_IDLE_POLL_INTERVAL_MS	5000
 +/* The charge limit toggle: stop at 80 %, resume below 75 %. */
 +#define SM5714_LIMIT_END_DEFAULT	80
 +#define SM5714_LIMIT_START_DEFAULT	75
  #define SM5714_CAPACITY_POLL_DIVIDER	10
+ #define SM5714_IDLE_CAPACITY_POLL_DIVIDER 2
  
  enum sm5714_charge_thermal_state {
-@@ -133,14 +137,31 @@
+@@ -135,20 +139,37 @@
  	 * attribute.
  	 */
  	bool fast_charge;
@@ -49,6 +50,12 @@ for the gnome-gts9wifi settings page, which only handles switches.
 +	unsigned int start_threshold;
 +	bool inhibit_charge;
 +	bool limit_hold;
+ 	/*
+ 	 * Userspace (gts9wifi-settings) sets this while the settings window is
+ 	 * open so discharging battery telemetry updates at 1 Hz instead of the
+ 	 * 5 s idle interval.
+ 	 */
+ 	bool fast_poll;
  };
  
 +static bool sm5714_charge_paused(struct sm5714_battery *sm)
@@ -242,9 +249,10 @@ for the gnome-gts9wifi settings page, which only handles switches.
  		cntl1 = i2c_smbus_read_byte_data(sm->chg, SM5714_CHG_REG_CNTL1);
  		if (cntl1 >= 0 && !(cntl1 & SM5714_CHG_CNTL1_ENQ4FET) &&
  		    !sm5714_configure_charging(sm))
-@@ -1162,8 +1299,72 @@
+@@ -1262,10 +1262,74 @@
+ 	return count;
  }
- static DEVICE_ATTR_RW(fast_charge);
+ static DEVICE_ATTR_RW(fast_poll);
  
 +/*
 + * 0/1 switches for the gnome-gts9wifi settings page (gts9wifi-device-control
@@ -312,6 +320,7 @@ for the gnome-gts9wifi settings page, which only handles switches.
  	&dev_attr_fast_charge.attr,
 +	&dev_attr_charge_limit.attr,
 +	&dev_attr_charge_bypass.attr,
+ 	&dev_attr_fast_poll.attr,
  	NULL,
  };
  
