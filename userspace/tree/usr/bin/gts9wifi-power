@@ -160,9 +160,9 @@ apply_profile() { # apply_profile <name>
             set_cpu_schedutil 1000 2000 4000
             set_cpu_min_freqs reset
             set_boost 0
-            set_cpu_max_freqs 2016000 2054400 2342400
+            set_cpu_max_freqs 1555200 2054400 2342400
             set_uclamp 1024 0
-            set_gpu 220000000 550000000 10
+            set_gpu 220000000 475000000 10
             set_wifi on
             set_cpuidle teo
             ;;

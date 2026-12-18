@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.157
+Version:        0.17.158
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -410,6 +410,11 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Fri Dec 18 2026 Lymeeee <mr_xunyu@163.com> - 0.17.158-1
+- gts9wifi-power: in balanced profile, cap policy0 (A510) at 1555.2 MHz
+  to avoid high-voltage efficiency cliff above ~1.6 GHz, and lower GPU
+  max frequency from 550 MHz to 475 MHz.
+
 * Fri Dec 18 2026 Lymeeee <mr_xunyu@163.com> - 0.17.157-1
 - gts9wifi-charge-mode: drop the unconditional 2 s poll; stay idle on
   power_supply uevents and the switch file monitor, and poll only while AC is
