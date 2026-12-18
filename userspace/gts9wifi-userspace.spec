@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.156
+Version:        0.17.157
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -37,6 +37,7 @@ Requires:       plymouth
 Requires:       irqbalance
 Requires:       plymouth-plugin-script
 Requires:       python3-gobject
+Requires:       libgudev
 Requires:       gtk4
 Requires:       libadwaita
 Requires:       libwacom-data
@@ -407,6 +408,11 @@ fi
 %dir %{_prefix}/lib/tuned/profiles/gts9wifi-performance
 %{_prefix}/lib/tuned/profiles/gts9wifi-performance/tuned.conf
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
+
+* Fri Dec 18 2026 Lymeeee <mr_xunyu@163.com> - 0.17.157-1
+- gts9wifi-charge-mode: drop the unconditional 2 s poll; stay idle on
+  power_supply uevents and the switch file monitor, and poll only while AC is
+  online with the switch on.
 
 %changelog
 * Fri Dec 18 2026 Lymeeee <mr_xunyu@163.com> - 0.17.156-1
