@@ -409,12 +409,12 @@ fi
 %{_prefix}/lib/tuned/profiles/gts9wifi-performance/tuned.conf
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
+%changelog
 * Fri Dec 18 2026 Lymeeee <mr_xunyu@163.com> - 0.17.157-1
 - gts9wifi-charge-mode: drop the unconditional 2 s poll; stay idle on
   power_supply uevents and the switch file monitor, and poll only while AC is
   online with the switch on.
 
-%changelog
 * Fri Dec 18 2026 Lymeeee <mr_xunyu@163.com> - 0.17.156-1
 - Replace "disable all logging" in Tab9 Settings with "volatile-only logging"
   (日志不落盘): keep journald in memory (Storage=volatile, RuntimeMaxUse=64M,
