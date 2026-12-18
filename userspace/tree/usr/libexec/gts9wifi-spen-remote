@@ -13,7 +13,7 @@ from pathlib import Path
 import dbus
 import dbus.mainloop.glib
 import dbus.service
-from gi.repository import GLib
+from gi.repository import Gio, GLib
 
 BLUEZ = "org.bluez"
 DEVICE_IFACE = "org.bluez.Device1"
@@ -407,7 +407,12 @@ class Service(dbus.service.Object):
         self.battery_valid = False
         self.next_battery_at = 0.0
         self.virtual_keyboard = None
-        self.button_keys = None
+        self.button_keys = button_mapping()
+        self.button_monitor = None
+        self.dock_fd = None
+        self.dock_watch = None
+        self.tick_source = None
+        self.tick_idle_pending = False
         self.pen_fd = None
         self.pen_watch = None
         self.pen_in_proximity = True
@@ -415,10 +420,15 @@ class Service(dbus.service.Object):
         self.suspending = False
         self.wake_attempted = False
         self.bus.add_signal_receiver(
-            self._gatt_properties,
+            self._dbus_properties,
             signal_name="PropertiesChanged",
             dbus_interface=PROPERTIES_IFACE,
             path_keyword="path",
+        )
+        self.bus.add_signal_receiver(
+            self._interfaces_added,
+            signal_name="InterfacesAdded",
+            dbus_interface=MANAGER_IFACE,
         )
         self.bus.add_signal_receiver(
             self._prepare_for_sleep,
@@ -426,6 +436,8 @@ class Service(dbus.service.Object):
             dbus_interface="org.freedesktop.login1.Manager",
             path="/org/freedesktop/login1",
         )
+        self._init_button_monitor()
+        self.ensure_dock_watch()
 
     def devices(self):
         try:
@@ -802,11 +814,109 @@ class Service(dbus.service.Object):
                 self.pen_in_proximity = value == 1
         return GLib.SOURCE_CONTINUE
 
-    def _gatt_properties(self, interface, changed, _invalidated, path=None):
-        if interface != GATT_IFACE or "Value" not in changed:
+    def _init_button_monitor(self):
+        try:
+            self.button_monitor = Gio.File.new_for_path(
+                str(BUTTON_CONF)
+            ).monitor_file(Gio.FileMonitorFlags.NONE, None)
+            self.button_monitor.connect("changed", self._on_button_conf_changed)
+        except GLib.Error:
+            self.button_monitor = None
+
+    def _on_button_conf_changed(self, _monitor, _file, _other, event_type):
+        if event_type in {
+            Gio.FileMonitorEvent.CHANGED,
+            Gio.FileMonitorEvent.CREATED,
+            Gio.FileMonitorEvent.DELETED,
+            Gio.FileMonitorEvent.CHANGES_DONE_HINT,
+        }:
+            self.button_keys = button_mapping()
+            self._schedule_tick(0)
+
+    def ensure_dock_watch(self):
+        if self.dock_fd is not None:
             return
-        if path == self.ble_chars.get(BUTTON_UUID):
-            self._button_data(bytes(changed["Value"]))
+        for path in glob.glob(DOCK_GLOB):
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+                os.pread(fd, 64, 0)
+            except OSError:
+                continue
+            self.dock_fd = fd
+            self.dock_watch = GLib.io_add_watch(
+                fd, GLib.IO_PRI | GLib.IO_ERR, self._on_dock_event
+            )
+            return
+
+    def _close_dock_watch(self):
+        if self.dock_watch is not None:
+            GLib.source_remove(self.dock_watch)
+            self.dock_watch = None
+        if self.dock_fd is not None:
+            os.close(self.dock_fd)
+            self.dock_fd = None
+
+    def _on_dock_event(self, _source, condition):
+        if condition & (GLib.IO_ERR | GLib.IO_HUP):
+            self._close_dock_watch()
+            self._schedule_tick(2)
+            return GLib.SOURCE_REMOVE
+        try:
+            os.pread(self.dock_fd, 64, 0)
+        except OSError:
+            self._close_dock_watch()
+            self._schedule_tick(2)
+            return GLib.SOURCE_REMOVE
+        self._schedule_tick(0)
+        return GLib.SOURCE_CONTINUE
+
+    def _schedule_tick(self, delay_s):
+        if self.tick_source is not None:
+            GLib.source_remove(self.tick_source)
+            self.tick_source = None
+        if delay_s is None:
+            return
+        if delay_s <= 0:
+            if not self.tick_idle_pending:
+                self.tick_idle_pending = True
+                GLib.idle_add(self._run_idle_tick)
+            return
+        self.tick_source = GLib.timeout_add_seconds(
+            int(delay_s), self._run_timer_tick
+        )
+
+    def _run_idle_tick(self):
+        self.tick_idle_pending = False
+        self.tick_once()
+        return False
+
+    def _run_timer_tick(self):
+        self.tick_source = None
+        self.tick_once()
+        return False
+
+    def _dbus_properties(self, interface, changed, _invalidated, path=None):
+        if interface == GATT_IFACE and "Value" in changed:
+            if path == self.ble_chars.get(BUTTON_UUID):
+                self._button_data(bytes(changed["Value"]))
+            elif path == self.ble_chars.get(BATTERY_UUID) and self.ble_device_path:
+                value = changed["Value"]
+                if value and int(value[0]) <= 100:
+                    self.battery_valid = True
+                    self.battery.update(self.ble_device_path, int(value[0]))
+            return
+        if interface == DEVICE_IFACE and any(
+            k in changed for k in ("Connected", "Paired", "ServicesResolved", "Trusted")
+        ):
+            self._schedule_tick(0)
+
+    def _interfaces_added(self, path, interfaces):
+        if DEVICE_IFACE in interfaces or (
+            GATT_IFACE in interfaces
+            and self.ble_device_path is not None
+            and str(path).startswith(self.ble_device_path + "/")
+        ):
+            self._schedule_tick(0)
 
     def _button_data(self, value):
         if docked():
@@ -849,10 +959,10 @@ class Service(dbus.service.Object):
 
     def tick(self):
         if self.suspending:
-            return True
+            return None
+        self.ensure_dock_watch()
         now = time.monotonic()
         is_docked = docked()
-        self.button_keys = button_mapping()
         self.sync_keyboard()
         if self.button_keys is not None:
             self.ensure_pen_reader()
@@ -871,13 +981,14 @@ class Service(dbus.service.Object):
             paired_path, paired = self.paired_spen()
             if paired_path is not None and paired.get("Connected", False):
                 self.refresh_gatt(paired_path, now)
-                return True
+                return max(5, int(self.next_battery_at - now) + 1)
             if paired_path is not None:
                 self.set_trusted(paired_path)
                 self.battery.update(None, None)
                 self.connect(paired_path)
-                return True
+                return max(2, int(self.last_connect_at - now) + 1)
             self.battery.update(None, None)
+            return None
             return True
 
         if not self.dock_seen:
@@ -894,11 +1005,12 @@ class Service(dbus.service.Object):
                 self.finish_pairing()
             if paired.get("Connected", False):
                 self.refresh_gatt(paired_path, now)
+                return max(5, int(self.next_battery_at - now) + 1)
             else:
                 self.battery.update(None, None)
                 if now >= self.last_connect_at:
                     self.connect(paired_path)
-            return True
+                return max(2, int(self.last_connect_at - now) + 1)
 
         if self.pairing and now >= self.pairing_deadline:
             self.finish_pairing()
@@ -921,14 +1033,20 @@ class Service(dbus.service.Object):
                     break
 
         self.battery.update(None, None)
-        return True
+        if self.pairing:
+            return 2
+        if not self.pairing_attempted and self.next_pair_at > now:
+            return max(1, int(self.next_pair_at - now) + 1)
+        return None
 
     def tick_once(self):
         try:
-            return self.tick()
+            next_delay = self.tick()
         except dbus.DBusException as error:
             print(f"S Pen pairing tick failed: {error}", flush=True)
-            return True
+            next_delay = 5
+        self._schedule_tick(next_delay)
+        return False
 
 
 def main():
@@ -942,7 +1060,6 @@ def main():
             time.sleep(3)
 
     service.tick_once()
-    GLib.timeout_add_seconds(2, service.tick_once)
     GLib.MainLoop().run()
     return 0
 

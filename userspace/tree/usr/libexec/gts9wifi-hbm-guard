@@ -10,7 +10,7 @@ or outdoor HBM cannot overheat the panel or brown out a low battery.
 from pathlib import Path
 import signal
 import sys
-import time
+import threading
 
 BACKLIGHT_DIR = Path("/sys/class/backlight/ae94000.dsi.0")
 HBM_MAX_NITS_PATH = BACKLIGHT_DIR / "hbm_max_nits"
@@ -27,12 +27,11 @@ TEMP_RECOVER_C = 39.0
 BATT_CUTOFF_PCT = 15
 BATT_RECOVER_PCT = 18
 
-_running = True
+_stop_event = threading.Event()
 
 
 def _handle_stop(_signum, _frame):
-    global _running
-    _running = False
+    _stop_event.set()
 
 
 def _read_text(path: Path) -> str:
@@ -115,7 +114,7 @@ def main() -> int:
     battery_lockout = False
     last_written = None
 
-    while _running:
+    while not _stop_event.is_set():
         temp_raw = _read_int(BATTERY_DIR / "temp")
         temp_c = (temp_raw / 10.0) if temp_raw is not None else None
         capacity = _read_int(BATTERY_DIR / "capacity")
@@ -143,10 +142,7 @@ def main() -> int:
                 )
                 last_written = ceiling
 
-        # Interruptible sleep so SIGTERM exits promptly.
-        deadline = time.monotonic() + POLL_INTERVAL_S
-        while _running and time.monotonic() < deadline:
-            time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+        _stop_event.wait(POLL_INTERVAL_S)
 
     return 0
 

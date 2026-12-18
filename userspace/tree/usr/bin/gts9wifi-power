@@ -123,35 +123,47 @@ set_wifi() { # set_wifi on|off
     done
 }
 
+set_cpuidle() { # set_cpuidle <governor>
+    g="/sys/devices/system/cpu/cpuidle/current_governor"
+    avail="/sys/devices/system/cpu/cpuidle/available_governors"
+    [ -w "$g" ] || return 0
+    case " $(cat "$avail" 2>/dev/null) " in
+        *" $1 "*) printf '%s\n' "$1" >"$g" 2>/dev/null || true ;;
+    esac
+}
+
 apply_profile() { # apply_profile <name>
     profile="$1"
     [ "$profile" = sticky ] && profile=balanced
     case "$profile" in
         powersave)
-            # Low-power EAS: strict mid/prime caps + uclamp_max=384, rt=256 so
-            # audio/input stays smooth while browsing/reading sips power;
-            # GPU <= 401 MHz @ 15 ms, Wi-Fi powersave on.
+            # Low-power EAS: strict mid/prime caps + uclamp_max=384, rt=0 so
+            # RT/threaded-IRQ wakeups do not pin little/mid clusters to max OPP;
+            # GPU <= 401 MHz @ 15 ms, Wi-Fi powersave on, teo cpuidle if built.
             set_cpu_schedutil 2000 6000 10000
             set_cpu_min_freqs reset
             set_boost 0
             set_cpu_max_freqs 1785600 1401600 1363200
-            set_uclamp 384 256
+            set_uclamp 384 0
             set_gpu 220000000 401000000 15
             set_wifi on
+            set_cpuidle teo
             ;;
         balanced)
             # SM8550 TSMC N4P sweet-spot EAS for 120 Hz desktop: do not cap
             # uclamp_max globally so Mutter/GNOME transitions can briefly burst
             # onto CPU7 within the 8.3 ms frame budget and return to sleep;
-            # mid A715/A710 (best perf/W on N4P) capped at 2.05 GHz knee, prime
-            # X3 at 2.34 GHz (boost off), fast 1/2/4 ms ramp, GPU <= 550 MHz @ 10 ms.
+            # rt_min_default=0 so threaded IRQs / display workers scale by real
+            # util instead of pinning little/mid clusters to max OPP.
+            # Keep Wi-Fi powersave off to avoid +11 ms beacon-buffering latency.
             set_cpu_schedutil 1000 2000 4000
             set_cpu_min_freqs reset
             set_boost 0
             set_cpu_max_freqs 2016000 2054400 2342400
-            set_uclamp 1024 512
+            set_uclamp 1024 0
             set_gpu 220000000 550000000 10
             set_wifi off
+            set_cpuidle teo
             ;;
         performance)
             # Full unleashed EAS: 0.5 ms little/mid ramp, full 3.36 GHz boost
@@ -177,6 +189,7 @@ apply_profile() { # apply_profile <name>
 show_status() {
     echo "saved profile: $(cat "$STATE" 2>/dev/null || echo balanced)"
     echo "cpu boost: $(cat /sys/devices/system/cpu/cpufreq/boost 2>/dev/null || echo n/a)"
+    echo "cpuidle: $(cat /sys/devices/system/cpu/cpuidle/current_governor 2>/dev/null || echo n/a)"
     echo "uclamp_min/max/rt: $(cat /proc/sys/kernel/sched_util_clamp_min 2>/dev/null || echo n/a)/$(cat /proc/sys/kernel/sched_util_clamp_max 2>/dev/null || echo n/a)/$(cat /proc/sys/kernel/sched_util_clamp_min_rt_default 2>/dev/null || echo n/a)"
     for d in /sys/devices/system/cpu/cpufreq/policy*; do
         [ -d "$d" ] || continue

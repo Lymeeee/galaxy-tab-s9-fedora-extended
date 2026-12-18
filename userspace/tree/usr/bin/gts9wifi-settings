@@ -74,6 +74,17 @@ def rpm(name):
     return '未安装'
 
 
+FAST_POLL_PATH = '/sys/bus/i2c/devices/6-0049/fast_poll'
+
+
+def set_fast_poll(enabled):
+    try:
+        with open(FAST_POLL_PATH, 'w', encoding='utf-8') as f:
+            f.write('1\n' if enabled else '0\n')
+    except OSError:
+        pass
+
+
 def read(path):
     try:
         with open(path, encoding='utf-8') as f:
@@ -104,6 +115,7 @@ class Settings(Adw.Application):
         self._battery_timer_id = None
 
     def activate(self, app):
+        set_fast_poll(True)
         window = Adw.PreferencesWindow(application=app, title='平板杂项设置')
         window.set_default_size(540, 820)
         window.connect('destroy', self._on_window_destroy)
@@ -117,6 +129,7 @@ class Settings(Adw.Application):
         window.present()
 
     def _on_window_destroy(self, _window):
+        set_fast_poll(False)
         if self._battery_timer_id is not None:
             GLib.source_remove(self._battery_timer_id)
             self._battery_timer_id = None
@@ -883,7 +896,10 @@ class Settings(Adw.Application):
 
 
 def main():
-    return Settings().run([])
+    try:
+        return Settings().run([])
+    finally:
+        set_fast_poll(False)
 
 
 if __name__ == '__main__':
