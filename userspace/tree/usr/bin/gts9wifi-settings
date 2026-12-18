@@ -367,11 +367,11 @@ class Settings(Adw.Application):
     def add_logging_group(self, page):
         logs = Adw.PreferencesGroup(
             title='日志',
-            description='关闭 journald 存储、rsyslog/auditd/ABRT 等日志服务，'
-                        '并清空 journal、/var/log、崩溃转储和内核缓冲区。'
-                        '关闭后睡眠、崩溃等问题将无法诊断，重新打开也不会恢复已删除的日志。')
+            description='开启后 journald 仅在内存中保留日志（Storage=volatile，上限 64M）并停止转发，'
+                        '同时停用 rsyslog/auditd/ABRT 与 coredump 落盘；'
+                        '本次启动仍可通过 journalctl 查看日志，但不会写入磁盘。')
         logrow = Adw.SwitchRow(
-            title='关闭所有日志',
+            title='日志不落盘',
             active=os.path.exists(LOGGING_FLAG))
         logguard = {'busy': False}
 
@@ -399,29 +399,7 @@ class Settings(Adw.Application):
         def log_changed(row, _pspec):
             if logguard['busy']:
                 return
-            if not row.get_active():
-                apply_logging(row, 'on')
-                return
-            dialog = Adw.AlertDialog(
-                heading='关闭日志并清空现有记录？',
-                body='将停止所有持久化日志并删除现有日志、崩溃转储和'
-                     '内核缓冲区。此操作不可撤销，之后也无法诊断睡眠或'
-                     '崩溃问题。')
-            dialog.add_response('cancel', '取消')
-            dialog.add_response('confirm', '关闭并清空')
-            dialog.set_response_appearance(
-                'confirm', Adw.ResponseAppearance.DESTRUCTIVE)
-
-            def answered(_dialog, response):
-                if response == 'confirm':
-                    apply_logging(row, 'off')
-                else:
-                    logguard['busy'] = True
-                    row.set_active(False)
-                    logguard['busy'] = False
-
-            dialog.connect('response', answered)
-            dialog.present(self.window)
+            apply_logging(row, 'off' if row.get_active() else 'on')
 
         logrow.connect('notify::active', log_changed)
         logs.add(logrow)

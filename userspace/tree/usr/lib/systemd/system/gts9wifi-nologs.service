@@ -1,5 +1,5 @@
 [Unit]
-Description=Keep gts9wifi logging disabled
+Description=Keep gts9wifi logging volatile
 ConditionPathExists=/etc/gts9wifi/logging-off
 After=systemd-journald.service
 
