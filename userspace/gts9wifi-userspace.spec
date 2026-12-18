@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.154
+Version:        0.17.155
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -148,6 +148,8 @@ else
     printf 'CHASSIS="convertible"\n' >> /etc/machine-info
 fi
 systemctl --global enable gts9wifi-power-key.service >/dev/null 2>&1 || :
+systemctl enable gts9wifi-bt-provision.service >/dev/null 2>&1 || :
+systemctl enable gts9wifi-device-control.service >/dev/null 2>&1 || :
 systemctl enable gts9wifi-speaker-protection.service >/dev/null 2>&1 || :
 systemctl enable gts9wifi-keyboard-fw.service >/dev/null 2>&1 || :
 systemctl enable --now gts9wifi-spen-remote.service >/dev/null 2>&1 || :
@@ -233,6 +235,8 @@ if command -v update-desktop-database >/dev/null 2>&1; then
 fi
 systemctl daemon-reload >/dev/null 2>&1 || :
 if [ "$1" = 0 ]; then
+    systemctl disable gts9wifi-bt-provision.service >/dev/null 2>&1 || :
+    systemctl disable gts9wifi-device-control.service >/dev/null 2>&1 || :
     systemctl disable --now gts9wifi-charge-guard.timer >/dev/null 2>&1 || :
     systemctl --global disable gts9wifi-charge-mode.service >/dev/null 2>&1 || :
     systemctl --global disable gts9wifi-power-key.service >/dev/null 2>&1 || :
@@ -320,6 +324,8 @@ fi
 %{_unitdir}/system.slice.d/90-gts9wifi-efficiency.conf
 %{_udevrulesdir}/72-gts9wifi-power-key.rules
 %{_bindir}/gts9wifi-power
+%{_unitdir}/gts9wifi-bt-provision.service
+%{_unitdir}/gts9wifi-device-control.service
 %{_unitdir}/gts9wifi-fast-charge-default.service
 %{_unitdir}/gts9wifi-power.service
 %{_unitdir}/gts9wifi-speaker-protection.service
@@ -403,6 +409,11 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Fri Dec 18 2026 Lymeeee <mr_xunyu@163.com> - 0.17.155-1
+- Move gts9wifi-bt-provision.service and gts9wifi-device-control.service from
+  the rootfs overlay into gts9wifi-userspace so unit files and their
+  /usr/libexec helpers are packaged and upgraded together.
+
 * Fri Dec 18 2026 Lymeeee <mr_xunyu@163.com> - 0.17.154-1
 - gts9wifi-update no longer runs "dnf -y remove" on abrt/sos/libreport/satyr
   after a userspace upgrade. Removing a leftover libreport-filesystem pulled
