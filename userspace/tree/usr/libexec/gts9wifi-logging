@@ -1,9 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
 #
-# Stop everything on the tablet that keeps a record of what happened, and
-# wipe the records that already exist.  The kernel ring buffer cannot be
-# switched off, only emptied; the boot action empties it once per start.
+# Keep tablet logging off disk (volatile journald only) so flash writes and
+# idle wakeups are avoided while still keeping current-boot logs in memory.
 set -eu
 
 conf=/etc/gts9wifi/logging-off
@@ -17,7 +16,12 @@ journal_off() {
 	install -d -m 0755 /etc/systemd/journald.conf.d
 	cat > "$journald_dropin" <<'CONF'
 [Journal]
-Storage=none
+Storage=volatile
+RuntimeMaxUse=64M
+ForwardToSyslog=no
+ForwardToKMsg=no
+ForwardToConsole=no
+ForwardToWall=no
 CONF
 	install -d -m 0755 /etc/systemd/coredump.conf.d
 	cat > "$coredump_dropin" <<'CONF'
@@ -65,23 +69,6 @@ restore_units() {
 	rm -f "$state"
 }
 
-wipe() {
-	# journald has been restarted with Storage=none; nothing reopens these.
-	rm -rf /var/log/journal/* /run/log/journal/* 2>/dev/null || true
-	if [ -d /var/log ]; then
-		find /var/log -xdev -type f ! -path '/var/log/journal/*' \
-			-exec truncate -s 0 {} + 2>/dev/null || true
-		find /var/log -xdev -type f \( -name '*.gz' -o -name '*.xz' \
-			-o -name '*.bz2' -o -name '*.old' \) \
-			! -path '/var/log/journal/*' -delete 2>/dev/null || true
-	fi
-	find /var/lib/systemd/coredump -type f -delete 2>/dev/null || true
-	find /var/crash -type f -delete 2>/dev/null || true
-	find /var/spool/abrt -type f -delete 2>/dev/null || true
-	dmesg --clear 2>/dev/null || true
-	rm -rf /sys/fs/pstore/* 2>/dev/null || true
-}
-
 case "${1:-}" in
 	off)
 		# Record the original unit state only on the first run; a repeat
@@ -92,7 +79,6 @@ case "${1:-}" in
 		fi
 		disable_units
 		journal_off
-		wipe
 		;;
 	on)
 		journal_on
@@ -103,7 +89,6 @@ case "${1:-}" in
 		[ -f "$conf" ] || exit 0
 		disable_units
 		journal_off
-		dmesg --clear 2>/dev/null || true
 		;;
 	status)
 		[ -f "$conf" ]

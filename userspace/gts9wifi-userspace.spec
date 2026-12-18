@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.155
+Version:        0.17.156
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -409,6 +409,12 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Fri Dec 18 2026 Lymeeee <mr_xunyu@163.com> - 0.17.156-1
+- Replace "disable all logging" in Tab9 Settings with "volatile-only logging"
+  (日志不落盘): keep journald in memory (Storage=volatile, RuntimeMaxUse=64M,
+  no forwarding) instead of Storage=none, and stop wiping existing logs or
+  clearing dmesg.
+
 * Fri Dec 18 2026 Lymeeee <mr_xunyu@163.com> - 0.17.155-1
 - Move gts9wifi-bt-provision.service and gts9wifi-device-control.service from
   the rootfs overlay into gts9wifi-userspace so unit files and their
