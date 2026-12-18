@@ -75,8 +75,12 @@ if [ "$desktop" = "gnome" ]; then
     # pipewire, gnome-shell and the Wayland session come with it.  GNOME's
     # touch support (on-screen keyboard, gestures) needs no extra setup.
     dnf -y --installroot="$rootfs" --releasever="$fedora_release" \
-        --use-host-config --setopt=install_weak_deps=False --setopt=tsflags=nodocs install \
-        '@^workstation-product-environment'
+        --use-host-config --setopt=install_weak_deps=False --setopt=tsflags=nodocs \
+        --exclude='abrt*' --exclude=sos --exclude='libreport*' --exclude='satyr*' \
+        install '@^workstation-product-environment'
+    # Drop abrt/sos and their dependency chains if anything pulled them in.
+    dnf -y --installroot="$rootfs" --use-host-config -q remove \
+        'abrt*' sos 'libreport*' 'satyr*' || true
     # The first-login welcome wizard has nothing to offer in a pre-provisioned
     # image; drop it so the first boot goes straight to the gdm login.
     dnf -y --installroot="$rootfs" --use-host-config -q remove \
@@ -395,9 +399,8 @@ if [ "$desktop" = "gnome" ]; then
     # support still works.
     chroot "$rootfs" firewall-offline-cmd --add-service=ssh >/dev/null 2>&1 \
         || echo "    WARN: could not allow ssh in the firewall" >&2
-    # abrt only produces signature-error noise on an RTC-less tablet whose
-    # clock starts wrong; and dnf-removing it cascades dnf itself out of
-    # the image (libreport/python3-dnf dependency chain).  Mask it instead.
+    # abrt/sos are excluded from the image above; keep the units masked as
+    # belt-and-suspenders in case a user installs them later.
     systemctl --root="$rootfs" mask abrtd.service abrt-journal-core.service \
         abrt-oops.service abrt-vmcore.service abrt-xorg.service \
         abrt-dump-journal-core.service abrt-dump-oops.service >/dev/null 2>&1 || true
