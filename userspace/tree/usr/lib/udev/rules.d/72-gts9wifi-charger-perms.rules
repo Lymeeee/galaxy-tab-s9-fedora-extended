@@ -15,7 +15,7 @@
 # under GDM's dynamic greeter user (not in group video; sysfs has no ACLs),
 # so expose those nodes 0666.
 ACTION=="add|change|bind", SUBSYSTEM=="i2c", KERNEL=="6-0049", \
-	RUN+="/bin/sh -c 'for a in charge_limit charge_bypass; do f=%S%p/$$a; [ -e $$f ] && chgrp video $$f && chmod 0664 $$f; done; f=%S%p/fast_charge; [ -e $$f ] && chgrp video $$f && chmod 0666 $$f; true'"
+	RUN+="/bin/sh -c 'for a in charge_limit charge_bypass fast_poll; do f=%S%p/$$a; [ -e $$f ] && chgrp video $$f && chmod 0664 $$f; done; f=%S%p/fast_charge; [ -e $$f ] && chgrp video $$f && chmod 0666 $$f; true'"
 
 # charge_hold belongs to the SM5440 direct-charge device (4-0063).
 ACTION=="add|change|bind", SUBSYSTEM=="i2c", KERNEL=="4-0063", \

@@ -91,7 +91,9 @@
 #define SM5714_FG_SRAM_CURRENT_AVG	0x09
 
 #define SM5714_POLL_INTERVAL_MS		1000
+#define SM5714_IDLE_POLL_INTERVAL_MS	5000
 #define SM5714_CAPACITY_POLL_DIVIDER	10
+#define SM5714_IDLE_CAPACITY_POLL_DIVIDER 2
 
 enum sm5714_charge_thermal_state {
 	SM5714_THERMAL_NORMAL,
@@ -133,6 +135,12 @@ struct sm5714_battery {
 	 * attribute.
 	 */
 	bool fast_charge;
+	/*
+	 * Userspace (gts9wifi-settings) sets this while the settings window is
+	 * open so discharging battery telemetry updates at 1 Hz instead of the
+	 * 5 s idle interval.
+	 */
+	bool fast_poll;
 };
 
 static DEFINE_MUTEX(sm5714_global_lock);
@@ -270,9 +278,8 @@ restore_bc12:
 					 old & ~SM5714_MUIC_CNTL_BC12OFF);
 }
 
-static int sm5714_get_usb_type(struct sm5714_battery *sm)
+static int sm5714_get_usb_type_online(struct sm5714_battery *sm, int online)
 {
-	int online = sm5714_get_online(sm);
 	int type;
 
 	if (online <= 0)
@@ -299,6 +306,11 @@ static int sm5714_get_usb_type(struct sm5714_battery *sm)
 		return POWER_SUPPLY_USB_TYPE_DCP;
 
 	return POWER_SUPPLY_USB_TYPE_UNKNOWN;
+}
+
+static int sm5714_get_usb_type(struct sm5714_battery *sm)
+{
+	return sm5714_get_usb_type_online(sm, sm5714_get_online(sm));
 }
 
 static u8 sm5714_input_current_reg(unsigned int ma)
@@ -1076,13 +1088,18 @@ static void sm5714_poll_work(struct work_struct *work)
 						 poll_work);
 	int status = sm5714_get_status(sm);
 	int online = sm5714_get_online(sm);
-	int usb_type = sm5714_get_usb_type(sm);
+	int usb_type = sm5714_get_usb_type_online(sm, online);
 	int capacity = sm->last_capacity;
 	enum sm5714_charge_thermal_state old_thermal_state;
+	bool fast = online > 0 || READ_ONCE(sm->fast_poll);
+	unsigned int cap_div = fast ? SM5714_CAPACITY_POLL_DIVIDER
+				    : SM5714_IDLE_CAPACITY_POLL_DIVIDER;
+	unsigned int interval_ms = fast ? SM5714_POLL_INTERVAL_MS
+					: SM5714_IDLE_POLL_INTERVAL_MS;
 	int temp;
 	int cntl1;
 
-	if (sm->poll_count++ % SM5714_CAPACITY_POLL_DIVIDER == 0 &&
+	if (sm->poll_count++ % cap_div == 0 &&
 	    sm5714_get_capacity(sm, &capacity))
 		capacity = sm->last_capacity;
 
@@ -1137,8 +1154,7 @@ static void sm5714_poll_work(struct work_struct *work)
 		power_supply_changed(sm->psy_usb);
 	}
 
-	schedule_delayed_work(&sm->poll_work,
-			      msecs_to_jiffies(SM5714_POLL_INTERVAL_MS));
+	schedule_delayed_work(&sm->poll_work, msecs_to_jiffies(interval_ms));
 }
 
 static void sm5714_cancel_poll(void *data)
@@ -1218,8 +1234,39 @@ static ssize_t fast_charge_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(fast_charge);
 
+static ssize_t fast_poll_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct sm5714_battery *sm = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", READ_ONCE(sm->fast_poll));
+}
+
+static ssize_t fast_poll_store(struct device *dev,
+			       struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct sm5714_battery *sm = dev_get_drvdata(dev);
+	bool enabled;
+	int ret;
+
+	ret = kstrtobool(buf, &enabled);
+	if (ret)
+		return ret;
+	if (READ_ONCE(sm->fast_poll) == enabled)
+		return count;
+
+	WRITE_ONCE(sm->fast_poll, enabled);
+	if (enabled)
+		mod_delayed_work(system_wq, &sm->poll_work, 0);
+
+	return count;
+}
+static DEVICE_ATTR_RW(fast_poll);
+
 static struct attribute *sm5714_attrs[] = {
 	&dev_attr_fast_charge.attr,
+	&dev_attr_fast_poll.attr,
 	NULL,
 };
 
@@ -1372,8 +1419,7 @@ static int sm5714_probe(struct i2c_client *client)
 	ret = devm_add_action_or_reset(dev, sm5714_cancel_poll, sm);
 	if (ret)
 		return ret;
-	schedule_delayed_work(&sm->poll_work,
-			      msecs_to_jiffies(SM5714_POLL_INTERVAL_MS));
+	schedule_delayed_work(&sm->poll_work, msecs_to_jiffies(interval_ms));
 
 	return 0;
 }
