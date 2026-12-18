@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.152
+Version:        0.17.153
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -314,6 +314,8 @@ fi
 %{_userunitdir}/gts9wifi-charge-mode.service
 %dir %{_userunitdir}/background.slice.d
 %{_userunitdir}/background.slice.d/90-gts9wifi-efficiency.conf
+%dir %{_unitdir}/irqbalance.service.d
+%{_unitdir}/irqbalance.service.d/90-gts9wifi-efficiency.conf
 %dir %{_unitdir}/system.slice.d
 %{_unitdir}/system.slice.d/90-gts9wifi-efficiency.conf
 %{_udevrulesdir}/72-gts9wifi-power-key.rules
@@ -401,6 +403,10 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Fri Dec 18 2026 Lymeeee <mr_xunyu@163.com> - 0.17.153-1
+- Ban cpu3-7 from irqbalance so device interrupts (notably ath11k Wi-Fi
+  DP_EXT_IRQ, previously pinned to the X3) stay on the A510 cluster.
+
 * Fri Dec 18 2026 Lymeeee <mr_xunyu@163.com> - 0.17.152-1
 - Exclude abrt/sos/libreport/satyr from rootfs builds and remove them if
   present during gts9wifi-update userspace upgrades.
