@@ -26,13 +26,11 @@
 #include <linux/bitops.h>
 #include <linux/delay.h>
 #include <linux/i2c.h>
-#include <linux/jiffies.h>
 #include <linux/iio/consumer.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/pm.h>
-#include <linux/spinlock.h>
 #include <linux/power_supply.h>
 #include <linux/workqueue.h>
 
@@ -103,39 +101,7 @@ enum sm5714_charge_thermal_state {
 	SM5714_THERMAL_STOP,
 };
 
-/*
- * Property read cache.  UPower, GNOME and several gts9wifi daemons re-read
- * every property on each uevent and on their own timers; without a cache each
- * sysfs read is a live I2C (often two-step SRAM) transaction, keeping the
- * GENI I2C controller and CPU0 busy at ~50 IRQ/s while idle.  Values are kept
- * for a short TTL and dropped whenever the driver signals a change.
- */
-enum sm5714_cache_id {
-	SM5714_C_STATUS,
-	SM5714_C_ONLINE,
-	SM5714_C_USB_TYPE,
-	SM5714_C_CAPACITY,
-	SM5714_C_VNOW,
-	SM5714_C_VAVG,
-	SM5714_C_OCV,
-	SM5714_C_INOW,
-	SM5714_C_IAVG,
-	SM5714_C_TEMP,
-	SM5714_C_NUM,
-};
-
-#define SM5714_CACHE_FAST_MS	1000
-#define SM5714_CACHE_SLOW_MS	5000
-
-struct sm5714_cache_entry {
-	int val;
-	unsigned long stamp;
-	bool valid;
-};
-
 struct sm5714_battery {
-	spinlock_t cache_lock;
-	struct sm5714_cache_entry cache[SM5714_C_NUM];
 	struct device *dev;
 	struct i2c_client *chg;
 	struct i2c_client *fg;
@@ -183,8 +149,6 @@ static struct sm5714_battery *sm5714_primary;
 static int sm5714_get_online_raw(struct sm5714_battery *sm);
 static int sm5714_get_online(struct sm5714_battery *sm);
 static int sm5714_get_temp(struct sm5714_battery *sm, int *val);
-static void sm5714_psy_changed(struct sm5714_battery *sm,
-			       struct power_supply *psy);
 int sm5714_battery_set_pd_contract(unsigned int mv, unsigned int ma);
 bool sm5714_battery_fast_charge_enabled(void);
 int sm5714_battery_set_direct_charge(bool active);
@@ -602,8 +566,8 @@ int sm5714_battery_set_pd_contract(unsigned int mv, unsigned int ma)
 	    !READ_ONCE(sm->direct_charging))
 		ret = sm5714_configure_charging(sm);
 
-	sm5714_psy_changed(sm, sm->psy_usb);
-	sm5714_psy_changed(sm, sm->psy_bat);
+	power_supply_changed(sm->psy_usb);
+	power_supply_changed(sm->psy_bat);
 out:
 	mutex_unlock(&sm5714_global_lock);
 	return ret;
@@ -650,8 +614,8 @@ int sm5714_battery_set_direct_charge(bool active)
 			ret = sm5714_configure_charging(sm);
 	}
 
-	sm5714_psy_changed(sm, sm->psy_usb);
-	sm5714_psy_changed(sm, sm->psy_bat);
+	power_supply_changed(sm->psy_usb);
+	power_supply_changed(sm->psy_bat);
 out:
 	mutex_unlock(&sm5714_global_lock);
 	return ret;
@@ -751,8 +715,8 @@ int sm5714_battery_set_otg(bool active)
 	}
 
 out_notify:
-	sm5714_psy_changed(sm, sm->psy_usb);
-	sm5714_psy_changed(sm, sm->psy_bat);
+	power_supply_changed(sm->psy_usb);
+	power_supply_changed(sm->psy_bat);
 out_global:
 	mutex_unlock(&sm5714_global_lock);
 
@@ -964,72 +928,11 @@ static int sm5714_get_status(struct sm5714_battery *sm)
 	return POWER_SUPPLY_STATUS_DISCHARGING;
 }
 
-static unsigned int sm5714_cache_ttl(struct sm5714_battery *sm,
-				     enum sm5714_cache_id id)
+static int sm5714_bat_get_property(struct power_supply *psy,
+				   enum power_supply_property psp,
+				   union power_supply_propval *val)
 {
-	if (READ_ONCE(sm->fast_poll))
-		return SM5714_CACHE_FAST_MS;
-
-	switch (id) {
-	case SM5714_C_STATUS:
-	case SM5714_C_ONLINE:
-	case SM5714_C_USB_TYPE:
-		return SM5714_CACHE_FAST_MS;
-	default:
-		return SM5714_CACHE_SLOW_MS;
-	}
-}
-
-static bool sm5714_cache_get(struct sm5714_battery *sm,
-			     enum sm5714_cache_id id, int *val)
-{
-	struct sm5714_cache_entry *e = &sm->cache[id];
-	unsigned long flags;
-	bool hit;
-
-	spin_lock_irqsave(&sm->cache_lock, flags);
-	hit = e->valid && time_before(jiffies, e->stamp +
-			msecs_to_jiffies(sm5714_cache_ttl(sm, id)));
-	if (hit)
-		*val = e->val;
-	spin_unlock_irqrestore(&sm->cache_lock, flags);
-
-	return hit;
-}
-
-static void sm5714_cache_put(struct sm5714_battery *sm,
-			     enum sm5714_cache_id id, int val)
-{
-	unsigned long flags;
-
-	spin_lock_irqsave(&sm->cache_lock, flags);
-	sm->cache[id].val = val;
-	sm->cache[id].stamp = jiffies;
-	sm->cache[id].valid = true;
-	spin_unlock_irqrestore(&sm->cache_lock, flags);
-}
-
-static void sm5714_cache_invalidate(struct sm5714_battery *sm)
-{
-	unsigned long flags;
-	int i;
-
-	spin_lock_irqsave(&sm->cache_lock, flags);
-	for (i = 0; i < SM5714_C_NUM; i++)
-		sm->cache[i].valid = false;
-	spin_unlock_irqrestore(&sm->cache_lock, flags);
-}
-
-static void sm5714_psy_changed(struct sm5714_battery *sm,
-			       struct power_supply *psy)
-{
-	sm5714_cache_invalidate(sm);
-	power_supply_changed(psy);
-}
-
-static int sm5714_bat_get_live(struct sm5714_battery *sm,
-			       enum power_supply_property psp, int *val)
-{
+	struct sm5714_battery *sm = power_supply_get_drvdata(psy);
 	int ret;
 
 	switch (psp) {
@@ -1037,66 +940,38 @@ static int sm5714_bat_get_live(struct sm5714_battery *sm,
 		ret = sm5714_get_status(sm);
 		if (ret < 0)
 			return ret;
-		*val = ret;
+		val->intval = ret;
 		return 0;
-	case POWER_SUPPLY_PROP_CAPACITY:
-		return sm5714_get_capacity(sm, val);
-	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
-		return sm5714_get_voltage(sm, SM5714_FG_SRAM_VBAT, val);
-	case POWER_SUPPLY_PROP_VOLTAGE_AVG:
-		return sm5714_get_voltage(sm, SM5714_FG_SRAM_VBAT_AVG, val);
-	case POWER_SUPPLY_PROP_VOLTAGE_OCV:
-		return sm5714_get_ocv(sm, val);
-	case POWER_SUPPLY_PROP_CURRENT_NOW:
-		return sm5714_get_current(sm, SM5714_FG_SRAM_CURRENT, val);
-	case POWER_SUPPLY_PROP_CURRENT_AVG:
-		return sm5714_get_current(sm, SM5714_FG_SRAM_CURRENT_AVG, val);
-	case POWER_SUPPLY_PROP_TEMP:
-		return sm5714_get_temp(sm, val);
-	default:
-		return -EINVAL;
-	}
-}
-
-static int sm5714_bat_cache_id(enum power_supply_property psp)
-{
-	switch (psp) {
-	case POWER_SUPPLY_PROP_STATUS:		return SM5714_C_STATUS;
-	case POWER_SUPPLY_PROP_CAPACITY:	return SM5714_C_CAPACITY;
-	case POWER_SUPPLY_PROP_VOLTAGE_NOW:	return SM5714_C_VNOW;
-	case POWER_SUPPLY_PROP_VOLTAGE_AVG:	return SM5714_C_VAVG;
-	case POWER_SUPPLY_PROP_VOLTAGE_OCV:	return SM5714_C_OCV;
-	case POWER_SUPPLY_PROP_CURRENT_NOW:	return SM5714_C_INOW;
-	case POWER_SUPPLY_PROP_CURRENT_AVG:	return SM5714_C_IAVG;
-	case POWER_SUPPLY_PROP_TEMP:		return SM5714_C_TEMP;
-	default:				return -1;
-	}
-}
-
-static int sm5714_bat_get_property(struct power_supply *psy,
-				   enum power_supply_property psp,
-				   union power_supply_propval *val)
-{
-	struct sm5714_battery *sm = power_supply_get_drvdata(psy);
-	int id = sm5714_bat_cache_id(psp);
-	int ret;
-
-	if (id >= 0) {
-		if (sm5714_cache_get(sm, id, &val->intval))
-			return 0;
-		ret = sm5714_bat_get_live(sm, psp, &val->intval);
-		if (!ret)
-			sm5714_cache_put(sm, id, val->intval);
-		return ret;
-	}
-
-	switch (psp) {
 	case POWER_SUPPLY_PROP_PRESENT:
 		val->intval = 1;
 		return 0;
 	case POWER_SUPPLY_PROP_TECHNOLOGY:
 		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
 		return 0;
+	case POWER_SUPPLY_PROP_CAPACITY:
+		ret = sm5714_get_capacity(sm, &val->intval);
+		break;
+	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+		ret = sm5714_get_voltage(sm, SM5714_FG_SRAM_VBAT, &val->intval);
+		break;
+	case POWER_SUPPLY_PROP_VOLTAGE_AVG:
+		ret = sm5714_get_voltage(sm, SM5714_FG_SRAM_VBAT_AVG,
+					 &val->intval);
+		break;
+	case POWER_SUPPLY_PROP_VOLTAGE_OCV:
+		ret = sm5714_get_ocv(sm, &val->intval);
+		break;
+	case POWER_SUPPLY_PROP_CURRENT_NOW:
+		ret = sm5714_get_current(sm, SM5714_FG_SRAM_CURRENT,
+					 &val->intval);
+		break;
+	case POWER_SUPPLY_PROP_CURRENT_AVG:
+		ret = sm5714_get_current(sm, SM5714_FG_SRAM_CURRENT_AVG,
+					 &val->intval);
+		break;
+	case POWER_SUPPLY_PROP_TEMP:
+		ret = sm5714_get_temp(sm, &val->intval);
+		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
 		if (!sm->info ||
 		    sm->info->charge_full_design_uah < 0)
@@ -1118,6 +993,8 @@ static int sm5714_bat_get_property(struct power_supply *psy,
 	default:
 		return -EINVAL;
 	}
+
+	return ret;
 }
 
 static int sm5714_usb_get_property(struct power_supply *psy,
@@ -1129,19 +1006,12 @@ static int sm5714_usb_get_property(struct power_supply *psy,
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
-		if (sm5714_cache_get(sm, SM5714_C_ONLINE, &val->intval))
-			return 0;
 		ret = sm5714_get_online(sm);
-		if (ret >= 0)
-			sm5714_cache_put(sm, SM5714_C_ONLINE, ret);
 		break;
 	case POWER_SUPPLY_PROP_USB_TYPE:
-		if (sm5714_cache_get(sm, SM5714_C_USB_TYPE, &val->intval))
-			return 0;
 		ret = sm5714_get_usb_type(sm);
 		if (ret < 0)
 			return ret;
-		sm5714_cache_put(sm, SM5714_C_USB_TYPE, ret);
 		val->intval = ret;
 		return 0;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
@@ -1262,7 +1132,7 @@ static void sm5714_poll_work(struct work_struct *work)
 	    (status != sm->last_status || capacity != sm->last_capacity)) {
 		sm->last_status = status;
 		sm->last_capacity = capacity;
-		sm5714_psy_changed(sm, sm->psy_bat);
+		power_supply_changed(sm->psy_bat);
 	}
 
 	if (online >= 0 && !!online != sm->last_online) {
@@ -1270,18 +1140,18 @@ static void sm5714_poll_work(struct work_struct *work)
 		if (!online)
 			sm5714_chg_update_bits(sm, SM5714_CHG_REG_CNTL1,
 					       SM5714_CHG_CNTL1_ENQ4FET, 0);
-		sm5714_psy_changed(sm, sm->psy_usb);
+		power_supply_changed(sm->psy_usb);
 		/*
 		 * UPower keeps a separate battery object.  Wake it as well when
 		 * external power changes, even if STATUS2 has not yet moved from
 		 * NOT_CHARGING to CHARGING.
 		 */
-		sm5714_psy_changed(sm, sm->psy_bat);
+		power_supply_changed(sm->psy_bat);
 	}
 
 	if (usb_type >= 0 && usb_type != sm->last_usb_type) {
 		sm->last_usb_type = usb_type;
-		sm5714_psy_changed(sm, sm->psy_usb);
+		power_supply_changed(sm->psy_usb);
 	}
 
 	schedule_delayed_work(&sm->poll_work, msecs_to_jiffies(interval_ms));
@@ -1445,7 +1315,6 @@ static int sm5714_probe(struct i2c_client *client)
 		return dev_err_probe(dev, PTR_ERR(sm->battery_temp),
 				     "cannot get battery thermistor\n");
 
-	spin_lock_init(&sm->cache_lock);
 	ret = devm_mutex_init(dev, &sm->sram_lock);
 	if (ret)
 		return ret;
