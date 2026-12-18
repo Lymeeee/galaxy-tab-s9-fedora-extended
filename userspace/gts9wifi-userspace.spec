@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.158
+Version:        0.17.159
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -410,6 +410,11 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Fri Dec 18 2026 Lymeeee <mr_xunyu@163.com> - 0.17.159-1
+- 90-gts9wifi-usb-pm.rules: enable runtime PM (power/control=auto) on
+  88e8000.phy (QMP combo PHY) now that kernel fixes guard DP Alt Mode and
+  Type-C switch/mux MMIO.
+
 * Fri Dec 18 2026 Lymeeee <mr_xunyu@163.com> - 0.17.158-1
 - gts9wifi-power: in balanced profile, cap policy0 (A510) at 1555.2 MHz
   to avoid high-voltage efficiency cliff above ~1.6 GHz, and lower GPU
