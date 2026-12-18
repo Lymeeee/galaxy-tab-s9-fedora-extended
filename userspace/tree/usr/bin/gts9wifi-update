@@ -510,11 +510,6 @@ cmd_userspace() {
     else
         dnf -y --nogpgcheck install "$rpm"
     fi
-    mapfile -t bloat < <(rpm -qa 'abrt*' sos 'libreport*' 'satyr*' 2>/dev/null || true)
-    if [ "${#bloat[@]}" -gt 0 ]; then
-        echo "removing abrt/sos packages: ${bloat[*]}"
-        dnf -y remove "${bloat[@]}" || true
-    fi
     update_end
     prune_cache_family "$dir" "$rpm" "gts9wifi-userspace-" ".rpm"
     [ -n "$drpm" ] && prune_cache_family "$dir" "$drpm" "gts9wifi-dynpart-" ".rpm" || true
