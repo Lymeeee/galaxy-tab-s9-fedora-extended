@@ -1419,7 +1419,10 @@ static int sm5714_probe(struct i2c_client *client)
 	ret = devm_add_action_or_reset(dev, sm5714_cancel_poll, sm);
 	if (ret)
 		return ret;
-	schedule_delayed_work(&sm->poll_work, msecs_to_jiffies(interval_ms));
+	schedule_delayed_work(&sm->poll_work,
+			      msecs_to_jiffies(sm->last_online
+					       ? SM5714_POLL_INTERVAL_MS
+					       : SM5714_IDLE_POLL_INTERVAL_MS));
 
 	return 0;
 }
