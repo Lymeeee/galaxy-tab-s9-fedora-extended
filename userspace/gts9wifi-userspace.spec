@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.153
+Version:        0.17.154
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -403,6 +403,12 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Fri Dec 18 2026 Lymeeee <mr_xunyu@163.com> - 0.17.154-1
+- gts9wifi-update no longer runs "dnf -y remove" on abrt/sos/libreport/satyr
+  after a userspace upgrade. Removing a leftover libreport-filesystem pulled
+  mdadm/udisks2/gvfs/gnome-shell/gdm and gts9wifi-userspace itself into the
+  removal set and left the system half-uninstalled.
+
 * Fri Dec 18 2026 Lymeeee <mr_xunyu@163.com> - 0.17.153-1
 - Ban cpu3-7 from irqbalance so device interrupts (notably ath11k Wi-Fi
   DP_EXT_IRQ, previously pinned to the X3) stay on the A510 cluster.
