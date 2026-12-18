@@ -11,7 +11,9 @@ import signal
 import sys
 import time
 
-from gi.repository import Gio, GLib
+import gi
+gi.require_version('GUdev', '1.0')
+from gi.repository import Gio, GLib, GUdev
 try:
     from gi.repository import GLibUnix
     _unix_signal_add = GLibUnix.signal_add
@@ -122,7 +124,17 @@ class ChargeMode:
             'org.gnome.Mutter.DisplayConfig', 'org.freedesktop.DBus.Properties',
             'PropertiesChanged', '/org/gnome/Mutter/DisplayConfig', None,
             Gio.DBusSignalFlags.NONE, self.on_display_changed)
-        self.timeout = GLib.timeout_add(POLL_MS, self.tick)
+        # Event driven while idle: only poll (for lock/idle/hold state) when
+        # AC is online and the switch is on.  Cable and capacity changes
+        # arrive as power_supply uevents; the switch file is watched.
+        self.timeout = 0
+        self.kick_pending = 0
+        self.udev = GUdev.Client.new(['power_supply'])
+        self.udev.connect('uevent', self.on_uevent)
+        self.switch_mon = Gio.File.new_for_path(SWITCH).monitor_file(
+            Gio.FileMonitorFlags.NONE, None)
+        self.switch_mon.connect('changed', lambda *a: self.kick())
+        self.kick()
         _unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self.quit)
         _unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self.quit)
 
@@ -460,8 +472,39 @@ class ChargeMode:
         self.engage()
         return True
 
-    def tick_once(self):
+    def want_poll(self):
+        return (os.path.exists(HOLD) and switch_on() and
+                (read_int(USB + '/online') == 1 or self.engaged or
+                 time.monotonic() < self.wake_grace_until))
+
+    def update_poll(self):
+        want = self.want_poll()
+        if want and not self.timeout:
+            self.timeout = GLib.timeout_add(POLL_MS, self.poll_tick)
+        elif not want and self.timeout:
+            GLib.source_remove(self.timeout)
+            self.timeout = 0
+
+    def poll_tick(self):
         self.tick()
+        if self.want_poll():
+            return True
+        self.timeout = 0
+        return False
+
+    def kick(self):
+        if not self.kick_pending:
+            self.kick_pending = GLib.timeout_add(100, self.tick_once)
+
+    def on_uevent(self, _client, action, device):
+        name = device.get_name() or ''
+        if name.startswith('sm5714'):
+            self.kick()
+
+    def tick_once(self):
+        self.kick_pending = 0
+        self.tick()
+        self.update_poll()
         return False
 
     def on_prepare_for_sleep(self, bus, sender, path, iface, signal, args):
@@ -483,6 +526,7 @@ class ChargeMode:
                 write_text(HOLD, '1')
                 log(f'resume charge-hold armed (woke_by_pd={woke_by_pd} '
                     f'online={online} cap={cap})')
+        self.update_poll()
         GLib.timeout_add(50, self.on_resume)
 
     def on_resume(self):
@@ -501,14 +545,17 @@ class ChargeMode:
         if eligible and blocked and not power_key_mark_fresh():
             self.blank()
             self.engage()
+            self.update_poll()
             return False
         if self.usbpd_irq is not None and self.wake_irq() == self.usbpd_irq and \
                 eligible and not power_key_mark_fresh():
             if self.locked():
                 self.blank()
             self.engage()
+            self.update_poll()
             return False
         self.tick()
+        self.update_poll()
         return False
 
     def on_display_changed(self, bus, sender, path, iface, signal, args):
