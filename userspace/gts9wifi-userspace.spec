@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.151
+Version:        0.17.152
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -401,6 +401,10 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Fri Dec 18 2026 Lymeeee <mr_xunyu@163.com> - 0.17.152-1
+- Exclude abrt/sos/libreport/satyr from rootfs builds and remove them if
+  present during gts9wifi-update userspace upgrades.
+
 * Fri Dec 18 2026 Lymeeee <mr_xunyu@163.com> - 0.17.151-1
 - Enable Wi-Fi power_save in the balanced profile (use performance when
   low-latency streaming is needed).
