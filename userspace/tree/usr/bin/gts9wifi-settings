@@ -24,7 +24,6 @@ PROTECT = '/usr/libexec/gts9wifi-protect'
 CAMERA_CALIB = '/usr/libexec/gts9wifi-camera-calib'
 IME = '/usr/libexec/gts9wifi-ime'
 ZH_TRANSLATIONS = '/usr/libexec/gts9wifi-zh-translations'
-OFFICE = '/usr/libexec/gts9wifi-office'
 LIBREPODS = '/usr/libexec/gts9wifi-librepods'
 WIDEVINE = '/usr/libexec/gts9wifi-widevine'
 SPEN_BUTTON = '/usr/libexec/gts9wifi-spen-button'
@@ -421,10 +420,6 @@ class Settings(Adw.Application):
             active=self.show_direct_speaker_enabled())
         self.show_direct_row.connect('notify::active', self.show_direct_speaker_toggled)
         applications.add(self.show_direct_row)
-        self.action_row(applications, 'ONLYOFFICE 办公套件',
-            '卸载 LibreOffice（RPM 或 Flatpak，如存在），下载并安装 '
-            'ONLYOFFICE 官方 aarch64 RPM（约 270 MB）。',
-            '安装', self.install_onlyoffice)
         self.action_row(applications, 'LibrePods（AirPods 伴侣）',
             '从本仓库 GitHub Releases 安装 aarch64 版 LibrePods，并配置 BlueZ Apple DeviceID'
             '（支持降噪切换、电量显示与入耳检测）。',
@@ -668,13 +663,6 @@ class Settings(Adw.Application):
             '并重装缺少中文翻译的软件包（可能需要下载数百MB）。'
             '注销并重新登录后界面语言生效；部分移植工具仍为英文。',
             lambda: self.open_terminal(['bash', '-lc', command]))
-
-    def install_onlyoffice(self):
-        self.confirm_simple(
-            '安装ONLYOFFICE？',
-            '将卸载LibreOffice，然后从ONLYOFFICE'
-            ' 官方源下载aarch64版RPM包并安装',
-            lambda: self.open_terminal([OFFICE]))
 
     def install_librepods(self):
         self.confirm_simple(

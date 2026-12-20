@@ -137,32 +137,32 @@ apply_profile() { # apply_profile <name>
     [ "$profile" = sticky ] && profile=balanced
     case "$profile" in
         powersave)
-            # Low-power EAS: strict mid/prime caps + uclamp_max=384, rt=0 so
-            # RT/threaded-IRQ wakeups do not pin little/mid clusters to max OPP;
-            # GPU <= 401 MHz @ 15 ms, Wi-Fi powersave on, teo cpuidle if built.
+            # Low-power EAS: strict little/mid/prime caps + uclamp_max=384, rt=0
+            # so RT/threaded-IRQ wakeups do not pin little/mid clusters to max
+            # OPP; GPU <= 295 MHz @ 50 ms, Wi-Fi powersave on, teo cpuidle.
             set_cpu_schedutil 2000 6000 10000
             set_cpu_min_freqs reset
             set_boost 0
-            set_cpu_max_freqs 1785600 1401600 1363200
+            set_cpu_max_freqs 1344000 1401600 1363200
             set_uclamp 384 0
-            set_gpu 220000000 401000000 15
+            set_gpu 220000000 295000000 50
             set_wifi on
             set_cpuidle teo
             ;;
         balanced)
-            # SM8550 TSMC N4P sweet-spot EAS for 120 Hz desktop: do not cap
-            # uclamp_max globally so Mutter/GNOME transitions can briefly burst
-            # onto CPU7 within the 8.3 ms frame budget and return to sleep;
-            # rt_min_default=0 so threaded IRQs / display workers scale by real
-            # util instead of pinning little/mid clusters to max OPP.
+            # Efficiency-first SM8550 EAS for 120 Hz desktop (Plan B): keep
+            # responsive schedutil rate limits (1/2/4 ms) for daily UI, cap X3
+            # at 2092.8 MHz to trim the 2.34 GHz spike, keep rt_min_default=0,
+            # and cap GPU at 295 MHz @ 10 ms poll (trading slight stutter in
+            # heavy Blur My Shell Overview animations for lower power).
             # Enable Wi-Fi 802.11 power_save in balanced for idle savings;
             # switch to performance for latency-sensitive game streaming.
             set_cpu_schedutil 1000 2000 4000
             set_cpu_min_freqs reset
             set_boost 0
-            set_cpu_max_freqs 1555200 2054400 2342400
+            set_cpu_max_freqs 1555200 2054400 2092800
             set_uclamp 1024 0
-            set_gpu 220000000 475000000 10
+            set_gpu 220000000 295000000 10
             set_wifi on
             set_cpuidle teo
             ;;
