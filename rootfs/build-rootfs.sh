@@ -115,8 +115,10 @@ if [ "$desktop" = "gnome" ]; then
     # as weak deps that install_weak_deps=False strips.  Missing, Pango
     # resolves "Adwaita Mono" to proportional Noto Sans and every terminal
     # renders letterspaced (verified on hardware, 2026-09-05).
+    # Install adw-gtk3-theme so legacy GTK3 apps (e.g. LibreOffice) match
+    # libadwaita styling out of the box.
     dnf -y --installroot="$rootfs" --use-host-config --setopt=tsflags=nodocs \
-        install adwaita-mono-fonts adwaita-sans-fonts
+        install adwaita-mono-fonts adwaita-sans-fonts adw-gtk3-theme
     # The camera stack: the Workstation group installs no libcamera userspace
     # at all — Snapshot reaches cameras through PipeWire's libcamera monitor,
     # so without these the app reports "connect a camera" while the kernel
