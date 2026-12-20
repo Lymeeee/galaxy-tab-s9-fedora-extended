@@ -165,11 +165,11 @@ MODULE_PARM_DESC(live_pps_refresh,
 #define SM5440_PUMP_PATH_MILLIOHM	150
 #define SM5440_EXTRA_HEADROOM_MV	200
 /*
- * The vendor's own ceiling: its dc_vbus_ovp_th is 11 V.  Allow up to 10.7 V
- * (300 mV margin below hardware VBUS_OVP) so high-resistance long cables can
+ * The vendor's own ceiling: its dc_vbus_ovp_th is 11 V.  Allow up to 10.8 V
+ * (200 mV margin below hardware VBUS_OVP) so high-resistance long cables can
  * pull extra IR-drop compensation safely without tripping OVP on sudden load-off.
  */
-#define SM5440_MAX_PPS_MV		10700
+#define SM5440_MAX_PPS_MV		10800
 
 /*
  * Direct charging is opt-in.
