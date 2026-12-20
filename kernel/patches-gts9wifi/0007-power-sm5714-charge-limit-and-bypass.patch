@@ -17,7 +17,7 @@ while paused, a paused path refuses the SM5440 direct charger, and
 sm5714_battery_fast_charge_enabled() reports off so an active pump hands
 the pack back within one SM5440 poll.
 
-charge_limit (80 % / 75 %) and charge_bypass are 0/1 device attributes
+charge_limit (90 % / 85 %) and charge_bypass are 0/1 device attributes
 for the gnome-gts9wifi settings page, which only handles switches.
 
 ---
@@ -28,9 +28,9 @@ for the gnome-gts9wifi settings page, which only handles switches.
  
  #define SM5714_POLL_INTERVAL_MS		1000
  #define SM5714_IDLE_POLL_INTERVAL_MS	5000
-+/* The charge limit toggle: stop at 80 %, resume below 75 %. */
-+#define SM5714_LIMIT_END_DEFAULT	80
-+#define SM5714_LIMIT_START_DEFAULT	75
++/* The charge limit toggle: stop at 90 %, resume below 85 %. */
++#define SM5714_LIMIT_END_DEFAULT	90
++#define SM5714_LIMIT_START_DEFAULT	85
  #define SM5714_CAPACITY_POLL_DIVIDER	10
  #define SM5714_IDLE_CAPACITY_POLL_DIVIDER 2
  
@@ -256,7 +256,7 @@ for the gnome-gts9wifi settings page, which only handles switches.
  
 +/*
 + * 0/1 switches for the gnome-gts9wifi settings page (gts9wifi-device-control
-+ * only handles booleans): charge_limit is the 80 % / 75 % band on the
++ * only handles booleans): charge_limit is the 90 % / 85 % band on the
 + * standard thresholds, charge_bypass is charge_behaviour inhibit-charge.
 + */
 +static ssize_t charge_limit_show(struct device *dev,
@@ -281,7 +281,7 @@ for the gnome-gts9wifi settings page, which only handles switches.
 +
 +	sm->end_threshold = enabled ? SM5714_LIMIT_END_DEFAULT : 100;
 +	sm->start_threshold = SM5714_LIMIT_START_DEFAULT;
-+	dev_info(dev, "charge limit %s\n", enabled ? "80 %" : "off");
++	dev_info(dev, "charge limit %s\n", enabled ? "90 %" : "off");
 +	sm5714_charge_control_changed(sm);
 +
 +	return count;

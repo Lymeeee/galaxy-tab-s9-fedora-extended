@@ -34,7 +34,7 @@
 | 开关名 | 默认值 | 说明 | 底层实现 |
 |---|---|---|---|
 | `fast-charge` | `1`（开） | 允许与充电器握手更高功率（最高 45W PPS），建议使用 5A 线缆 | `/sys/bus/i2c/devices/6-0049/fast_charge` |
-| `charge-limit` | `0`（关） | 电池保护：充至 80% 停止充电，跌破 75% 后恢复 | `/sys/bus/i2c/devices/6-0049/charge_limit` |
+| `charge-limit` | `0`（关） | 电池保护：充至 90% 停止充电，跌破 85% 后恢复 | `/sys/bus/i2c/devices/6-0049/charge_limit` |
 | `charge-bypass` | `0`（关） | 充电旁路：插电时直接由充电器给系统供电、不经过电池 | `/sys/bus/i2c/devices/6-0049/charge_bypass` |
 | `charge-full-bypass` | `1`（开） | 充满后自动切换旁路直供电，电量低于 95% 后恢复充电 | `/var/lib/gts9wifi/charge-full-bypass`（由守护服务监控） |
 | `charge-hold` | `1`（开） | 息屏直充：插电息屏时保持 SM5440 PPS 直充，充到 90% 后转入深度休眠 | `/var/lib/gts9wifi/charge-hold` + `4-0063/charge_hold` |
