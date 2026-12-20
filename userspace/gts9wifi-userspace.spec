@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.163
+Version:        0.17.164
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -409,6 +409,10 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Mon Dec 21 2026 Lymeeee <mr_xunyu@163.com> - 0.17.164-1
+- gts9wifi-device-control: update charge-limit label/description from 80%/75%
+  to 90%/85% to match the updated sm5714 kernel default.
+
 * Sun Dec 20 2026 Lymeeee <mr_xunyu@163.com> - 0.17.163-1
 - gts9wifi-power: lower balanced X3 cap to 1977.6 MHz and relax schedutil
   rate_limit_us to 2/4/6 ms; keep GPU at 220-401 MHz @ 9 ms.

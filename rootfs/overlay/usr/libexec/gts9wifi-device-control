@@ -25,7 +25,7 @@ state_dir=/var/lib/gts9wifi
 # name|group|label|description|default|sysfs path or state:NAME
 CONTROLS='
 fast-charge|Power|Fast charging|Charges the battery faster by drawing more power from your charger. A 5 A USB-C cable is recommended.|1|/sys/bus/i2c/devices/6-0049/fast_charge
-charge-limit|Power|Limit charging to 80 %|Protects the battery: charging stops at 80 % and resumes below 75 %.|0|/sys/bus/i2c/devices/6-0049/charge_limit
+charge-limit|Power|Limit charging to 90 %|Protects the battery: charging stops at 90 % and resumes below 85 %.|0|/sys/bus/i2c/devices/6-0049/charge_limit
 charge-bypass|Power|Charging bypass|On the charger, run the tablet from the cable and leave the battery alone (for long gaming or video sessions).|0|/sys/bus/i2c/devices/6-0049/charge_bypass
 charge-full-bypass|Power|Bypass when full|Once the battery reaches 100 %, stop charging and run from the charger. Charging resumes below 95 %.|1|state:charge-full-bypass
 '
