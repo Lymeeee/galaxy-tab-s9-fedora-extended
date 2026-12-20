@@ -150,18 +150,19 @@ apply_profile() { # apply_profile <name>
             set_cpuidle teo
             ;;
         balanced)
-            # SM8550 TSMC N4P sweet-spot EAS for 120 Hz desktop: keep
-            # responsive schedutil rate limits (1/2/4 ms), cap clusters at
-            # their efficiency sweet spots (1555.2 / 2054.4 / 2342.4 MHz),
-            # boost=0, rt_min_default=0 so idle/IRQ wakes burn minimal power,
-            # and run GPU at 220-401 MHz @ 9 ms poll (just above one 8.33 ms
-            # 120 Hz frame to avoid sub-frame jitter while saving power).
+            # SM8550 TSMC N4P sweet-spot EAS for 120 Hz desktop: use
+            # balanced schedutil rate limits (2/4/6 ms) to filter brief
+            # spikes, cap clusters at their efficiency/performance balance
+            # points (1555.2 / 2054.4 / 1977.6 MHz), boost=0, rt_min_default=0
+            # so idle/IRQ wakes burn minimal power, and run GPU at 220-401 MHz
+            # @ 9 ms poll (just above one 8.33 ms 120 Hz frame to avoid
+            # sub-frame jitter while saving power).
             # Enable Wi-Fi 802.11 power_save in balanced for idle savings;
             # switch to performance for latency-sensitive game streaming.
-            set_cpu_schedutil 1000 2000 4000
+            set_cpu_schedutil 2000 4000 6000
             set_cpu_min_freqs reset
             set_boost 0
-            set_cpu_max_freqs 1555200 2054400 2342400
+            set_cpu_max_freqs 1555200 2054400 1977600
             set_uclamp 1024 0
             set_gpu 220000000 401000000 9
             set_wifi on
