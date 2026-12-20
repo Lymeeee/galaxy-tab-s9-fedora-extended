@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.161
+Version:        0.17.162
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -409,6 +409,9 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Sun Dec 20 2026 Lymeeee <mr_xunyu@163.com> - 0.17.162-1
+- gts9wifi-power: bump balanced GPU cap from 348 MHz to 401 MHz @ 9 ms.
+
 * Sun Dec 20 2026 Lymeeee <mr_xunyu@163.com> - 0.17.161-1
 - gts9wifi-power: finalize balanced at the SM8550 CPU sweet spot
   (1555.2 / 2054.4 / 2342.4 MHz, boost=0, rt_min_default=0, 1/2/4 ms

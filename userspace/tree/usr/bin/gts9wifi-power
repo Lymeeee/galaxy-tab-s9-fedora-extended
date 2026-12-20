@@ -154,7 +154,7 @@ apply_profile() { # apply_profile <name>
             # responsive schedutil rate limits (1/2/4 ms), cap clusters at
             # their efficiency sweet spots (1555.2 / 2054.4 / 2342.4 MHz),
             # boost=0, rt_min_default=0 so idle/IRQ wakes burn minimal power,
-            # and run GPU at 220-348 MHz @ 9 ms poll (just above one 8.33 ms
+            # and run GPU at 220-401 MHz @ 9 ms poll (just above one 8.33 ms
             # 120 Hz frame to avoid sub-frame jitter while saving power).
             # Enable Wi-Fi 802.11 power_save in balanced for idle savings;
             # switch to performance for latency-sensitive game streaming.
@@ -163,7 +163,7 @@ apply_profile() { # apply_profile <name>
             set_boost 0
             set_cpu_max_freqs 1555200 2054400 2342400
             set_uclamp 1024 0
-            set_gpu 220000000 348000000 9
+            set_gpu 220000000 401000000 9
             set_wifi on
             set_cpuidle teo
             ;;
