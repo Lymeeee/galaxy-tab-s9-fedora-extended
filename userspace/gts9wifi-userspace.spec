@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.159
+Version:        0.17.160
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -287,7 +287,6 @@ fi
 %{_libexecdir}/gts9wifi-camera-resume
 %{_libexecdir}/gts9wifi-camera-calib
 %{_libexecdir}/gts9wifi-mem-sleep
-%{_libexecdir}/gts9wifi-office
 %{_libexecdir}/gts9wifi-librepods
 %{_libexecdir}/gts9wifi-widevine
 %{_libexecdir}/gts9wifi-device-name
@@ -410,6 +409,17 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Sun Dec 20 2026 Lymeeee <mr_xunyu@163.com> - 0.17.160-1
+- gts9wifi-power: tighten efficiency tuning in balanced and powersave:
+  fix inverted powersave policy0 cap (1785.6 -> 1344 MHz) and drop GPU to
+  <= 295 MHz @ 50 ms; in balanced, keep schedutil rate_limit_us at
+  1000/2000/4000 us for daily responsiveness, cap policy7 (X3) at
+  2092.8 MHz, and cap GPU at 295 MHz @ 10 ms.
+- zram-generator: switch compression-algorithm from zstd to lzo-rle to
+  lower CPU energy under multi-app swap while keeping better ratio than lz4.
+- gts9wifi-settings: remove the ONLYOFFICE swap action and helper script
+  (gts9wifi-office); rootfs already ships Fedora Workstation's LibreOffice.
+
 * Fri Dec 18 2026 Lymeeee <mr_xunyu@163.com> - 0.17.159-1
 - 90-gts9wifi-usb-pm.rules: enable runtime PM (power/control=auto) on
   88e8000.phy (QMP combo PHY) now that kernel fixes guard DP Alt Mode and
