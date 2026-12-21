@@ -1,6 +1,11 @@
 name: Kernel build
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'kernel/**'
+      - '.github/workflows/kernel.yml'
   workflow_dispatch:
     inputs:
       firmware_url:
@@ -18,6 +23,8 @@ on:
 
 env:
   KVER: 7.3.6-gts9wifi
+  FIRMWARE_URL: ${{ inputs.firmware_url || 'https://api.github.com/repos/Lymeeee/galaxy-tab-s9-fedora-extended/releases/assets/723491599' }}
+  FIRMWARE_SHA256: ${{ inputs.firmware_sha256 || '30cace40556fdaf1577c76bedc1b1a6236f4acc23e9300253b3834fa7ed4bab5' }}
 
 permissions:
   contents: write
@@ -62,7 +69,7 @@ jobs:
         run: |
           curl -sfL --max-time 60 -r 0-1023 -o /dev/null \
             -H "Accept: application/octet-stream" \
-            "${{ inputs.firmware_url }}"
+            "${{ env.FIRMWARE_URL }}"
 
       - name: Build kernel RPM, initramfs, boot bundle and TWRP zip
         run: |
@@ -71,8 +78,8 @@ jobs:
             -e BUILD_ID \
             -e BUILD_SHA='${{ github.sha }}' \
             -e BUILD_RUN='${{ github.run_id }}' \
-            -e FIRMWARE_URL='${{ inputs.firmware_url }}' \
-            -e FIRMWARE_SHA256='${{ inputs.firmware_sha256 }}' \
+            -e FIRMWARE_URL='${{ env.FIRMWARE_URL }}' \
+            -e FIRMWARE_SHA256='${{ env.FIRMWARE_SHA256 }}' \
             -v "$PWD:/work" -w /work \
             quay.io/fedora/fedora:44 \
             bash -lc '
