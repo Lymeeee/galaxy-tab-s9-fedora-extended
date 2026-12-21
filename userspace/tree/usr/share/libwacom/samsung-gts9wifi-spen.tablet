@@ -25,7 +25,7 @@ ModelName=EJ-PX710
 DeviceMatch=i2c|056a|0000;i2c|0000|0000
 Class=ISDV4
 Width=236
-Height=147
+Height=148
 IntegratedIn=Display;System
 Styli=@samsung-spen;
 

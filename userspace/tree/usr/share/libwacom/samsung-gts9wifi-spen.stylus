@@ -10,5 +10,5 @@
 Name=Samsung S Pen
 Group=samsung-spen
 Buttons=1
-Axes=Pressure;
+Axes=Tilt;Pressure;Distance;
 Type=Mobile
