@@ -989,7 +989,6 @@ class Service(dbus.service.Object):
                 return max(2, int(self.last_connect_at - now) + 1)
             self.battery.update(None, None)
             return None
-            return True
 
         if not self.dock_seen:
             self.dock_seen = True

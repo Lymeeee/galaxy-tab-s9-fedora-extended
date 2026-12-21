@@ -6,11 +6,10 @@
 // /run/gts9wifi/spen-battery so the notice can show a percentage too.
 
 import Gio from 'gi://Gio';
-import GLib from 'gi://GLib';
+import GUdev from 'gi://GUdev';
 
 const SUPPLY = '/sys/class/power_supply/gts9wifi-spen';
 const BATTERY_STATE = '/run/gts9wifi/spen-battery';
-const POLL_SECONDS = 1;
 
 function readFile(path) {
     try {
@@ -24,35 +23,43 @@ function readFile(path) {
 export class SpenOsd {
     constructor(osd) {
         this._osd = osd;
-        this._pollId = 0;
+        this._client = null;
+        this._ueventId = 0;
         this._docked = null;
     }
 
     enable() {
         this._docked = readFile(`${SUPPLY}/present`) === '1';
-        this._pollId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT,
-            POLL_SECONDS, () => {
-                this._poll();
-                return GLib.SOURCE_CONTINUE;
-            });
+        this._client = new GUdev.Client({subsystems: ['power_supply']});
+        this._ueventId = this._client.connect('uevent', (_client, action, device) => {
+            if ((action !== 'change' && action !== 'add') ||
+                device.get_name() !== 'gts9wifi-spen')
+                return;
+            this._onUevent(device);
+        });
     }
 
     disable() {
-        if (this._pollId) {
-            GLib.source_remove(this._pollId);
-            this._pollId = 0;
+        if (this._client && this._ueventId) {
+            this._client.disconnect(this._ueventId);
+            this._ueventId = 0;
         }
+        this._client = null;
     }
 
-    _poll() {
-        const docked = readFile(`${SUPPLY}/present`) === '1';
+    _onUevent(device) {
+        const present = device.get_property('POWER_SUPPLY_PRESENT') ??
+            readFile(`${SUPPLY}/present`);
+        const docked = present === '1';
         if (docked === this._docked)
             return;
         this._docked = docked;
-        this._notify(docked);
+        const status = device.get_property('POWER_SUPPLY_STATUS') ??
+            readFile(`${SUPPLY}/status`);
+        this._notify(docked, status);
     }
 
-    _notify(docked) {
+    _notify(docked, rawStatus = null) {
         const battery = this._battery();
 
         if (!docked) {
@@ -63,7 +70,7 @@ export class SpenOsd {
         }
 
         const suffix = battery === null ? '' : ` ${battery}%`;
-        const status = readFile(`${SUPPLY}/status`);
+        const status = (rawStatus ?? readFile(`${SUPPLY}/status`))?.toLowerCase();
         if (status === 'full') {
             this._osd.show('battery-level-100-symbolic',
                 `S Pen 已充满 ${battery ?? 100}%`, battery ?? 100);
