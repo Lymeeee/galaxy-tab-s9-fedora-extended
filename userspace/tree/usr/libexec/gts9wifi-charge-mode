@@ -25,9 +25,12 @@ STATE_FILE = os.path.join(STATE_DIR, 'gts9wifi-charge-mode.state')
 POWER_KEY_MARK = os.path.join(STATE_DIR, 'gts9wifi-power-key-wake')
 GSD_RESTORE = '/var/lib/gts9wifi/charge-mode-gsd'
 SWITCH = '/var/lib/gts9wifi/charge-hold'
+FULL_BYPASS_SWITCH = '/var/lib/gts9wifi/charge-full-bypass'
 HOLD = '/sys/bus/i2c/devices/4-0063/charge_hold'
 HOLD_STATUS = '/sys/bus/i2c/devices/4-0063/charge_hold_status'
 FAST = '/sys/bus/i2c/devices/6-0049/fast_charge'
+LIMIT = '/sys/bus/i2c/devices/6-0049/charge_limit'
+BYPASS = '/sys/bus/i2c/devices/6-0049/charge_bypass'
 USB = '/sys/class/power_supply/sm5714-usb'
 BAT = '/sys/class/power_supply/sm5714-battery'
 DPMS = '/sys/class/drm/card0-DSI-1/dpms'
@@ -72,6 +75,18 @@ def switch_on():
     return read_text(SWITCH, '1') != '0'
 
 
+def limit_on():
+    return read_text(LIMIT, '0') == '1'
+
+
+def full_bypass_on():
+    return read_text(FULL_BYPASS_SWITCH, '1') != '0'
+
+
+def bypass_active():
+    return read_text(BYPASS, '0') == '1'
+
+
 def irq_for(action):
     try:
         with open('/proc/interrupts') as f:
@@ -107,6 +122,8 @@ class ChargeMode:
         self.suspend_pending = 0
         self.sleep_asleep = None
         self.inhibit_fd = None
+        self.guard_inhibit_fd = None
+        self.guard_active = None
         self.profile_cookie = None
         self.wake_grace_until = 0.0
         self.nopps_ac = False
@@ -134,6 +151,9 @@ class ChargeMode:
         self.switch_mon = Gio.File.new_for_path(SWITCH).monitor_file(
             Gio.FileMonitorFlags.NONE, None)
         self.switch_mon.connect('changed', lambda *a: self.kick())
+        self.full_bypass_mon = Gio.File.new_for_path(
+            FULL_BYPASS_SWITCH).monitor_file(Gio.FileMonitorFlags.NONE, None)
+        self.full_bypass_mon.connect('changed', lambda *a: self.kick())
         self.kick()
         _unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self.quit)
         _unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self.quit)
@@ -212,6 +232,64 @@ class ChargeMode:
                 os.close(fd)
             except OSError:
                 pass
+
+    def guard_reason(self):
+        if read_int(USB + '/online') != 1 or bypass_active():
+            return None
+        capacity = read_int(BAT + '/capacity')
+        if capacity is None:
+            return None
+        if limit_on():
+            if capacity < THRESHOLD:
+                return f'charge-limit cap={capacity}% < {THRESHOLD}%'
+            return None
+        if full_bypass_on():
+            status = read_text(BAT + '/status', '')
+            if capacity < 100 and status != 'Full':
+                return f'full-bypass cap={capacity}% status={status or "unknown"}'
+        return None
+
+    def acquire_guard_inhibit(self, reason):
+        if self.guard_inhibit_fd is not None:
+            return
+        try:
+            res, fd_list = self.system.call_with_unix_fd_list_sync(
+                'org.freedesktop.login1', '/org/freedesktop/login1',
+                'org.freedesktop.login1.Manager', 'Inhibit',
+                GLib.Variant('(ssss)', (
+                    'sleep:handle-lid-switch',
+                    'gts9wifi-charge-mode',
+                    'Prevent deep suspend while charging with charge limit or full bypass enabled',
+                    'block',
+                )),
+                GLib.VariantType('(h)'),
+                Gio.DBusCallFlags.NONE, 1000, None, None)
+            if fd_list is not None:
+                self.guard_inhibit_fd = fd_list.get(res.unpack()[0])
+                self.guard_active = reason
+                log(f'sleep blocked while charging: {reason}')
+        except GLib.Error as e:
+            log(f'cannot acquire charge-guard sleep inhibitor: {e.message}')
+
+    def release_guard_inhibit(self):
+        fd = self.guard_inhibit_fd
+        self.guard_inhibit_fd = None
+        was_active = self.guard_active
+        self.guard_active = None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if was_active is not None:
+            log(f'sleep block released (was: {was_active})')
+
+    def update_guard_inhibit(self):
+        reason = self.guard_reason()
+        if reason:
+            self.acquire_guard_inhibit(reason)
+        else:
+            self.release_guard_inhibit()
 
     def acquire_power_saver(self):
         if self.profile_cookie is not None:
@@ -377,6 +455,8 @@ class ChargeMode:
         return False
 
     def tick(self):
+        self.update_guard_inhibit()
+
         if not os.path.exists(HOLD):
             if self.engaged:
                 self.release('driver unavailable')
@@ -473,9 +553,14 @@ class ChargeMode:
         return True
 
     def want_poll(self):
-        return (os.path.exists(HOLD) and switch_on() and
-                (read_int(USB + '/online') == 1 or self.engaged or
-                 time.monotonic() < self.wake_grace_until))
+        online = read_int(USB + '/online') == 1
+        pps_poll = (os.path.exists(HOLD) and switch_on() and
+                    (online or self.engaged or
+                     time.monotonic() < self.wake_grace_until))
+        guard_poll = (self.guard_inhibit_fd is not None or
+                      (online and (limit_on() or full_bypass_on()) and
+                       not bypass_active()))
+        return pps_poll or guard_poll
 
     def update_poll(self):
         want = self.want_poll()
@@ -511,6 +596,9 @@ class ChargeMode:
         if args.unpack()[0]:
             self.sleep_asleep = asleep()
             return
+        guard = self.guard_reason()
+        if guard:
+            self.acquire_guard_inhibit(guard)
         # On resume, grab the sleep/lid inhibitor synchronously before logind
         # can immediately re-suspend a closed-lid tablet woken by AC attach.
         if switch_on():
@@ -569,6 +657,7 @@ class ChargeMode:
 
     def quit(self):
         self.release('service stop')
+        self.release_guard_inhibit()
         if self.timeout:
             GLib.source_remove(self.timeout)
             self.timeout = 0
@@ -584,6 +673,8 @@ def main():
         mode.saved_gsd = None
         mode.engaged = False
         mode.inhibit_fd = None
+        mode.guard_inhibit_fd = None
+        mode.guard_active = None
         mode.profile_cookie = None
         mode.wake_grace_until = 0.0
         mode.gsd = Gio.Settings.new(GSD_SCHEMA)
@@ -597,6 +688,7 @@ def main():
         loop.run()
     finally:
         mode.release('exit')
+        mode.release_guard_inhibit()
     return 0
 
 
