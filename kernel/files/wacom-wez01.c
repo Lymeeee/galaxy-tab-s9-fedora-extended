@@ -117,6 +117,8 @@ enum wez01_charge_state {
 
 /* 100 units/mm across the 11" panel's active area; libinput requires it */
 #define WEZ01_RES_UNITS_PER_MM		100
+/* evdev tilt resolution is units/radian; 57 ≈ 180/pi (1 unit = 1 degree) */
+#define WEZ01_TILT_RES_UNITS_PER_RAD	57
 
 /*
  * The controller can fall silent without ever sending an out-of-range
@@ -151,11 +153,20 @@ struct wacom_wez01 {
 };
 
 static atomic_t wez01_pen_proximity = ATOMIC_INIT(0);
-static atomic_t wez01_touch_suppression = ATOMIC_INIT(1);
+
+static bool touch_suppression = true;
+module_param(touch_suppression, bool, 0644);
+MODULE_PARM_DESC(touch_suppression,
+		 "Suppress touchscreen input while S Pen is in proximity (default: true)");
+
+static unsigned int proximity_timeout_ms = WEZ01_PROXIMITY_TIMEOUT_MS;
+module_param(proximity_timeout_ms, uint, 0644);
+MODULE_PARM_DESC(proximity_timeout_ms,
+		 "S Pen proximity release timeout in ms (default: 250, clamped to 20..2000)");
 
 bool wacom_wez01_should_suppress_touch(void)
 {
-	return atomic_read(&wez01_touch_suppression) &&
+	return READ_ONCE(touch_suppression) &&
 	       atomic_read(&wez01_pen_proximity);
 }
 EXPORT_SYMBOL_GPL(wacom_wez01_should_suppress_touch);
@@ -614,13 +625,18 @@ static irqreturn_t wacom_wez01_irq_handler(int irq, void *dev_id)
 	input_report_abs(w->input, ABS_PRESSURE,
 			 ((data[5] & 0x0f) << 8) | data[6]);
 	input_report_abs(w->input, ABS_DISTANCE, data[7]);
-	input_report_abs(w->input, ABS_TILT_X, (s8)data[8]);
-	input_report_abs(w->input, ABS_TILT_Y, (s8)data[9]);
+	/*
+	 * Apply the same landscape rotation as X/Y coordinates:
+	 * raw tilt Y (+right) -> ABS_TILT_X, raw tilt X (+up) -> -ABS_TILT_Y.
+	 */
+	input_report_abs(w->input, ABS_TILT_X, (s8)data[9]);
+	input_report_abs(w->input, ABS_TILT_Y, -(int)(s8)data[8]);
 	input_sync(w->input);
 	w->prox = true;
 	atomic_set(&wez01_pen_proximity, 1);
 	mod_timer(&w->prox_timer,
-		  jiffies + msecs_to_jiffies(WEZ01_PROXIMITY_TIMEOUT_MS));
+		  jiffies + msecs_to_jiffies(clamp(READ_ONCE(proximity_timeout_ms),
+						   20U, 2000U)));
 
 	return IRQ_HANDLED;
 }
@@ -734,12 +750,14 @@ static int wacom_wez01_probe(struct i2c_client *client)
 	input_set_abs_params(input, ABS_Y, 0, w->max_x, 0, 0);
 	input_set_abs_params(input, ABS_PRESSURE, 0, w->max_pressure, 0, 0);
 	input_set_abs_params(input, ABS_DISTANCE, 0, w->max_height, 0, 0);
-	input_set_abs_params(input, ABS_TILT_X, -w->max_tilt_x, w->max_tilt_x,
+	input_set_abs_params(input, ABS_TILT_X, -w->max_tilt_y, w->max_tilt_y,
 			     0, 0);
-	input_set_abs_params(input, ABS_TILT_Y, -w->max_tilt_y, w->max_tilt_y,
+	input_set_abs_params(input, ABS_TILT_Y, -w->max_tilt_x, w->max_tilt_x,
 			     0, 0);
 	input_abs_set_res(input, ABS_X, WEZ01_RES_UNITS_PER_MM);
 	input_abs_set_res(input, ABS_Y, WEZ01_RES_UNITS_PER_MM);
+	input_abs_set_res(input, ABS_TILT_X, WEZ01_TILT_RES_UNITS_PER_RAD);
+	input_abs_set_res(input, ABS_TILT_Y, WEZ01_TILT_RES_UNITS_PER_RAD);
 
 	__set_bit(INPUT_PROP_DIRECT, input->propbit);
 

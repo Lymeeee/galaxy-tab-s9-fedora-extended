@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.165
+Version:        0.17.166
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -409,6 +409,10 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Mon Dec 21 2026 Lymeeee <mr_xunyu@163.com> - 0.17.166-1
+- libwacom: declare Tilt and Distance axes on Samsung S Pen stylus and
+  align tablet physical height to 148 mm.
+
 * Mon Dec 21 2026 Lymeeee <mr_xunyu@163.com> - 0.17.165-1
 - gts9wifi-charge-mode: block deep suspend while charging on AC whenever the
   90% charge limit (below 90%) or full-charge bypass (before full/bypass) is
