@@ -31,6 +31,12 @@ SPEN_BUTTON_CONF = '/etc/gts9wifi/spen-button'
 LOGGING = '/usr/libexec/gts9wifi-logging'
 LOGGING_FLAG = '/etc/gts9wifi/logging-off'
 SPEN_BUTTON_DEFAULT = 'KEY_PAGEDOWN'
+CHARGE_LIMIT_PRESETS = [
+    ('off', '关闭（充满 100%，满电自动旁路）'),
+    ('90', '最大化能量（90% 停 / 85% 充）'),
+    ('80', '平衡（80% 停 / 75% 充）'),
+    ('60', '工作站模式（60% 停 / 55% 充）'),
+]
 SPEN_BUTTON_PRESETS = [
     ('下一页', 'KEY_PAGEDOWN'),
     ('上一页', 'KEY_PAGEUP'),
@@ -143,6 +149,52 @@ class Settings(Adw.Application):
                 group = Adw.PreferencesGroup(title='充电控制')
                 groups[control['group']] = group
                 page.add(group)
+            if control['name'] == 'charge-limit':
+                values = [v for v, _label in CHARGE_LIMIT_PRESETS]
+                labels = Gtk.StringList.new(
+                    [label for _v, label in CHARGE_LIMIT_PRESETS])
+                selected = values.index(control['value']) \
+                    if control['value'] in values else 0
+                row = Adw.ComboRow(
+                    title='电池保护',
+                    subtitle=control['description'],
+                    model=labels,
+                    selected=selected)
+                guard = {'busy': False}
+                state = {'index': selected}
+
+                def changed(row, _pspec, control=control, guard=guard,
+                            state=state, values=values):
+                    if guard['busy']:
+                        return
+                    idx = row.get_selected()
+                    if idx < 0 or idx >= len(values):
+                        return
+                    prev = state['index']
+                    new_val = values[idx]
+                    guard['busy'] = True
+                    row.set_sensitive(False)
+
+                    def worker():
+                        result = run([DEVICE_CONTROL, 'set', control['name'], new_val])
+                        GLib.idle_add(finish, result)
+
+                    def finish(result):
+                        guard['busy'] = False
+                        row.set_sensitive(True)
+                        if result is None or result.returncode != 0:
+                            guard['busy'] = True
+                            row.set_selected(prev)
+                            guard['busy'] = False
+                        else:
+                            state['index'] = idx
+                        return False
+
+                    threading.Thread(target=worker, daemon=True).start()
+
+                row.connect('notify::selected', changed)
+                groups[control['group']].add(row)
+                continue
             row = Adw.SwitchRow(
                 title=control['label'],
                 subtitle=control['description'],
@@ -263,7 +315,8 @@ class Settings(Adw.Application):
             name, group, label, description, value = parts
             controls.append({
                 'name': name, 'group': group, 'label': label,
-                'description': description, 'active': value == '1',
+                'description': description, 'value': value,
+                'active': value == '1',
             })
         return controls
 

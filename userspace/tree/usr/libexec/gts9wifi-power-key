@@ -349,7 +349,13 @@ class PowerKey:
             cap = int(read('/sys/class/power_supply/sm5714-battery/capacity') or '100')
         except ValueError:
             return False
-        return cap < 90 and os.path.exists('/sys/bus/i2c/devices/4-0063/charge_hold')
+        raw_thr = read('/sys/class/power_supply/sm5714-battery/charge_control_end_threshold')
+        try:
+            end_thr = int(raw_thr) if raw_thr is not None else (
+                90 if read('/sys/bus/i2c/devices/6-0049/charge_limit') == '1' else 100)
+        except ValueError:
+            end_thr = 90 if read('/sys/bus/i2c/devices/6-0049/charge_limit') == '1' else 100
+        return cap < min(end_thr, 90) and os.path.exists('/sys/bus/i2c/devices/4-0063/charge_hold')
 
     def blank_display(self):
         try:

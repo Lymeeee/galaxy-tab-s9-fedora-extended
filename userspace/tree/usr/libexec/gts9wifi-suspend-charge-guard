@@ -28,23 +28,32 @@ bypass=$(read_val /sys/bus/i2c/devices/6-0049/charge_bypass || echo 0)
 
 cap=$(read_val /sys/class/power_supply/sm5714-battery/capacity || true)
 status=$(read_val /sys/class/power_supply/sm5714-battery/status || true)
-limit=$(read_val /sys/bus/i2c/devices/6-0049/charge_limit || echo 0)
+end_thr=$(read_val /sys/class/power_supply/sm5714-battery/charge_control_end_threshold || true)
+if ! is_uint "$end_thr"; then
+	limit=$(read_val /sys/bus/i2c/devices/6-0049/charge_limit || echo 0)
+	if [ "$limit" = "1" ]; then
+		end_thr=90
+	else
+		end_thr=100
+	fi
+fi
+pps_thr=90
+[ "$end_thr" -lt 90 ] && pps_thr=$end_thr
+
 hold=$(read_val /sys/bus/i2c/devices/4-0063/charge_hold || echo 0)
-full_bypass=$(read_val /var/lib/gts9wifi/charge-full-bypass || echo 1)
 
 if is_uint "$cap"; then
-	if [ "$hold" = "1" ] && [ "$cap" -lt 90 ]; then
+	if [ "$hold" = "1" ] && [ "$cap" -lt "$pps_thr" ]; then
 		/usr/bin/logger -t gts9wifi-suspend-charge-guard \
-			"blocking suspend: charge_hold=1 cap=${cap}% < 90%"
+			"blocking suspend: charge_hold=1 cap=${cap}% < ${pps_thr}%"
 		exit 1
 	fi
-	if [ "$limit" = "1" ] && [ "$cap" -lt 90 ]; then
+	if [ "$end_thr" -lt 100 ] && [ "$cap" -lt "$end_thr" ]; then
 		/usr/bin/logger -t gts9wifi-suspend-charge-guard \
-			"blocking suspend: charge_limit=1 cap=${cap}% < 90%"
+			"blocking suspend: charge-limit cap=${cap}% < ${end_thr}%"
 		exit 1
 	fi
-	if [ "$limit" != "1" ] && [ "$full_bypass" != "0" ] && \
-	   [ "$cap" -lt 100 ] && [ "$status" != "Full" ]; then
+	if [ "$end_thr" -ge 100 ] && [ "$cap" -lt 100 ] && [ "$status" != "Full" ]; then
 		/usr/bin/logger -t gts9wifi-suspend-charge-guard \
 			"blocking suspend: full-bypass cap=${cap}% status=${status:-unknown}"
 		exit 1

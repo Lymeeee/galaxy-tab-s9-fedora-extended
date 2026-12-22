@@ -21,6 +21,11 @@ ACTION=="add|change|bind", SUBSYSTEM=="i2c", KERNEL=="6-0049", \
 ACTION=="add|change|bind", SUBSYSTEM=="i2c", KERNEL=="4-0063", \
 	RUN+="/bin/sh -c 'for a in charge_hold charge_hold_status; do f=%S%p/$$a; [ -e $$f ] && chgrp video $$f && chmod 0666 $$f; done; true'"
 
+# Expose standard charge_control thresholds on sm5714-battery to group video
+# so gts9wifi-device-control can switch between off/90/80/60 without root.
+ACTION=="add|change|bind", SUBSYSTEM=="power_supply", KERNEL=="sm5714-battery", \
+	RUN+="/bin/sh -c 'for a in charge_control_start_threshold charge_control_end_threshold; do f=%S%p/$$a; [ -e $$f ] && chgrp video $$f && chmod 0664 $$f; done; true'"
+
 # The user-session charge mode blanks the panel through the DRM connector.
 ACTION=="add|change", SUBSYSTEM=="drm", KERNEL=="card0-DSI-1", \
 	RUN+="/bin/sh -c 'f=/sys/class/drm/card0-DSI-1/dpms; [ -e $$f ] && chgrp video $$f && chmod 0664 $$f; true'"

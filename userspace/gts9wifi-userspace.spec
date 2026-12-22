@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.168
+Version:        0.17.169
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -116,6 +116,7 @@ if command -v update-desktop-database >/dev/null 2>&1; then
 fi
 udevadm control --reload-rules >/dev/null 2>&1 || :
 udevadm trigger --subsystem-match=block >/dev/null 2>&1 || :
+udevadm trigger --subsystem-match=power_supply >/dev/null 2>&1 || :
 # 0.17.2: double-tap-to-wake was removed from the kernel driver.
 rm -f /usr/lib/udev/rules.d/71-gts9wifi-touchscreen-perms.rules
 # 0.17.123: restore Wacom WEZ01 (10-0056) wakeup if 0.17.122 disabled it so
@@ -412,6 +413,18 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Tue Dec 22 2026 Lymeeee <mr_xunyu@163.com> - 0.17.169-1
+- Battery protection tiers: upgrade charge-limit to a 4-option ComboRow
+  (off/100% with always-on full bypass, 90%/85%, 80%/75%, 60%/55%) via
+  charge_control_{end,start}_threshold, keeping backward compatibility with
+  legacy 0/1 saved values.
+- Remove the redundant charge-bypass and charge-full-bypass switches from the
+  settings UI while keeping underlying kernel bypass and always-on 100%->95%
+  gts9wifi-charge-guard behavior intact.
+- Read charge_control_end_threshold dynamically in gts9wifi-charge-mode,
+  gts9wifi-suspend-charge-guard, gts9wifi-charge-resume, and gts9wifi-power-key.
+- udev: expose sm5714-battery charge_control_{start,end}_threshold (0664 video).
+
 * Tue Dec 22 2026 Lymeeee <mr_xunyu@163.com> - 0.17.168-1
 - gts9wifi-charge-mode: wait for SM5714 charging status to leave Charging
   before releasing sleep inhibitors at 90% (15 s cap), back off and dedupe

@@ -25,9 +25,7 @@ STATE_FILE = os.path.join(STATE_DIR, 'gts9wifi-charge-mode.state')
 POWER_KEY_MARK = os.path.join(STATE_DIR, 'gts9wifi-power-key-wake')
 GSD_RESTORE = '/var/lib/gts9wifi/charge-mode-gsd'
 SWITCH = '/var/lib/gts9wifi/charge-hold'
-FULL_BYPASS_SWITCH = '/var/lib/gts9wifi/charge-full-bypass'
 LIMIT_SWITCH = '/var/lib/gts9wifi/charge-limit'
-BYPASS_SWITCH = '/var/lib/gts9wifi/charge-bypass'
 HOLD = '/sys/bus/i2c/devices/4-0063/charge_hold'
 HOLD_STATUS = '/sys/bus/i2c/devices/4-0063/charge_hold_status'
 FAST = '/sys/bus/i2c/devices/6-0049/fast_charge'
@@ -35,8 +33,10 @@ LIMIT = '/sys/bus/i2c/devices/6-0049/charge_limit'
 BYPASS = '/sys/bus/i2c/devices/6-0049/charge_bypass'
 USB = '/sys/class/power_supply/sm5714-usb'
 BAT = '/sys/class/power_supply/sm5714-battery'
+END_THRESHOLD = BAT + '/charge_control_end_threshold'
 DPMS = '/sys/class/drm/card0-DSI-1/dpms'
 POLL_MS = 2000
+PPS_MAX_THRESHOLD = 90
 THRESHOLD = 90
 LIMIT_SETTLE_TIMEOUT_S = 15.0
 INHIBIT_BACKOFF_S = 2.0
@@ -79,12 +79,19 @@ def switch_on():
     return read_text(SWITCH, '1') != '0'
 
 
+def end_threshold():
+    thr = read_int(END_THRESHOLD)
+    if thr is None:
+        thr = 90 if read_text(LIMIT, '0') == '1' else 100
+    return max(50, min(100, thr))
+
+
 def limit_on():
-    return read_text(LIMIT, '0') == '1'
+    return end_threshold() < 100
 
 
-def full_bypass_on():
-    return read_text(FULL_BYPASS_SWITCH, '1') != '0'
+def pps_threshold():
+    return min(end_threshold(), PPS_MAX_THRESHOLD)
 
 
 def bypass_active():
@@ -160,15 +167,9 @@ class ChargeMode:
         self.switch_mon = Gio.File.new_for_path(SWITCH).monitor_file(
             Gio.FileMonitorFlags.NONE, None)
         self.switch_mon.connect('changed', lambda *a: self.kick())
-        self.full_bypass_mon = Gio.File.new_for_path(
-            FULL_BYPASS_SWITCH).monitor_file(Gio.FileMonitorFlags.NONE, None)
-        self.full_bypass_mon.connect('changed', lambda *a: self.kick())
         self.limit_mon = Gio.File.new_for_path(LIMIT_SWITCH).monitor_file(
             Gio.FileMonitorFlags.NONE, None)
         self.limit_mon.connect('changed', lambda *a: self.kick())
-        self.bypass_mon = Gio.File.new_for_path(BYPASS_SWITCH).monitor_file(
-            Gio.FileMonitorFlags.NONE, None)
-        self.bypass_mon.connect('changed', lambda *a: self.kick())
         self.kick()
         _unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self.quit)
         _unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self.quit)
@@ -255,9 +256,11 @@ class ChargeMode:
             except OSError:
                 pass
 
-    def limit_settling(self, capacity):
+    def limit_settling(self, capacity, thr=None):
+        if thr is None:
+            thr = end_threshold()
         if (read_int(USB + '/online') == 1 and not bypass_active() and
-                limit_on() and capacity is not None and capacity >= THRESHOLD):
+                thr < 100 and capacity is not None and capacity >= thr):
             if read_text(BAT + '/status', '') == 'Charging':
                 now = time.monotonic()
                 if self.limit_settle_since is None:
@@ -275,18 +278,18 @@ class ChargeMode:
         capacity = read_int(BAT + '/capacity')
         if capacity is None:
             return None
-        if limit_on():
-            if capacity < THRESHOLD:
+        thr = end_threshold()
+        if thr < 100:
+            if capacity < thr:
                 self.limit_settle_since = None
-                return f'charge-limit cap={capacity}% < {THRESHOLD}%'
-            if self.limit_settling(capacity):
+                return f'charge-limit cap={capacity}% < {thr}%'
+            if self.limit_settling(capacity, thr):
                 return f'charge-limit settling cap={capacity}% status=Charging'
             return None
         self.limit_settle_since = None
-        if full_bypass_on():
-            status = read_text(BAT + '/status', '')
-            if capacity < 100 and status != 'Full':
-                return f'full-bypass cap={capacity}% status={status or "unknown"}'
+        status = read_text(BAT + '/status', '')
+        if capacity < 100 and status != 'Full':
+            return f'full-bypass cap={capacity}% status={status or "unknown"}'
         return None
 
     def acquire_guard_inhibit(self, reason):
@@ -487,8 +490,10 @@ class ChargeMode:
         self.suspend_pending = 0
         write_text(HOLD, '0')
         capacity = read_int(BAT + '/capacity')
+        pps_thr = pps_threshold()
         if not (switch_on() and read_int(USB + '/online') == 1 and
-                capacity is not None and capacity >= THRESHOLD and
+                self.guard_inhibit_fd is None and
+                capacity is not None and capacity >= pps_thr and
                 (self.locked() or self.display_off())):
             return False
         res = self.call(self.system, 'org.freedesktop.login1',
@@ -498,7 +503,7 @@ class ChargeMode:
         if res is None:
             log('deep suspend request failed')
         else:
-            log(f'deep suspend requested at {THRESHOLD}%')
+            log(f'deep suspend requested at {pps_thr}%')
         return False
 
     def tick(self):
@@ -542,12 +547,15 @@ class ChargeMode:
 
         locked = self.locked()
         display_off = self.display_off()
+        pps_thr = pps_threshold()
 
-        if capacity >= THRESHOLD:
-            if self.limit_settling(capacity):
+        if capacity >= pps_thr:
+            if limit_on() and self.limit_settling(capacity):
                 return True
             if self.engaged:
-                self.release('threshold', suspend=locked or display_off)
+                self.release('threshold',
+                             suspend=(locked or display_off) and
+                             self.guard_inhibit_fd is None)
             else:
                 self.release_inhibit()
                 if read_text(HOLD) == '1':
@@ -616,8 +624,7 @@ class ChargeMode:
                     (online or self.engaged or
                      time.monotonic() < self.wake_grace_until))
         guard_poll = (self.guard_inhibit_fd is not None or
-                      (online and (limit_on() or full_bypass_on()) and
-                       not bypass_active()))
+                      self.guard_reason() is not None)
         return pps_poll or guard_poll
 
     def update_poll(self):
@@ -669,7 +676,8 @@ class ChargeMode:
             woke_by_pd = (self.usbpd_irq is not None and
                           self.wake_irq() == self.usbpd_irq)
             online = read_int(USB + '/online')
-            if (cap is None or cap < THRESHOLD) and (woke_by_pd or online == 1):
+            if (cap is None or cap < pps_threshold()) and \
+                    (woke_by_pd or online == 1):
                 self.nopps_ac = False
                 self.wake_grace_until = time.monotonic() + 15.0
                 self.acquire_inhibit()
@@ -684,7 +692,7 @@ class ChargeMode:
         online = read_int(USB + '/online')
         capacity = read_int(BAT + '/capacity')
         eligible = (switch_on() and online == 1 and
-                    capacity is not None and capacity < THRESHOLD)
+                    capacity is not None and capacity < pps_threshold())
         # If lid close or Power Menu -> Suspend was blocked by charge_hold,
         # the kernel never actually suspended (BOOTTIME - MONOTONIC did not
         # grow), even if delay-lock inhibitors took several seconds before
