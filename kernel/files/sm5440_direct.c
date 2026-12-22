@@ -235,6 +235,7 @@ struct sm5440_direct {
 	unsigned long offline_since;
 	int cached_online;
 	int cached_capacity;
+	int cached_cap_limit;
 	bool cached_fast_charge;
 	unsigned int bad_polls;
 	const char *hold_clear;
@@ -1018,12 +1019,21 @@ restore:
 	return ret;
 }
 
+static int sm5440_cap_limit(struct sm5440_direct *sm)
+{
+	int thr = sm5440_psy_get(sm->battery,
+				 POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD);
+
+	return (thr >= 50 && thr < 90) ? thr : 90;
+}
+
 static bool sm5440_eligible(struct sm5440_direct *sm)
 {
-	int capacity, online, temp, voltage;
+	int capacity, cap_limit, online, temp, voltage;
 
 	online = sm5440_psy_get(sm->tcpm, POWER_SUPPLY_PROP_ONLINE);
 	capacity = sm5440_psy_get(sm->battery, POWER_SUPPLY_PROP_CAPACITY);
+	cap_limit = sm5440_cap_limit(sm);
 	temp = sm5440_psy_get(sm->battery, POWER_SUPPLY_PROP_TEMP);
 	voltage = sm5440_psy_get(sm->battery, POWER_SUPPLY_PROP_VOLTAGE_NOW);
 
@@ -1036,7 +1046,7 @@ static bool sm5440_eligible(struct sm5440_direct *sm)
 	}
 
 	return online > 0 && sm5440_tcpm_is_pd(sm) &&
-	       capacity >= 5 && capacity < 90 &&
+	       capacity >= 5 && capacity < cap_limit &&
 	       temp >= 100 && temp < 420 &&
 	       voltage >= 3500000 && voltage < 4350000;
 }
@@ -1087,6 +1097,7 @@ static void sm5440_hold_update(struct sm5440_direct *sm)
 
 	sm->cached_online = online;
 	sm->cached_capacity = capacity;
+	sm->cached_cap_limit = sm5440_cap_limit(sm);
 	sm->cached_fast_charge = sm5714_battery_fast_charge_enabled();
 	sm->last_poll = jiffies;
 
@@ -1126,7 +1137,7 @@ static void sm5440_hold_update(struct sm5440_direct *sm)
 		    time_after_eq(jiffies, sm->offline_since +
 				  msecs_to_jiffies(SM5440_AC_OFFLINE_GRACE_MS)))
 			sm5440_hold_clear(sm, "ac");
-	} else if (capacity >= 90) {
+	} else if (capacity >= sm->cached_cap_limit) {
 		sm5440_hold_clear(sm, "cap");
 	} else if (!sm->cached_fast_charge) {
 		sm5440_hold_clear(sm, "fast");
@@ -1156,7 +1167,8 @@ static bool sm5440_hold_blocks_suspend(struct sm5440_direct *sm)
 	if (time_after_eq(jiffies, sm->hold_deadline))
 		return false;
 	if ((sm->cached_online <= 0 && !in_settle) || sm->cached_capacity < 0 ||
-	    sm->cached_capacity >= 90 || !sm->cached_fast_charge)
+	    sm->cached_capacity >= (sm->cached_cap_limit ?: 90) ||
+	    !sm->cached_fast_charge)
 		return false;
 	/*
 	 * Give the pump a moment to start (including post-resume settle and
@@ -1304,7 +1316,7 @@ static void sm5440_work(struct work_struct *work)
 
 	if (capacity < 0 || pack_temp < 0 || op_mode < 0 || status3 < 0 ||
 	    vbus < 0 || ibus < 0 || vbat < 0 || die_temp < 0 ||
-	    capacity >= 90 || pack_temp >= 450 ||
+	    capacity >= sm->cached_cap_limit || pack_temp >= 450 ||
 	    !(op_mode & SM5440_CNTL5_CHG_ON) ||
 	    !(status3 & SM5440_STATUS3_VBUSPOK) ||
 	    vbus > 10850 || vbat > 4450 || die_temp >= 1100) {

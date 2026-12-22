@@ -206,14 +206,14 @@ class PowerKey:
         self.idle_suspend_timer = 0
         if not (self.screen_locked and self.display_off and not self.sleeping):
             return False
-        if self.charge_hold_eligible():
-            self.engage_charge_hold()
-            self.idle_suspend_timer = GLib.timeout_add_seconds(
-                LOCK_IDLE_RETRY_S, self.on_idle_suspend)
-            return False
         if self.is_suspend_inhibited():
             print('locked-idle suspend deferred: inhibited',
                   file=sys.stderr, flush=True)
+            self.idle_suspend_timer = GLib.timeout_add_seconds(
+                LOCK_IDLE_RETRY_S, self.on_idle_suspend)
+            return False
+        if self.charge_hold_eligible():
+            self.engage_charge_hold()
             self.idle_suspend_timer = GLib.timeout_add_seconds(
                 LOCK_IDLE_RETRY_S, self.on_idle_suspend)
             return False
@@ -339,7 +339,11 @@ class PowerKey:
     def charge_hold_eligible(self):
         if read('/var/lib/gts9wifi/charge-hold') == '0':
             return False
+        if read('/sys/bus/i2c/devices/6-0049/charge_bypass') == '1':
+            return False
         if read('/sys/class/power_supply/sm5714-usb/online') != '1':
+            return False
+        if 'cleared=nopps' in (read('/sys/bus/i2c/devices/4-0063/charge_hold_status') or ''):
             return False
         try:
             cap = int(read('/sys/class/power_supply/sm5714-battery/capacity') or '100')
@@ -371,6 +375,8 @@ class PowerKey:
                 pass
 
     def suspend(self):
+        if self.is_suspend_inhibited():
+            return
         if self.charge_hold_eligible():
             self.engage_charge_hold()
             self.blank_display()

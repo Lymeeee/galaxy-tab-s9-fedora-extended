@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/sh
 # SPDX-License-Identifier: MIT
 #
 # Camera safety net, part 1.  systemd-sleep freezes user.slice before the
@@ -13,23 +13,46 @@ user=lyme
 state=/run/gts9wifi-camera-suspend
 
 camera_busy() {
-	for fd in /proc/[0-9]*/fd/*; do
-		target=$(readlink "$fd" 2>/dev/null) || continue
-		case "$target" in
-		/dev/v4l-subdev*)
-			return 0
-			;;
-		/dev/video*)
-			dev=${target#/dev/}
-			name=$(cat "/sys/class/video4linux/$dev/name" 2>/dev/null || true)
-			case "$name" in
-			qcom-iris-*) continue ;;
-			esac
-			return 0
-			;;
-		esac
-	done
-	return 1
+	/usr/bin/python3 -c '
+import os, sys
+
+iris = set()
+v4l = "/sys/class/video4linux"
+try:
+    for dev in os.listdir(v4l):
+        try:
+            with open(os.path.join(v4l, dev, "name")) as f:
+                if f.read().strip().startswith("qcom-iris-"):
+                    iris.add("/dev/" + dev)
+        except OSError:
+            pass
+except OSError:
+    pass
+
+try:
+    with os.scandir("/proc") as procs:
+        for ent in procs:
+            if not ent.name.isdigit():
+                continue
+            fddir = os.path.join(ent.path, "fd")
+            try:
+                with os.scandir(fddir) as fds:
+                    for fd in fds:
+                        try:
+                            target = os.readlink(fd.path)
+                        except OSError:
+                            continue
+                        if target.startswith("/dev/v4l-subdev"):
+                            sys.exit(0)
+                        if target.startswith("/dev/video") and target not in iris:
+                            sys.exit(0)
+            except OSError:
+                continue
+except OSError:
+    pass
+
+sys.exit(1)
+'
 }
 
 uid=$(id -u "$user" 2>/dev/null) || exit 0
