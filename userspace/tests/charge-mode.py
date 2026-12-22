@@ -81,7 +81,7 @@ class ChargeModeTests(unittest.TestCase):
             write(mod.USB + '/online', 1)
             write(mod.BYPASS, 0)
 
-            for thr in (60, 80, 90):
+            for thr in (50, 80, 90):
                 write(mod.END_THRESHOLD, thr)
                 write(mod.BAT + '/capacity', thr - 1)
                 write(mod.BAT + '/status', 'Charging')
@@ -178,16 +178,16 @@ class SuspendChargeGuardTests(unittest.TestCase):
     def test_cases(self):
         self.assertEqual(self.run_guard(online=0, cap=50, end_thr=90, hold=1), 0)
         self.assertEqual(self.run_guard(online=1, bypass=1, cap=50, end_thr=90, hold=1), 0)
-        self.assertEqual(self.run_guard(online=1, cap=59, end_thr=60, hold=0), 1)
-        self.assertEqual(self.run_guard(online=1, cap=60, end_thr=60, hold=0), 0)
+        self.assertEqual(self.run_guard(online=1, cap=49, end_thr=50, hold=0), 1)
+        self.assertEqual(self.run_guard(online=1, cap=50, end_thr=50, hold=0), 0)
         self.assertEqual(self.run_guard(online=1, cap=79, end_thr=80, hold=0), 1)
         self.assertEqual(self.run_guard(online=1, cap=80, end_thr=80, hold=0), 0)
         self.assertEqual(self.run_guard(online=1, cap=85, end_thr=90, hold=0), 1)
         self.assertEqual(self.run_guard(online=1, cap=90, end_thr=90, hold=0), 0)
         self.assertEqual(self.run_guard(online=1, cap=99, end_thr=100, status='Charging'), 1)
         self.assertEqual(self.run_guard(online=1, cap=100, end_thr=100, status='Full'), 0)
-        self.assertEqual(self.run_guard(online=1, cap=59, end_thr=60, hold=1), 1)
-        self.assertEqual(self.run_guard(online=1, cap=60, end_thr=60, hold=1), 0)
+        self.assertEqual(self.run_guard(online=1, cap=49, end_thr=50, hold=1), 1)
+        self.assertEqual(self.run_guard(online=1, cap=50, end_thr=50, hold=1), 0)
 
 
 class ChargeGuardTests(unittest.TestCase):
@@ -273,7 +273,8 @@ class DeviceControlTests(unittest.TestCase):
             for arg, expected, end, start in (
                 ('1', '90', '90', '85'),
                 ('80', '80', '80', '75'),
-                ('60', '60', '60', '55'),
+                ('60', '50', '50', '45'),
+                ('50', '50', '50', '45'),
                 ('0', 'off', '100', '85'),
             ):
                 subprocess.run(['sh', sp, 'set', 'charge-limit', arg], check=True)
