@@ -725,7 +725,7 @@ pub async fn run_spen_remote(conn: Connection, root: SysRoot) {
         .msg_type(zbus::message::Type::Signal)
         .sender("org.bluez")
         .ok()
-        .and_then(|b| b.build().ok());
+        .map(|b| b.build());
     let mut bluez_stream = zbus::MessageStream::from(&conn);
     let _ = bluez_rule;
 
