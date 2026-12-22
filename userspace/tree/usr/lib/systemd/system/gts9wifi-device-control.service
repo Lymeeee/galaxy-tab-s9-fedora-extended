@@ -5,7 +5,7 @@ After=local-fs.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/libexec/gts9wifi-device-control apply
+ExecStart=/usr/libexec/gts9d device-control apply
 
 [Install]
 WantedBy=multi-user.target

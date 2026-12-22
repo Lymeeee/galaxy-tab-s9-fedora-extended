@@ -412,7 +412,7 @@ for unit in \
     hexagonrpcd-adsp-rootpd \
     pd-mapper \
     gts9wifi-wait-sensor-proxy \
-    gts9wifi-bt-provision bluetooth gts9wifi-mem-reclaim \
+    bluetooth gts9wifi-mem-reclaim \
     gts9wifi-adsp-boot \
     gts9wifi-panel-coldboot-recover \
     gts9wifi-grow-rootfs \

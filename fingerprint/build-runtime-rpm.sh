@@ -11,7 +11,7 @@ quic_teec_commit=736419e25a2036aac3292a10a93e394a90750ca3
 top=$HOME/rpmbuild
 work=$top/gts9wifi-fingerprint-runtime
 
-dnf -y install rpm-build rpmdevtools dnf5-plugins tar xz zstd cpio patch git curl findutils gnupg2 cmake gcc gcc-c++ clang lld llvm glib2-devel kernel-headers >/dev/null
+dnf -y install rpm-build rpmdevtools dnf5-plugins tar xz zstd cpio patch git curl findutils gnupg2 cmake gcc gcc-c++ clang lld llvm glib2-devel kernel-headers rust cargo >/dev/null
 git config --system user.name rpmbuild
 git config --system user.email rpmbuild@localhost
 
@@ -78,13 +78,18 @@ clang --target=aarch64-linux-android29 -O2 -fPIC \
     -fuse-ld=lld -Wl,-soname,libhardware_legacy.so \
     "$here/hardware-legacy-compat.c" -o "$shims/libhardware_legacy.so"
 
+cargo test --manifest-path "$here/ui-broker/Cargo.toml"
+cargo build --release --manifest-path "$here/ui-broker/Cargo.toml"
+
 version=$(sed -n 's/^Version:[[:space:]]*//p' "$here/gts9wifi-fingerprint.spec" | head -1)
 src=$work/gts9wifi-fingerprint-$version
 rm -rf "$src"
 mkdir -p "$src"
 cp -a "$here/device/." "$src/"
 install -m0755 "$work/gts9wifi-fingerprint-secure-owner" \
-    "$work/gts9wifi-binder-ctxmgr" "$src/usr/libexec/"
+    "$work/gts9wifi-binder-ctxmgr" \
+    "$here/ui-broker/target/release/gts9wifi-fingerprint-ui-broker" \
+    "$src/usr/libexec/"
 mkdir -p "$src/usr/lib/gts9wifi/fingerprint"
 install -m0755 "$shims/liblog_capture.so" "$shims/libvmmem_shim.so" \
     "$shims/libhardware_legacy.so" "$src/usr/lib/gts9wifi/fingerprint/"

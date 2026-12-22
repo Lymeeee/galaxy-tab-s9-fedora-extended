@@ -1,0 +1,233 @@
+use crate::sys::fs::{is_root, SysRoot};
+use std::fs;
+use std::io;
+use std::process::Command;
+
+pub const POWER_PROFILE_FILE: &str = "/var/lib/gts9wifi/power-profile";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerProfile {
+    Powersave,
+    Balanced,
+    Performance,
+}
+
+impl PowerProfile {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "powersave" => Some(Self::Powersave),
+            "balanced" | "sticky" => Some(Self::Balanced),
+            "performance" => Some(Self::Performance),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Powersave => "powersave",
+            Self::Balanced => "balanced",
+            Self::Performance => "performance",
+        }
+    }
+}
+
+struct ProfileParams {
+    rate_limit: [u64; 3],
+    max_freq: [Option<u64>; 3],
+    boost: u8,
+    uclamp_max: u64,
+    uclamp_min_rt: u64,
+    gpu_max: u64,
+    gpu_poll_ms: u64,
+    wifi_powersave: bool,
+    cpuidle_teo: bool,
+}
+
+fn params_for(p: PowerProfile) -> ProfileParams {
+    match p {
+        PowerProfile::Powersave => ProfileParams {
+            rate_limit: [2000, 6000, 10000],
+            max_freq: [Some(1_344_000), Some(1_401_600), Some(1_363_200)],
+            boost: 0,
+            uclamp_max: 384,
+            uclamp_min_rt: 0,
+            gpu_max: 295_000_000,
+            gpu_poll_ms: 50,
+            wifi_powersave: true,
+            cpuidle_teo: true,
+        },
+        PowerProfile::Balanced => ProfileParams {
+            rate_limit: [2000, 4000, 6000],
+            max_freq: [Some(1_555_200), Some(2_054_400), Some(1_977_600)],
+            boost: 0,
+            uclamp_max: 1024,
+            uclamp_min_rt: 0,
+            gpu_max: 401_000_000,
+            gpu_poll_ms: 9,
+            wifi_powersave: true,
+            cpuidle_teo: true,
+        },
+        PowerProfile::Performance => ProfileParams {
+            rate_limit: [500, 500, 1000],
+            max_freq: [None, None, None],
+            boost: 1,
+            uclamp_max: 1024,
+            uclamp_min_rt: 1024,
+            gpu_max: 719_000_000,
+            gpu_poll_ms: 10,
+            wifi_powersave: false,
+            cpuidle_teo: false,
+        },
+    }
+}
+
+pub fn get_saved_profile(root: &SysRoot) -> String {
+    root.read_trimmed(POWER_PROFILE_FILE)
+        .and_then(|s| PowerProfile::parse(&s).map(|p| p.as_str().to_string()))
+        .unwrap_or_else(|| "balanced".to_string())
+}
+
+pub fn apply_profile(root: &SysRoot, profile: PowerProfile) -> io::Result<()> {
+    let params = params_for(profile);
+    let policies = [0, 3, 7];
+
+    // 1. CPU policies (0, 3, 7)
+    for (idx, pol) in policies.iter().enumerate() {
+        let base = format!("/sys/devices/system/cpu/cpufreq/policy{pol}");
+        if !root.exists(&base) {
+            continue;
+        }
+        let _ = root.write_line(&format!("{base}/scaling_governor"), "schedutil");
+        let _ = root.write_line(
+            &format!("{base}/schedutil/rate_limit_us"),
+            &params.rate_limit[idx].to_string(),
+        );
+        let cpuinfo_min = root.read_i64(&format!("{base}/cpuinfo_min_freq"));
+        let cpuinfo_max = root.read_i64(&format!("{base}/cpuinfo_max_freq"));
+        let target_max = params.max_freq[idx]
+            .map(|v| v as i64)
+            .or(cpuinfo_max);
+        if let (Some(cmin), Some(tmax)) = (cpuinfo_min, target_max) {
+            let cur_min = root.read_i64(&format!("{base}/scaling_min_freq")).unwrap_or(cmin);
+            if cur_min > tmax {
+                let _ = root.write_line(&format!("{base}/scaling_min_freq"), &cmin.to_string());
+            }
+            let _ = root.write_line(&format!("{base}/scaling_max_freq"), &tmax.to_string());
+            let _ = root.write_line(&format!("{base}/scaling_min_freq"), &cmin.to_string());
+        }
+    }
+
+    // 2. Boost
+    let boost_node = "/sys/devices/system/cpu/cpufreq/boost";
+    if root.exists(boost_node) {
+        let _ = root.write_line(boost_node, &params.boost.to_string());
+    }
+
+    // 3. uclamp (lower min before max, raise max before min)
+    let umin = "/proc/sys/kernel/sched_util_clamp_min";
+    let umax = "/proc/sys/kernel/sched_util_clamp_max";
+    let urt = "/proc/sys/kernel/sched_util_clamp_min_rt_default";
+    if root.exists(umax) {
+        let cur_max = root.read_i64(umax).unwrap_or(1024) as u64;
+        if params.uclamp_max < cur_max {
+            let _ = root.write_line(umin, "0");
+            let _ = root.write_line(umax, &params.uclamp_max.to_string());
+        } else {
+            let _ = root.write_line(umax, &params.uclamp_max.to_string());
+            let _ = root.write_line(umin, "0");
+        }
+    }
+    if root.exists(urt) {
+        let _ = root.write_line(urt, &params.uclamp_min_rt.to_string());
+    }
+
+    // 4. cpuidle governor
+    if params.cpuidle_teo {
+        let gov = "/sys/devices/system/cpu/cpuidle/current_governor";
+        let avail = "/sys/devices/system/cpu/cpuidle/available_governors";
+        if root.exists(gov) {
+            if let Some(a) = root.read_trimmed(avail) {
+                if a.split_whitespace().any(|g| g == "teo") {
+                    let _ = root.write_line(gov, "teo");
+                }
+            }
+        }
+    }
+
+    // 5. GPU devfreq
+    let devfreq_dir = root.path("/sys/class/devfreq");
+    if let Ok(entries) = fs::read_dir(devfreq_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if !(name.contains("gpu") || name.contains("gfx") || name.contains("3d")) {
+                continue;
+            }
+            let base = format!("/sys/class/devfreq/{}", entry.file_name().to_string_lossy());
+            let _ = root.write_line(&format!("{base}/governor"), "simple_ondemand");
+            let _ = root.write_line(&format!("{base}/max_freq"), &params.gpu_max.to_string());
+            let _ = root.write_line(&format!("{base}/min_freq"), "220000000");
+            let _ = root.write_line(
+                &format!("{base}/polling_interval"),
+                &params.gpu_poll_ms.to_string(),
+            );
+        }
+    }
+
+    // 6. Wi-Fi power_save via `iw` (only when operating on real root)
+    if root.root() == std::path::Path::new("/") {
+        set_wifi_powersave(params.wifi_powersave);
+    }
+
+    // 7. Persist profile
+    let _ = root.ensure_dir("/var/lib/gts9wifi", 0o775, Some("video"));
+    root.atomic_write(
+        POWER_PROFILE_FILE,
+        &format!("{}\n", profile.as_str()),
+        0o644,
+        None,
+    )?;
+    Ok(())
+}
+
+fn set_wifi_powersave(on: bool) {
+    let Ok(out) = Command::new("iw").arg("dev").output() else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mode = if on { "on" } else { "off" };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(iface) = trimmed.strip_prefix("Interface ") {
+            let _ = Command::new("iw")
+                .args(["dev", iface.trim(), "set", "power_save", mode])
+                .status();
+        }
+    }
+}
+
+pub fn run_cli(root: &SysRoot, args: &[String]) -> i32 {
+    let arg = args.first().map(|s| s.as_str()).unwrap_or("status");
+    if arg == "status" {
+        println!("{}", get_saved_profile(root));
+        return 0;
+    }
+    if root.root() == std::path::Path::new("/") && !is_root() {
+        eprintln!("gts9wifi-power: must be run as root");
+        return 1;
+    }
+    let profile = if arg == "apply" {
+        PowerProfile::parse(&get_saved_profile(root)).unwrap_or(PowerProfile::Balanced)
+    } else if let Some(p) = PowerProfile::parse(arg) {
+        p
+    } else {
+        eprintln!("usage: gts9wifi-power [powersave|sticky|balanced|performance|apply|status]");
+        return 2;
+    };
+    match apply_profile(root, profile) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("gts9wifi-power: failed to apply {}: {e}", profile.as_str());
+            1
+        }
+    }
+}

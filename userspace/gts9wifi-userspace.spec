@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.171
+Version:        0.18.0
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -11,6 +11,8 @@ Source0:        %{name}-%{version}.tar.gz
 Source1:        gts9-cpuinfo.c
 BuildRequires:  systemd-rpm-macros
 BuildRequires:  gcc
+BuildRequires:  rust
+BuildRequires:  cargo
 BuildRequires:  glib2-devel
 BuildRequires:  libgtop2-devel
 BuildRequires:  checkpolicy
@@ -42,7 +44,6 @@ Requires:       gtk4
 Requires:       libadwaita
 Requires:       libwacom-data
 Requires:       bluez
-Requires:       python3-dbus
 Requires:       chrony
 Requires:       zram-generator
 Requires:       pipewire-module-filter-chain-lv2
@@ -64,6 +65,7 @@ stm32_gts9family.bin into /lib/firmware/keyboard_stm/ separately.
 %setup -q
 
 %build
+cargo build --release --offline --manifest-path gts9d/Cargo.toml
 gcc %{optflags} -fPIC -shared -Wall -Wextra -o libgts9-cpuinfo.so %{SOURCE1} \
     $(pkg-config --cflags glib-2.0 libgtop-2.0) \
     $(pkg-config --libs glib-2.0) -ldl
@@ -76,7 +78,18 @@ mkdir -p %{buildroot}
 cp -a . %{buildroot}/
 rm -f %{buildroot}/libgts9-cpuinfo.so \
       %{buildroot}/gts9wifi.mod %{buildroot}/gts9wifi.pp
-rm -rf %{buildroot}/selinux
+rm -rf %{buildroot}/selinux %{buildroot}/gts9d
+install -d %{buildroot}%{_libexecdir} %{buildroot}%{_bindir} %{buildroot}%{_prefix}/lib/systemd/system-sleep
+install -m 0755 gts9d/target/release/gts9d %{buildroot}%{_libexecdir}/gts9d
+ln -sf ../libexec/gts9d %{buildroot}%{_bindir}/gts9ctl
+ln -sf ../libexec/gts9d %{buildroot}%{_bindir}/gts9wifi-power
+ln -sf gts9d %{buildroot}%{_libexecdir}/gts9wifi-device-control
+ln -sf gts9d %{buildroot}%{_libexecdir}/gts9wifi-privileged
+ln -sf gts9d %{buildroot}%{_libexecdir}/gts9wifi-spen-button
+ln -sf gts9d %{buildroot}%{_libexecdir}/gts9wifi-rtc-time
+ln -sf gts9d %{buildroot}%{_libexecdir}/gts9wifi-cover-boot-guard
+ln -sf gts9d %{buildroot}%{_libexecdir}/gts9wifi-suspend-charge-guard
+ln -sf /usr/libexec/gts9d %{buildroot}%{_prefix}/lib/systemd/system-sleep/gts9wifi-charge-resume
 install -d %{buildroot}%{_libdir}/gts9wifi
 install -m 0755 libgts9-cpuinfo.so %{buildroot}%{_libdir}/gts9wifi/libgts9-cpuinfo.so
 install -d %{buildroot}%{_datadir}/gts9wifi/selinux
@@ -139,8 +152,21 @@ systemctl reset-failed vendor.mount vendor-dsp.mount \
 if [ -x %{_libexecdir}/gts9wifi-android-mounts ]; then
     %{_libexecdir}/gts9wifi-android-mounts >/dev/null 2>&1 || :
 fi
-systemctl enable --now gts9wifi-charge-guard.timer >/dev/null 2>&1 || :
-systemctl --global enable gts9wifi-charge-mode.service >/dev/null 2>&1 || :
+# Retire legacy Python/shell daemons & timers superseded by gts9d.
+for old_unit in \
+    gts9wifi-hbm-guard.service \
+    gts9wifi-charge-guard.timer \
+    gts9wifi-charge-guard.service \
+    gts9wifi-rtc-anchor.timer \
+    gts9wifi-rtc-anchor.service \
+    gts9wifi-spen-remote.service \
+    gts9wifi-power.service; do
+    systemctl disable --now "$old_unit" >/dev/null 2>&1 || :
+done
+systemctl --global disable gts9wifi-charge-mode.service gts9wifi-power-key.service \
+    >/dev/null 2>&1 || :
+dbus-send --system --type=method_call --dest=org.freedesktop.DBus \
+    / org.freedesktop.DBus.ReloadConfig >/dev/null 2>&1 || :
 # Always enable the convertible power-key handler (short press locks/blanks,
 # long press opens the power menu) and ensure CHASSIS="convertible" so
 # gsd-media-keys does not suspend on key-down.
@@ -149,20 +175,18 @@ if grep -q '^CHASSIS=' /etc/machine-info 2>/dev/null; then
 else
     printf 'CHASSIS="convertible"\n' >> /etc/machine-info
 fi
-systemctl --global enable gts9wifi-power-key.service >/dev/null 2>&1 || :
+systemctl enable --now gts9d.service >/dev/null 2>&1 || :
+systemctl try-restart gts9d.service >/dev/null 2>&1 || :
+systemctl --global enable gts9d-session.service >/dev/null 2>&1 || :
 systemctl enable gts9wifi-bt-provision.service >/dev/null 2>&1 || :
 systemctl enable gts9wifi-device-control.service >/dev/null 2>&1 || :
 systemctl enable gts9wifi-speaker-protection.service >/dev/null 2>&1 || :
 systemctl enable gts9wifi-keyboard-fw.service >/dev/null 2>&1 || :
-systemctl enable --now gts9wifi-spen-remote.service >/dev/null 2>&1 || :
-systemctl try-restart gts9wifi-spen-remote.service >/dev/null 2>&1 || :
 systemctl enable gts9wifi-nologs.service >/dev/null 2>&1 || :
 systemctl enable --now gts9wifi-mem-sleep-deep.service >/dev/null 2>&1 || :
 systemctl enable --now gts9wifi-device-name.service >/dev/null 2>&1 || :
 systemctl enable gts9wifi-rtc-time.service >/dev/null 2>&1 || :
-systemctl enable --now gts9wifi-rtc-anchor.timer >/dev/null 2>&1 || :
 systemctl enable gts9wifi-cover-boot-guard.service >/dev/null 2>&1 || :
-systemctl enable --now gts9wifi-hbm-guard.service >/dev/null 2>&1 || :
 systemctl enable --now irqbalance.service >/dev/null 2>&1 || :
 # Wire GNOME's native power-profile switcher (tuned-ppd) to the GTS9
 # SM8550-AC profiles and retire the standalone boot-time power service.
@@ -237,20 +261,16 @@ if command -v update-desktop-database >/dev/null 2>&1; then
 fi
 systemctl daemon-reload >/dev/null 2>&1 || :
 if [ "$1" = 0 ]; then
+    systemctl disable --now gts9d.service >/dev/null 2>&1 || :
+    systemctl --global disable gts9d-session.service >/dev/null 2>&1 || :
     systemctl disable gts9wifi-bt-provision.service >/dev/null 2>&1 || :
     systemctl disable gts9wifi-device-control.service >/dev/null 2>&1 || :
-    systemctl disable --now gts9wifi-charge-guard.timer >/dev/null 2>&1 || :
-    systemctl --global disable gts9wifi-charge-mode.service >/dev/null 2>&1 || :
-    systemctl --global disable gts9wifi-power-key.service >/dev/null 2>&1 || :
     systemctl disable gts9wifi-keyboard-fw.service >/dev/null 2>&1 || :
-    systemctl disable --now gts9wifi-spen-remote.service >/dev/null 2>&1 || :
     systemctl disable --now gts9wifi-nologs.service >/dev/null 2>&1 || :
     systemctl disable --now gts9wifi-mem-sleep-deep.service >/dev/null 2>&1 || :
     systemctl disable --now gts9wifi-device-name.service >/dev/null 2>&1 || :
     systemctl disable --now gts9wifi-rtc-time.service >/dev/null 2>&1 || :
-    systemctl disable --now gts9wifi-rtc-anchor.timer >/dev/null 2>&1 || :
     systemctl disable gts9wifi-cover-boot-guard.service >/dev/null 2>&1 || :
-    systemctl disable --now gts9wifi-hbm-guard.service >/dev/null 2>&1 || :
 fi
 if [ "$1" = 0 ] && command -v plymouth-set-default-theme >/dev/null 2>&1; then
     plymouth-set-default-theme spinner >/dev/null 2>&1 || :
@@ -259,6 +279,8 @@ fi
 %files
 %{_bindir}/gts9wifi-update
 %{_bindir}/gts9wifi-settings
+%{_bindir}/gts9ctl
+%{_bindir}/gts9wifi-power
 %{_prefix}/local/bin/gnome-control-center
 %{_libdir}/gts9wifi/libgts9-cpuinfo.so
 %{_datadir}/applications/gts9wifi-settings.desktop
@@ -279,10 +301,10 @@ fi
 %{_datadir}/gts9wifi/versionlock.d/README
 %dir %{_datadir}/plymouth/themes/gts9wifi
 %{_datadir}/plymouth/themes/gts9wifi/*
+%{_libexecdir}/gts9d
 %{_libexecdir}/gts9wifi-device-control
 %{_libexecdir}/gts9wifi-panel-coldboot-check
 %{_libexecdir}/gts9wifi-bt-provision
-%{_libexecdir}/gts9wifi-spen-remote
 %{_libexecdir}/gts9wifi-spen-button
 %{_libexecdir}/gts9wifi-logging
 %{_libexecdir}/gts9wifi-camera-resume
@@ -293,9 +315,6 @@ fi
 %{_libexecdir}/gts9wifi-device-name
 %{_libexecdir}/gts9wifi-android-mounts
 %{_libexecdir}/gts9wifi-rtc-time
-%{_libexecdir}/gts9wifi-charge-guard
-%{_libexecdir}/gts9wifi-hbm-guard
-%{_libexecdir}/gts9wifi-charge-mode
 %{_libexecdir}/gts9wifi-cover-boot-guard
 %{_libexecdir}/gts9wifi-keyboard-fw
 %{_libexecdir}/gts9wifi-wifi-bdf
@@ -304,19 +323,19 @@ fi
 %{_libexecdir}/gts9wifi-protect
 %{_libexecdir}/gts9wifi-zh-translations
 %{_libexecdir}/gts9wifi-ime
-%{_libexecdir}/gts9wifi-power-key
 %{_libexecdir}/gts9wifi-speaker-routing
 %{_libexecdir}/gts9wifi-speaker-protection
 %{_libexecdir}/gts9wifi-sd-uuid-fix
 %{_libexecdir}/gts9wifi-sensors-resume
+%{_datadir}/dbus-1/system.d/io.github.lymeeee.Gts9wifi.conf
+%{_datadir}/polkit-1/actions/io.github.lymeeee.gts9wifi.policy
 %dir %{_datadir}/alsa/ucm2/Qualcomm/sm8550/GTS9
 %{_datadir}/alsa/ucm2/Qualcomm/sm8550/GTS9/HiFi.conf
 %{_datadir}/alsa/ucm2/Qualcomm/sm8550/GTS9/Samsung-Galaxy-Tab-S9.conf
 %{_datadir}/alsa/ucm2/conf.d/sm8550/Samsung-Galaxy-Tab-S9.conf
 %dir %{_unitdir}/alsa-restore.service.d
 %{_unitdir}/alsa-restore.service.d/90-gts9wifi-speaker-routing.conf
-%{_userunitdir}/gts9wifi-power-key.service
-%{_userunitdir}/gts9wifi-charge-mode.service
+%{_userunitdir}/gts9d-session.service
 %dir %{_userunitdir}/background.slice.d
 %{_userunitdir}/background.slice.d/90-gts9wifi-efficiency.conf
 %dir %{_unitdir}/irqbalance.service.d
@@ -324,25 +343,18 @@ fi
 %dir %{_unitdir}/system.slice.d
 %{_unitdir}/system.slice.d/90-gts9wifi-efficiency.conf
 %{_udevrulesdir}/72-gts9wifi-power-key.rules
-%{_bindir}/gts9wifi-power
+%{_unitdir}/gts9d.service
 %{_unitdir}/gts9wifi-bt-provision.service
 %{_unitdir}/gts9wifi-device-control.service
 %{_unitdir}/gts9wifi-fast-charge-default.service
-%{_unitdir}/gts9wifi-power.service
 %{_unitdir}/gts9wifi-speaker-protection.service
 %{_unitdir}/gts9wifi-sd-uuid-fix@.service
-%{_unitdir}/gts9wifi-charge-guard.service
-%{_unitdir}/gts9wifi-charge-guard.timer
 %{_unitdir}/gts9wifi-cover-boot-guard.service
-%{_unitdir}/gts9wifi-hbm-guard.service
 %{_unitdir}/gts9wifi-keyboard-fw.service
-%{_unitdir}/gts9wifi-spen-remote.service
 %{_unitdir}/gts9wifi-nologs.service
 %{_unitdir}/gts9wifi-mem-sleep-deep.service
 %{_unitdir}/gts9wifi-device-name.service
 %{_unitdir}/gts9wifi-rtc-time.service
-%{_unitdir}/gts9wifi-rtc-anchor.service
-%{_unitdir}/gts9wifi-rtc-anchor.timer
 %{_prefix}/lib/modules-load.d/90-gts9wifi-rtc.conf
 %dir %{_unitdir}/gts9wifi-adsp-boot.service.d
 %{_unitdir}/gts9wifi-adsp-boot.service.d/10-gts9wifi-no-delay.conf
@@ -379,13 +391,13 @@ fi
 %dir %{_sysconfdir}/systemd/system/hexagonrpcd-adsp-rootpd.service.d
 %config(noreplace) %{_sysconfdir}/systemd/system/hexagonrpcd-adsp-rootpd.service.d/10-gts9wifi-selinux.conf
 %attr(0755, root, root) %{_libexecdir}/gts9wifi-camera-suspend-pre
-%attr(0755, root, root) %{_libexecdir}/gts9wifi-suspend-charge-guard
+%{_libexecdir}/gts9wifi-suspend-charge-guard
 %attr(0755, root, root) %{_libexecdir}/gts9wifi-bt-resume
 %dir %{_unitdir}/systemd-suspend.service.d
 %{_unitdir}/systemd-suspend.service.d/05-gts9wifi-charge-guard.conf
 %{_unitdir}/systemd-suspend.service.d/10-gts9wifi-camera-suspend.conf
 %{_prefix}/lib/systemd/system-sleep/gts9wifi-camera-suspend
-%attr(0755, root, root) %{_prefix}/lib/systemd/system-sleep/gts9wifi-charge-resume
+%{_prefix}/lib/systemd/system-sleep/gts9wifi-charge-resume
 %attr(0755, root, root) %{_prefix}/lib/systemd/system-sleep/gts9wifi-bt-sleep
 %attr(0755, root, root) %{_prefix}/lib/systemd/system-sleep/gts9wifi-speaker-protection
 %attr(0755, root, root) %{_prefix}/lib/systemd/system-sleep/gts9wifi-usb-host-resume
@@ -413,6 +425,15 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Tue Dec 22 2026 Lymeeee <mr_xunyu@163.com> - 0.18.0-1
+- Unify userspace daemons, timers, power/device controls, RTC anchor, cover
+  boot guard, suspend/resume charge guards, and S Pen BLE remote into a
+  single Rust multicall binary (gts9d daemon + gts9d session + compat
+  symlinks).
+- Export unified System D-Bus io.github.lymeeee.Gts9wifi with Polkit
+  authorization; switch gts9wifi-settings to D-Bus with CLI/sysfs fallback.
+- Remove python3-dbus runtime dependency and retired systemd timers/units.
+
 * Tue Dec 22 2026 Lymeeee <mr_xunyu@163.com> - 0.17.171-1
 - Change workstation battery protection tier from 60%/55% to 50%/45% (mapping
   legacy saved 60 to 50).

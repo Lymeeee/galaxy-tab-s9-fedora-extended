@@ -14,7 +14,6 @@ enable tuned.service
 enable tuned-ppd.service
 enable hexagonrpcd-adsp-rootpd.service
 enable pd-mapper.service
-enable gts9wifi-bt-provision.service
 enable gts9wifi-mem-reclaim.service
 enable gts9wifi-wait-sensor-proxy.service
 enable gts9wifi-panel-coldboot-recover.service
@@ -23,7 +22,6 @@ enable gts9wifi-wifi-recover.service
 enable gts9wifi-filecaps.service
 enable gts9wifi-sensor-registry-perms.service
 enable gts9wifi-x11-dir-fix.path
-enable gts9wifi-device-control.service
 enable gts9wifi-chronyd.service
 enable mnt-vendor-persist.mount
 enable vendor-dsp.mount
