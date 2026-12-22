@@ -1,0 +1,16 @@
+[Unit]
+Description=Galaxy Tab S9 unified hardware daemon (D-Bus, charger, HBM, RTC, S Pen)
+After=systemd-udevd.service dbus.service bluetooth.service
+Wants=dbus.service bluetooth.service
+
+[Service]
+Type=dbus
+BusName=io.github.lymeeee.Gts9wifi
+RuntimeDirectory=gts9wifi
+RuntimeDirectoryMode=0755
+ExecStart=/usr/libexec/gts9d daemon
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

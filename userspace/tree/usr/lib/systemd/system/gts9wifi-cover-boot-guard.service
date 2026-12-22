@@ -6,7 +6,7 @@ ConditionPathExists=/proc/cmdline
 
 [Service]
 Type=simple
-ExecStart=/usr/libexec/gts9wifi-cover-boot-guard
+ExecStart=/usr/libexec/gts9d cover-boot-guard
 TimeoutStopSec=5
 
 [Install]

@@ -1,0 +1,188 @@
+use crate::sys::fs::SysRoot;
+use crate::system::controls::{
+    list_controls, live_charge_limit, write_charge_limit_nodes, FAST_CHARGE_NODE, FAST_POLL_NODE,
+};
+use crate::system::power::{apply_profile, get_saved_profile, PowerProfile};
+use crate::system::spen_button::{get_button_raw, set_button_raw};
+use crate::system::suspend_guard::CHARGE_HOLD_NODE;
+use std::collections::HashMap;
+use zbus::message::Header;
+use zbus::object_server::SignalEmitter;
+use zbus::zvariant::Value;
+use zbus::{fdo, interface, Connection, Proxy};
+
+pub const BUS_NAME: &str = "io.github.lymeeee.Gts9wifi";
+pub const OBJECT_PATH: &str = "/io/github/lymeeee/Gts9wifi";
+
+const ACTION_CONTROL: &str = "io.github.lymeeee.gts9wifi.control";
+const ACTION_POWER: &str = "io.github.lymeeee.gts9wifi.power";
+
+pub struct Gts9wifiService {
+    root: SysRoot,
+    conn: Connection,
+}
+
+impl Gts9wifiService {
+    pub fn new(root: SysRoot, conn: Connection) -> Self {
+        Self { root, conn }
+    }
+
+    async fn authorize(&self, hdr: &Header<'_>, action: &str) -> fdo::Result<()> {
+        let Some(sender) = hdr.sender() else {
+            return Err(fdo::Error::AccessDenied("missing D-Bus sender".into()));
+        };
+        let sender_str = sender.to_string();
+
+        // Fast path: root is always allowed.
+        let dbus = Proxy::new(
+            &self.conn,
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+        )
+        .await
+        .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        let uid: u32 = dbus
+            .call("GetConnectionUnixUser", &(sender_str.as_str(),))
+            .await
+            .map_err(|e| fdo::Error::AccessDenied(format!("uid lookup failed: {e}")))?;
+        if uid == 0 {
+            return Ok(());
+        }
+
+        // Polkit check using system-bus-name subject.
+        let polkit = Proxy::new(
+            &self.conn,
+            "org.freedesktop.PolicyKit1",
+            "/org/freedesktop/PolicyKit1/Authority",
+            "org.freedesktop.PolicyKit1.Authority",
+        )
+        .await
+        .map_err(|e| fdo::Error::AccessDenied(format!("polkit unavailable: {e}")))?;
+
+        let mut details: HashMap<&str, Value<'_>> = HashMap::new();
+        details.insert("name", Value::from(sender_str.as_str()));
+        let subject = ("system-bus-name", details);
+        let empty_details: HashMap<&str, &str> = HashMap::new();
+        let (is_authorized, _is_challenge, _out): (bool, bool, HashMap<String, String>) = polkit
+            .call(
+                "CheckAuthorization",
+                &(subject, action, empty_details, 1u32, ""),
+            )
+            .await
+            .map_err(|e| fdo::Error::AccessDenied(format!("polkit error: {e}")))?;
+
+        if is_authorized {
+            Ok(())
+        } else {
+            Err(fdo::Error::AccessDenied(format!("not authorized for {action}")))
+        }
+    }
+}
+
+#[interface(name = "io.github.lymeeee.Gts9wifi")]
+impl Gts9wifiService {
+    async fn list_controls(&self) -> Vec<(String, String, String, String, String)> {
+        list_controls(&self.root)
+    }
+
+    async fn get_charge_limit(&self) -> String {
+        live_charge_limit(&self.root)
+    }
+
+    async fn set_charge_limit(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+        value: &str,
+    ) -> fdo::Result<String> {
+        self.authorize(&hdr, ACTION_CONTROL).await?;
+        let canon = write_charge_limit_nodes(&self.root, value)
+            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        let _ = Self::charge_limit_changed(&emitter, canon).await;
+        Ok(canon.to_string())
+    }
+
+    async fn get_spen_button(&self) -> String {
+        get_button_raw(&self.root)
+    }
+
+    async fn set_spen_button(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+        mapping: &str,
+    ) -> fdo::Result<()> {
+        self.authorize(&hdr, ACTION_CONTROL).await?;
+        set_button_raw(&self.root, mapping)
+            .map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
+        let _ = Self::spen_button_changed(&emitter, mapping.trim()).await;
+        Ok(())
+    }
+
+    async fn set_charge_hold(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        enabled: bool,
+    ) -> fdo::Result<()> {
+        self.authorize(&hdr, ACTION_CONTROL).await?;
+        let val = if enabled { "1" } else { "0" };
+        if self.root.exists(CHARGE_HOLD_NODE) {
+            self.root
+                .write_line(CHARGE_HOLD_NODE, val)
+                .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    async fn set_fast_charge(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        enabled: bool,
+    ) -> fdo::Result<()> {
+        self.authorize(&hdr, ACTION_CONTROL).await?;
+        let val = if enabled { "1" } else { "0" };
+        if self.root.exists(FAST_CHARGE_NODE) {
+            self.root
+                .write_line(FAST_CHARGE_NODE, val)
+                .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    async fn set_fast_poll(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        enabled: bool,
+    ) -> fdo::Result<()> {
+        self.authorize(&hdr, ACTION_CONTROL).await?;
+        let val = if enabled { "1" } else { "0" };
+        if self.root.exists(FAST_POLL_NODE) {
+            self.root
+                .write_line(FAST_POLL_NODE, val)
+                .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    async fn get_power_profile(&self) -> String {
+        get_saved_profile(&self.root)
+    }
+
+    async fn set_power_profile(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        profile: &str,
+    ) -> fdo::Result<()> {
+        self.authorize(&hdr, ACTION_POWER).await?;
+        let p = PowerProfile::parse(profile)
+            .ok_or_else(|| fdo::Error::InvalidArgs(format!("unknown profile: {profile}")))?;
+        apply_profile(&self.root, p).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    #[zbus(signal)]
+    async fn charge_limit_changed(emitter: &SignalEmitter<'_>, value: &str) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn spen_button_changed(emitter: &SignalEmitter<'_>, mapping: &str) -> zbus::Result<()>;
+}
