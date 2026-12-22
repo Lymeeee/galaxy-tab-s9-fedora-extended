@@ -704,12 +704,10 @@ pub async fn run_spen_remote(conn: Connection, root: SysRoot) {
     st.reload_button_config();
 
     let dock_watcher = find_i2c_attr(&root, "pen_docked").and_then(SysfsNotifyWatcher::spawn);
-    let mut dock_rx = dock_watcher.as_ref().map(|_| ()).and_then(|_| None);
     let (_dock_guard, mut dock_chan) = match dock_watcher {
         Some((w, rx)) => (Some(w), Some(rx)),
         None => (None, None),
     };
-    let _ = &mut dock_rx;
 
     let wacom_dev = find_event_device(&root, |n| n.contains("Wacom") && n.contains("Pen"))
         .and_then(|p| AsyncInputDevice::open(&p).ok());
