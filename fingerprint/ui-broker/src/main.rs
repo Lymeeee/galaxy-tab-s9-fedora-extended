@@ -2,7 +2,6 @@ use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::num::NonZeroUsize;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -423,7 +422,7 @@ async fn main() {
     });
 
     // Subscribe to D-Bus NameOwnerChanged & login1 SessionRemoved with proper AddMatch rules.
-    let qcap = NonZeroUsize::new(64).unwrap();
+    let qcap = 64usize;
     if let Some(rule) = MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .sender("org.freedesktop.DBus")

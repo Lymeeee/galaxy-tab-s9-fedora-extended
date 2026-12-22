@@ -16,7 +16,6 @@ use state::{
 };
 use std::collections::HashMap;
 use std::fs;
-use std::num::NonZeroUsize;
 use std::process::Command;
 use std::time::Duration;
 use tokio::signal::unix::{signal, SignalKind};
@@ -623,7 +622,7 @@ pub async fn run_session(root: SysRoot) -> i32 {
     let cfg_watcher = DirWatcher::watch(&[STATE_DIR]).ok();
 
     let (sig_tx, mut sig_rx) = mpsc::unbounded_channel::<SessionSignal>();
-    let qcap = NonZeroUsize::new(128).unwrap();
+    let qcap = 128usize;
 
     if let Some(rule) = build_signal_rule(
         "org.freedesktop.login1",

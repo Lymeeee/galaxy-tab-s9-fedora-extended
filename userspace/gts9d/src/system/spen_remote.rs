@@ -6,7 +6,6 @@ use crate::system::spen_button::{load_button_keys, SPEN_BUTTON_DIR};
 use futures_util::StreamExt;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -822,8 +821,7 @@ pub async fn run_spen_remote(conn: Connection, root: SysRoot) {
         .map(|b| b.build())
     {
         if let Ok(mut bluez_stream) =
-            MessageStream::for_match_rule(bluez_rule, &conn, Some(NonZeroUsize::new(128).unwrap()))
-                .await
+            MessageStream::for_match_rule(bluez_rule, &conn, Some(128)).await
         {
             let tx = sig_tx.clone();
             tokio::spawn(async move {
@@ -878,8 +876,7 @@ pub async fn run_spen_remote(conn: Connection, root: SysRoot) {
         .map(|b| b.build())
     {
         if let Ok(mut sleep_stream) =
-            MessageStream::for_match_rule(sleep_rule, &conn, Some(NonZeroUsize::new(64).unwrap()))
-                .await
+            MessageStream::for_match_rule(sleep_rule, &conn, Some(64)).await
         {
             let tx = sig_tx.clone();
             tokio::spawn(async move {
