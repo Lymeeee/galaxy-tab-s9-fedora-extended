@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use zbus::message::Header;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::Value;
-use zbus::{fdo, interface, Connection, Proxy};
+use zbus::{fdo, interface, Connection};
 
 pub const BUS_NAME: &str = "io.github.lymeeee.Gts9wifi";
 pub const OBJECT_PATH: &str = "/io/github/lymeeee/Gts9wifi";
@@ -34,43 +34,43 @@ impl Gts9wifiService {
         let sender_str = sender.to_string();
 
         // Fast path: root is always allowed.
-        let dbus = Proxy::new(
-            &self.conn,
-            "org.freedesktop.DBus",
-            "/org/freedesktop/DBus",
-            "org.freedesktop.DBus",
-        )
-        .await
-        .map_err(|e| fdo::Error::Failed(e.to_string()))?;
-        let uid: u32 = dbus
-            .call("GetConnectionUnixUser", &(sender_str.as_str(),))
+        let uid: u32 = self
+            .conn
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "GetConnectionUnixUser",
+                &(sender_str.as_str(),),
+            )
             .await
-            .map_err(|e| fdo::Error::AccessDenied(format!("uid lookup failed: {e}")))?;
+            .map_err(|e| fdo::Error::AccessDenied(format!("uid lookup failed: {e}")))?
+            .body()
+            .deserialize()
+            .map_err(|e| fdo::Error::AccessDenied(format!("uid decode failed: {e}")))?;
         if uid == 0 {
             return Ok(());
         }
 
         // Polkit check using system-bus-name subject.
-        let polkit = Proxy::new(
-            &self.conn,
-            "org.freedesktop.PolicyKit1",
-            "/org/freedesktop/PolicyKit1/Authority",
-            "org.freedesktop.PolicyKit1.Authority",
-        )
-        .await
-        .map_err(|e| fdo::Error::AccessDenied(format!("polkit unavailable: {e}")))?;
-
         let mut details: HashMap<&str, Value<'_>> = HashMap::new();
         details.insert("name", Value::from(sender_str.as_str()));
         let subject = ("system-bus-name", details);
         let empty_details: HashMap<&str, &str> = HashMap::new();
-        let (is_authorized, _is_challenge, _out): (bool, bool, HashMap<String, String>) = polkit
-            .call(
+        let (is_authorized, _is_challenge, _out): (bool, bool, HashMap<String, String>) = self
+            .conn
+            .call_method(
+                Some("org.freedesktop.PolicyKit1"),
+                "/org/freedesktop/PolicyKit1/Authority",
+                Some("org.freedesktop.PolicyKit1.Authority"),
                 "CheckAuthorization",
                 &(subject, action, empty_details, 1u32, ""),
             )
             .await
-            .map_err(|e| fdo::Error::AccessDenied(format!("polkit error: {e}")))?;
+            .map_err(|e| fdo::Error::AccessDenied(format!("polkit error: {e}")))?
+            .body()
+            .deserialize()
+            .map_err(|e| fdo::Error::AccessDenied(format!("polkit decode error: {e}")))?;
 
         if is_authorized {
             Ok(())
