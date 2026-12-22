@@ -7,7 +7,7 @@
 # nothing at all in the app:
 #
 #   list           name, group, label, description and live value, tab separated
-#   get NAME       live value (0|1 for switches; off|90|80|60 for charge-limit)
+#   get NAME       live value (0|1 for switches; off|90|80|50 for charge-limit)
 #   set NAME VAL   write the control now and remember it for the next boot
 #   apply          write every saved value; this is the boot unit's job
 #
@@ -73,7 +73,7 @@ normalize_limit() { # normalize_limit <raw>
 	off|0|100) printf 'off\n' ;;
 	90|1) printf '90\n' ;;
 	80) printf '80\n' ;;
-	60) printf '60\n' ;;
+	50|60) printf '50\n' ;;
 	*) return 1 ;;
 	esac
 }
@@ -94,7 +94,7 @@ live_limit() { # live_limit <default>
 	if [ "$raw" -ge 100 ]; then
 		printf 'off\n'
 	elif [ "$raw" -le 65 ]; then
-		printf '60\n'
+		printf '50\n'
 	elif [ "$raw" -le 85 ]; then
 		printf '80\n'
 	else
@@ -102,12 +102,12 @@ live_limit() { # live_limit <default>
 	fi
 }
 
-write_limit() { # write_limit <off|90|80|60>
+write_limit() { # write_limit <off|90|80|50>
 	case "$1" in
 	off) end=100; start=85 ;;
 	90)  end=90;  start=85 ;;
 	80)  end=80;  start=75 ;;
-	60)  end=60;  start=55 ;;
+	50)  end=50;  start=45 ;;
 	*) return 1 ;;
 	esac
 	# Write end threshold first so the kernel's start>=end clamp never
@@ -188,7 +188,7 @@ while IFS='|' read -r name group label description default path; do
 	set)
 		if is_mode "$path"; then
 			norm=$(normalize_limit "$value_arg") || {
-				echo "gts9wifi-device-control: charge-limit must be off, 90, 80 or 60" >&2
+				echo "gts9wifi-device-control: charge-limit must be off, 90, 80 or 50" >&2
 				exit 2
 			}
 			if ! write_limit "$norm"; then
