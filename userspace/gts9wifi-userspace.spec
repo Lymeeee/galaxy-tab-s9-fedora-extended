@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.0
+Version:        0.18.1
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -425,6 +425,11 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Tue Dec 22 2026 Lymeeee <mr_xunyu@163.com> - 0.18.1-1
+- Replace gts9wifi-settings app icon with a GNOME HIG Adwaita-style flat
+  tablet icon featuring matched-width switch/slider controls and a refined
+  diagonal S Pen.
+
 * Tue Dec 22 2026 Lymeeee <mr_xunyu@163.com> - 0.18.0-1
 - Unify userspace daemons, timers, power/device controls, RTC anchor, cover
   boot guard, suspend/resume charge guards, and S Pen BLE remote into a
