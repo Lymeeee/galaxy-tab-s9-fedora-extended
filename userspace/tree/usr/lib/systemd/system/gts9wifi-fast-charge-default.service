@@ -7,7 +7,7 @@ ConditionPathExists=!/var/lib/gts9wifi/.fast-charge-default
 [Service]
 Type=oneshot
 # A later user choice (off) is preserved: the marker prevents re-enabling.
-ExecStart=-/bin/sh -c '/usr/libexec/gts9wifi-device-control set fast-charge 1 && touch /var/lib/gts9wifi/.fast-charge-default'
+ExecStart=-/bin/sh -c '[ -w /sys/bus/i2c/devices/6-0049/fast_charge ] && printf "1\n" > /sys/bus/i2c/devices/6-0049/fast_charge && touch /var/lib/gts9wifi/.fast-charge-default'
 
 [Install]
 WantedBy=multi-user.target

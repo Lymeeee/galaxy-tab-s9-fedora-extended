@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.169
+Version:        0.17.170
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -413,6 +413,13 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Tue Dec 22 2026 Lymeeee <mr_xunyu@163.com> - 0.17.170-1
+- Make fast charging (fast_charge=1) and screen-off direct charging
+  (charge_hold) always enabled and remove both switches from Tab9 Settings,
+  leaving only the 4-tier battery protection selector.
+- Fix executable bit (100755) in git index for gts9wifi-suspend-charge-guard,
+  gts9wifi-charge-resume, and tests/charge-mode.py.
+
 * Tue Dec 22 2026 Lymeeee <mr_xunyu@163.com> - 0.17.169-1
 - Battery protection tiers: upgrade charge-limit to a 4-option ComboRow
   (off/100% with always-on full bypass, 90%/85%, 80%/75%, 60%/55%) via

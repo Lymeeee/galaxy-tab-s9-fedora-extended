@@ -37,9 +37,6 @@ if [ "$online" != "1" ] && [ "$woke_by_pd" != "1" ]; then
 	exit 0
 fi
 
-hold_switch=$(read_val /var/lib/gts9wifi/charge-hold || echo 1)
-[ "$hold_switch" = "0" ] && exit 0
-
 end_thr=$(read_val /sys/class/power_supply/sm5714-battery/charge_control_end_threshold || true)
 if ! is_uint "$end_thr"; then
 	limit=$(read_val /sys/bus/i2c/devices/6-0049/charge_limit || echo 0)
@@ -58,6 +55,11 @@ case "$cap" in
 	*[!0-9]*) exit 0 ;;
 	*) [ "$cap" -lt "$pps_thr" ] || exit 0 ;;
 esac
+
+fast_path=/sys/bus/i2c/devices/6-0049/fast_charge
+if [ -w "$fast_path" ]; then
+	printf '1\n' > "$fast_path" 2>/dev/null || true
+fi
 
 hold_path=/sys/bus/i2c/devices/4-0063/charge_hold
 if [ -w "$hold_path" ]; then

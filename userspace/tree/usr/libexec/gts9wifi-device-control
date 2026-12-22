@@ -24,14 +24,13 @@ state_dir=/var/lib/gts9wifi
 bat_dir=/sys/class/power_supply/sm5714-battery
 end_thr_path="$bat_dir/charge_control_end_threshold"
 start_thr_path="$bat_dir/charge_control_start_threshold"
+fast_charge_path=/sys/bus/i2c/devices/6-0049/fast_charge
 bypass_path=/sys/bus/i2c/devices/6-0049/charge_bypass
 full_bypass_latch="$state_dir/charge-full-bypass.latched"
 
 # name|group|label|description|default|sysfs path or state:NAME or mode:NAME
 CONTROLS='
-fast-charge|电源|快速充电|从充电器抽取更高功率以加快充电，建议使用 5A USB-C 线。|1|/sys/bus/i2c/devices/6-0049/fast_charge
 charge-limit|电源|电池保护|到达上限后断充进入旁路供电；关闭时充满 100% 后自动进入旁路（低于 95% 恢复）。|off|mode:charge-limit
-charge-hold|电源|息屏直充|充电时保持PPS直充并熄灭屏幕，达到充电上限（或 90%）后退出直充并进入深度休眠。|1|state:charge-hold
 '
 
 usage() {
@@ -146,6 +145,16 @@ case "$command" in
 list|apply|get|set) ;;
 *) usage ;;
 esac
+
+if [ "$command" = "apply" ]; then
+	tries=0
+	while [ ! -e "$fast_charge_path" ] && [ "$tries" -lt 20 ]; do
+		sleep 1
+		tries=$((tries + 1))
+	done
+	printf '1\n' >"$fast_charge_path" 2>/dev/null || \
+		echo "gts9wifi-device-control: cannot write $fast_charge_path" >&2
+fi
 
 matched=0
 while IFS='|' read -r name group label description default path; do
