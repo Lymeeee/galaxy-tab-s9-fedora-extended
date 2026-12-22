@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.2
+Version:        0.18.3
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -425,6 +425,18 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Tue Dec 22 2026 Lymeeee <mr_xunyu@163.com> - 0.18.3-1
+- Fix zbus 5 MessageStream backpressure self-deadlock in gts9d-session by
+  replacing ephemeral Proxy::new calls with direct call_method timeouts and
+  subscribing via MessageStream::for_match_rule in dedicated drainer tasks.
+- Register AddMatch rules properly for PrepareForSleep, ScreenSaver
+  ActiveChanged, Mutter DisplayConfig PowerSaveMode, and BlueZ signals in
+  gts9d-session and spen_remote; also drop ephemeral Proxy::new in dbus_api.
+- Restore non-blocking power-key lock wait with press-again-to-cancel, avoid
+  redundant charge_hold/fast_charge D-Bus/Polkit writes, guard inhibit calls
+  while sleeping, and watch charge-limit changes via inotify.
+- Update default fingerprint runtime tag to gts9wifi-fingerprint-0.1.8-1.
+
 * Tue Dec 22 2026 Lymeeee <mr_xunyu@163.com> - 0.18.2-1
 - Replace the settings icon's metallic gradient bottom lip with a clean
   solid dark edge (#241f31).

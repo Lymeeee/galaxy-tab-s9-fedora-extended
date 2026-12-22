@@ -6,7 +6,7 @@
 %global __requires_exclude ^libc[.]so[(]
 
 Name:           gts9wifi-fingerprint
-Version:        0.1.7
+Version:        0.1.8
 Release:        1%{?dist}
 Summary:        EL721 secure-start runtime for the Galaxy Tab S9 Wi-Fi
 License:        MIT AND LGPL-2.1-or-later AND BSD-3-Clause
@@ -79,6 +79,11 @@ fi
 %{_unitdir}/fprintd.service.d/10-gts9wifi-el721.conf
 
 %changelog
+* Tue Dec 22 2026 Lymeeee <mr_xunyu@163.com> - 0.1.8-1
+- Replace ephemeral Proxy::new calls with direct call_method and subscribe
+  to NameOwnerChanged and SessionRemoved via MessageStream::for_match_rule
+  in dedicated drainer tasks to avoid missing signals and zbus deadlocks.
+
 * Tue Dec 22 2026 Lymeeee <mr_xunyu@163.com> - 0.1.7-1
 - Rewrite gts9wifi-fingerprint-ui-broker in Rust with an exact one-shot
   lease expiration timer (removes the 250ms 4Hz polling loop and drops

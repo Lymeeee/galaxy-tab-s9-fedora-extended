@@ -6,11 +6,13 @@ use crate::system::spen_button::{load_button_keys, SPEN_BUTTON_DIR};
 use futures_util::StreamExt;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
-use zbus::{interface, Connection, DBusError, Proxy};
+use zbus::{interface, Connection, DBusError, MatchRule, MessageStream};
 
 const SPEN_SERVICE_1: &str = "0000fd6c-0000-1000-8000-00805f9b34fb";
 const SPEN_SERVICE_2: &str = "0000fef5-0000-1000-8000-00805f9b34fb";
@@ -284,10 +286,18 @@ impl RuntimeState {
 type ManagedObjects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
 
 async fn get_managed_objects(conn: &Connection) -> Option<ManagedObjects> {
-    let proxy = Proxy::new(conn, "org.bluez", "/", "org.freedesktop.DBus.ObjectManager")
-        .await
-        .ok()?;
-    proxy.call("GetManagedObjects", &()).await.ok()
+    conn.call_method(
+        Some("org.bluez"),
+        "/",
+        Some("org.freedesktop.DBus.ObjectManager"),
+        "GetManagedObjects",
+        &(),
+    )
+    .await
+    .ok()?
+    .body()
+    .deserialize()
+    .ok()
 }
 
 async fn update_battery_dbus(
@@ -308,25 +318,22 @@ async fn update_battery_dbus(
                 let need_reg = st.battery_registered_for.as_deref() != Some(adapter)
                     && st.battery_retry_at.map(|t| Instant::now() >= t).unwrap_or(true);
                 if need_reg {
-                    if let Ok(proxy) = Proxy::new(
-                        conn,
-                        "org.bluez",
-                        adapter,
-                        "org.bluez.BatteryProviderManager1",
-                    )
-                    .await
+                    let root_path = ObjectPath::from_static_str_unchecked(BATTERY_ROOT);
+                    if conn
+                        .call_method(
+                            Some("org.bluez"),
+                            adapter,
+                            Some("org.bluez.BatteryProviderManager1"),
+                            "RegisterBatteryProvider",
+                            &(root_path,),
+                        )
+                        .await
+                        .is_ok()
                     {
-                        let root_path = ObjectPath::from_static_str_unchecked(BATTERY_ROOT);
-                        if proxy
-                            .call::<_, _, ()>("RegisterBatteryProvider", &(root_path,))
-                            .await
-                            .is_ok()
-                        {
-                            st.battery_registered_for = Some(adapter.to_string());
-                            st.battery_retry_at = None;
-                        } else {
-                            st.battery_retry_at = Some(Instant::now() + Duration::from_secs(60));
-                        }
+                        st.battery_registered_for = Some(adapter.to_string());
+                        st.battery_retry_at = None;
+                    } else {
+                        st.battery_retry_at = Some(Instant::now() + Duration::from_secs(60));
                     }
                 }
             }
@@ -361,20 +368,33 @@ async fn update_battery_dbus(
 }
 
 async fn write_adapter_bool(conn: &Connection, adapter: &str, prop: &str, val: bool) {
-    if let Ok(proxy) = Proxy::new(conn, "org.bluez", adapter, "org.freedesktop.DBus.Properties").await {
-        let _ = proxy
-            .call::<_, _, ()>("Set", &("org.bluez.Adapter1", prop, Value::from(val)))
-            .await;
-    }
+    let _ = conn
+        .call_method(
+            Some("org.bluez"),
+            adapter,
+            Some("org.freedesktop.DBus.Properties"),
+            "Set",
+            &("org.bluez.Adapter1", prop, Value::from(val)),
+        )
+        .await;
 }
 
 async fn read_adapter_bool(conn: &Connection, adapter: &str, prop: &str) -> bool {
-    let Ok(proxy) = Proxy::new(conn, "org.bluez", adapter, "org.freedesktop.DBus.Properties").await else {
+    let Ok(reply) = conn
+        .call_method(
+            Some("org.bluez"),
+            adapter,
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &("org.bluez.Adapter1", prop),
+        )
+        .await
+    else {
         return false;
     };
-    proxy
-        .call::<_, _, OwnedValue>("Get", &("org.bluez.Adapter1", prop))
-        .await
+    reply
+        .body()
+        .deserialize::<OwnedValue>()
         .ok()
         .and_then(|v| bool::try_from(v).ok())
         .unwrap_or(false)
@@ -388,15 +408,27 @@ async fn finish_pairing(conn: &Connection, st: &mut RuntimeState) {
     st.agent_state.lock().unwrap().pairing = false;
     st.pairing_deadline = None;
     if let Some(adapter) = st.active_adapter.clone() {
-        if let Ok(p) = Proxy::new(conn, "org.bluez", adapter.as_str(), "org.bluez.Adapter1").await {
-            let _ = p.call::<_, _, ()>("StopDiscovery", &()).await;
-        }
+        let _ = conn
+            .call_method(
+                Some("org.bluez"),
+                adapter.as_str(),
+                Some("org.bluez.Adapter1"),
+                "StopDiscovery",
+                &(),
+            )
+            .await;
         write_adapter_bool(conn, &adapter, "Pairable", st.pairable_before).await;
     }
-    if let Ok(mgr) = Proxy::new(conn, "org.bluez", "/org/bluez", "org.bluez.AgentManager1").await {
-        let ap = ObjectPath::from_static_str_unchecked(AGENT_PATH);
-        let _ = mgr.call::<_, _, ()>("UnregisterAgent", &(ap,)).await;
-    }
+    let ap = ObjectPath::from_static_str_unchecked(AGENT_PATH);
+    let _ = conn
+        .call_method(
+            Some("org.bluez"),
+            "/org/bluez",
+            Some("org.bluez.AgentManager1"),
+            "UnregisterAgent",
+            &(ap,),
+        )
+        .await;
 }
 
 async fn begin_pairing(conn: &Connection, st: &mut RuntimeState) {
@@ -410,16 +442,34 @@ async fn begin_pairing(conn: &Connection, st: &mut RuntimeState) {
     write_adapter_bool(conn, &adapter, "Powered", true).await;
     write_adapter_bool(conn, &adapter, "Pairable", true).await;
 
-    if let Ok(mgr) = Proxy::new(conn, "org.bluez", "/org/bluez", "org.bluez.AgentManager1").await {
-        let ap = ObjectPath::from_static_str_unchecked(AGENT_PATH);
-        let _ = mgr
-            .call::<_, _, ()>("RegisterAgent", &(ap.clone(), "DisplayYesNo"))
-            .await;
-        let _ = mgr.call::<_, _, ()>("RequestDefaultAgent", &(ap,)).await;
-    }
-    if let Ok(p) = Proxy::new(conn, "org.bluez", adapter.as_str(), "org.bluez.Adapter1").await {
-        let _ = p.call::<_, _, ()>("StartDiscovery", &()).await;
-    }
+    let ap = ObjectPath::from_static_str_unchecked(AGENT_PATH);
+    let _ = conn
+        .call_method(
+            Some("org.bluez"),
+            "/org/bluez",
+            Some("org.bluez.AgentManager1"),
+            "RegisterAgent",
+            &(ap.clone(), "DisplayYesNo"),
+        )
+        .await;
+    let _ = conn
+        .call_method(
+            Some("org.bluez"),
+            "/org/bluez",
+            Some("org.bluez.AgentManager1"),
+            "RequestDefaultAgent",
+            &(ap,),
+        )
+        .await;
+    let _ = conn
+        .call_method(
+            Some("org.bluez"),
+            adapter.as_str(),
+            Some("org.bluez.Adapter1"),
+            "StartDiscovery",
+            &(),
+        )
+        .await;
     let _ = fs::write(&reset_path, "1\n");
     st.pairing = true;
     st.agent_state.lock().unwrap().pairing = true;
@@ -458,29 +508,54 @@ async fn refresh_gatt(conn: &Connection, st: &mut RuntimeState, dev_path: &str, 
 
     if let Some(m) = mode {
         if st.mode_written_for.as_deref() != Some(dev_path) {
-            if let Ok(p) = Proxy::new(conn, "org.bluez", m.as_str(), "org.bluez.GattCharacteristic1").await {
-                let opts: HashMap<&str, Value<'_>> = HashMap::new();
-                if p.call::<_, _, ()>("WriteValue", &(vec![0x10u8], opts)).await.is_ok() {
-                    st.mode_written_for = Some(dev_path.to_string());
-                }
+            let opts: HashMap<&str, Value<'_>> = HashMap::new();
+            if conn
+                .call_method(
+                    Some("org.bluez"),
+                    m.as_str(),
+                    Some("org.bluez.GattCharacteristic1"),
+                    "WriteValue",
+                    &(vec![0x10u8], opts),
+                )
+                .await
+                .is_ok()
+            {
+                st.mode_written_for = Some(dev_path.to_string());
             }
         }
     }
     for ch_path in [btn, bat.clone()].into_iter().flatten() {
         if !st.notifying_chars.contains(&ch_path) {
-            if let Ok(p) = Proxy::new(conn, "org.bluez", ch_path.as_str(), "org.bluez.GattCharacteristic1").await {
-                if p.call::<_, _, ()>("StartNotify", &()).await.is_ok() {
-                    st.notifying_chars.insert(ch_path);
-                }
+            if conn
+                .call_method(
+                    Some("org.bluez"),
+                    ch_path.as_str(),
+                    Some("org.bluez.GattCharacteristic1"),
+                    "StartNotify",
+                    &(),
+                )
+                .await
+                .is_ok()
+            {
+                st.notifying_chars.insert(ch_path);
             }
         }
     }
     if let Some(b) = bat {
         let due = st.next_battery_at.map(|t| Instant::now() >= t).unwrap_or(true);
         if due {
-            if let Ok(p) = Proxy::new(conn, "org.bluez", b.as_str(), "org.bluez.GattCharacteristic1").await {
-                let opts: HashMap<&str, Value<'_>> = HashMap::new();
-                if let Ok(bytes) = p.call::<_, _, Vec<u8>>("ReadValue", &(opts,)).await {
+            let opts: HashMap<&str, Value<'_>> = HashMap::new();
+            if let Ok(reply) = conn
+                .call_method(
+                    Some("org.bluez"),
+                    b.as_str(),
+                    Some("org.bluez.GattCharacteristic1"),
+                    "ReadValue",
+                    &(opts,),
+                )
+                .await
+            {
+                if let Ok(bytes) = reply.body().deserialize::<Vec<u8>>() {
                     if let Some(&pct) = bytes.first() {
                         if pct <= 100 {
                             update_battery_dbus(conn, st, Some(dev_path), Some(pct)).await;
@@ -565,43 +640,49 @@ async fn spen_tick(conn: &Connection, st: &mut RuntimeState) -> Option<Duration>
             .map(|t| Instant::now() >= t)
             .unwrap_or(true);
         if cooldown_ok {
-            if let Ok(p) = Proxy::new(conn, "org.bluez", dev_path.as_str(), "org.bluez.Device1").await {
-                if let Err(err) = p.call::<_, _, ()>("Connect", &()).await {
-                    let msg = err.to_string();
-                    if !msg.contains("AlreadyConnected") && !msg.contains("InProgress") {
-                        st.connect_failures += 1;
-                        if st.connect_failures == 1 && st.docked() && !st.wake_attempted {
-                            if let Some(wake) = find_i2c_attr(&st.root, "pen_ble_wake") {
-                                let _ = fs::write(wake, "1\n");
-                                st.wake_attempted = true;
-                                st.last_connect_at =
-                                    Some(Instant::now() + Duration::from_millis(2500));
-                                return Some(Duration::from_secs(3));
-                            }
+            if let Err(err) = conn
+                .call_method(
+                    Some("org.bluez"),
+                    dev_path.as_str(),
+                    Some("org.bluez.Device1"),
+                    "Connect",
+                    &(),
+                )
+                .await
+            {
+                let msg = err.to_string();
+                if !msg.contains("AlreadyConnected") && !msg.contains("InProgress") {
+                    st.connect_failures += 1;
+                    if st.connect_failures == 1 && st.docked() && !st.wake_attempted {
+                        if let Some(wake) = find_i2c_attr(&st.root, "pen_ble_wake") {
+                            let _ = fs::write(wake, "1\n");
+                            st.wake_attempted = true;
+                            st.last_connect_at =
+                                Some(Instant::now() + Duration::from_millis(2500));
+                            return Some(Duration::from_secs(3));
                         }
-                        let threshold = if find_i2c_attr(&st.root, "pen_ble_wake").is_some() {
-                            3
-                        } else {
-                            2
-                        };
-                        if st.connect_failures >= threshold && st.docked() && st.repairs < 1 {
-                            st.repairs += 1;
-                            if let Ok(ap) = Proxy::new(
-                                conn,
-                                "org.bluez",
+                    }
+                    let threshold = if find_i2c_attr(&st.root, "pen_ble_wake").is_some() {
+                        3
+                    } else {
+                        2
+                    };
+                    if st.connect_failures >= threshold && st.docked() && st.repairs < 1 {
+                        st.repairs += 1;
+                        let dp = ObjectPath::try_from(dev_path.as_str()).unwrap();
+                        let _ = conn
+                            .call_method(
+                                Some("org.bluez"),
                                 adapter_path.as_str(),
-                                "org.bluez.Adapter1",
+                                Some("org.bluez.Adapter1"),
+                                "RemoveDevice",
+                                &(dp,),
                             )
-                            .await
-                            {
-                                let dp = ObjectPath::try_from(dev_path.as_str()).unwrap();
-                                let _ = ap.call::<_, _, ()>("RemoveDevice", &(dp,)).await;
-                            }
-                            st.pairing_attempts = 0;
-                            st.pairing_attempted = false;
-                            st.next_pair_at = Some(Instant::now() + Duration::from_secs(2));
-                            return Some(Duration::from_secs(2));
-                        }
+                            .await;
+                        st.pairing_attempts = 0;
+                        st.pairing_attempted = false;
+                        st.next_pair_at = Some(Instant::now() + Duration::from_secs(2));
+                        return Some(Duration::from_secs(2));
                     }
                 }
             }
@@ -621,9 +702,15 @@ async fn spen_tick(conn: &Connection, st: &mut RuntimeState) -> Option<Duration>
     }
 
     if let Some(unpaired) = discovered_unpaired {
-        if let Ok(p) = Proxy::new(conn, "org.bluez", unpaired.as_str(), "org.bluez.Device1").await {
-            let _ = p.call::<_, _, ()>("Pair", &()).await;
-        }
+        let _ = conn
+            .call_method(
+                Some("org.bluez"),
+                unpaired.as_str(),
+                Some("org.bluez.Device1"),
+                "Pair",
+                &(),
+            )
+            .await;
     }
 
     if st.pairing {
@@ -719,26 +806,94 @@ pub async fn run_spen_remote(conn: Connection, root: SysRoot) {
 
     let cfg_watcher = DirWatcher::watch(&[SPEN_BUTTON_DIR]).ok();
 
-    let bluez_rule = zbus::MatchRule::builder()
+    enum SpenSignal {
+        PrepareForSleep(bool),
+        GattValue { path: String, bytes: Vec<u8> },
+        DeviceChanged,
+        InterfacesAdded,
+    }
+
+    let (sig_tx, mut sig_rx) = mpsc::unbounded_channel::<SpenSignal>();
+
+    if let Some(bluez_rule) = MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .sender("org.bluez")
         .ok()
-        .map(|b| b.build());
-    let mut bluez_stream = zbus::MessageStream::from(&conn);
-    let _ = bluez_rule;
+        .map(|b| b.build())
+    {
+        if let Ok(mut bluez_stream) =
+            MessageStream::for_match_rule(bluez_rule, &conn, Some(NonZeroUsize::new(128).unwrap()))
+                .await
+        {
+            let tx = sig_tx.clone();
+            tokio::spawn(async move {
+                while let Some(Ok(msg)) = bluez_stream.next().await {
+                    let hdr = msg.header();
+                    let member = hdr.member().map(|m| m.as_str()).unwrap_or("");
+                    let iface = hdr.interface().map(|i| i.as_str()).unwrap_or("");
+                    let path = hdr.path().map(|p| p.as_str()).unwrap_or("");
+                    if iface == "org.freedesktop.DBus.Properties" && member == "PropertiesChanged" {
+                        if let Ok((changed_iface, changed, _)) = msg
+                            .body()
+                            .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
+                        {
+                            if changed_iface == "org.bluez.GattCharacteristic1" {
+                                if let Some(val) = changed.get("Value") {
+                                    if let Ok(bytes) = Vec::<u8>::try_from(val.clone()) {
+                                        if tx
+                                            .send(SpenSignal::GattValue {
+                                                path: path.to_string(),
+                                                bytes,
+                                            })
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                            } else if changed_iface == "org.bluez.Device1"
+                                && tx.send(SpenSignal::DeviceChanged).is_err()
+                            {
+                                break;
+                            }
+                        }
+                    } else if iface == "org.freedesktop.DBus.ObjectManager"
+                        && member == "InterfacesAdded"
+                        && tx.send(SpenSignal::InterfacesAdded).is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    }
 
-    let mut sleep_rule_stream = Proxy::new(
-        &conn,
-        "org.freedesktop.login1",
-        "/org/freedesktop/login1",
-        "org.freedesktop.login1.Manager",
-    )
-    .await
-    .ok();
-    let mut prepare_sleep = match sleep_rule_stream.as_ref() {
-        Some(p) => p.receive_signal("PrepareForSleep").await.ok(),
-        None => None,
-    };
+    if let Some(sleep_rule) = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender("org.freedesktop.login1")
+        .ok()
+        .and_then(|b| b.interface("org.freedesktop.login1.Manager").ok())
+        .and_then(|b| b.member("PrepareForSleep").ok())
+        .and_then(|b| b.path("/org/freedesktop/login1").ok())
+        .map(|b| b.build())
+    {
+        if let Ok(mut sleep_stream) =
+            MessageStream::for_match_rule(sleep_rule, &conn, Some(NonZeroUsize::new(64).unwrap()))
+                .await
+        {
+            let tx = sig_tx.clone();
+            tokio::spawn(async move {
+                while let Some(Ok(msg)) = sleep_stream.next().await {
+                    if let Ok(going) = msg.body().deserialize::<bool>() {
+                        if tx.send(SpenSignal::PrepareForSleep(going)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    }
+    drop(sig_tx);
 
     let mut next_tick = spen_tick(&conn, &mut st).await;
 
@@ -785,58 +940,42 @@ pub async fn run_spen_remote(conn: Connection, root: SysRoot) {
                     st.reload_button_config();
                 }
             }
-            Some(msg) = async {
-                match prepare_sleep.as_mut() {
-                    Some(s) => s.next().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                if let Ok(going) = msg.body().deserialize::<bool>() {
-                    if going {
-                        st.suspending = true;
-                        next_tick = None;
-                    } else {
-                        st.suspending = false;
-                        st.repairs = 0;
-                        st.connect_failures = 0;
-                        st.pairing_attempted = false;
-                        st.pairing_attempts = 0;
-                        st.wake_attempted = false;
-                        st.last_connect_at = Some(Instant::now() + Duration::from_millis(2500));
-                        next_tick = Some(Duration::from_secs(3));
-                    }
-                }
-            }
-            Some(Ok(msg)) = bluez_stream.next() => {
-                let hdr = msg.header();
-                let member = hdr.member().map(|m| m.as_str()).unwrap_or("");
-                let iface = hdr.interface().map(|i| i.as_str()).unwrap_or("");
-                let path = hdr.path().map(|p| p.as_str()).unwrap_or("");
-                if iface == "org.freedesktop.DBus.Properties" && member == "PropertiesChanged" {
-                    if let Ok((changed_iface, changed, _)) =
-                        msg.body().deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
-                    {
-                        if changed_iface == "org.bluez.GattCharacteristic1" {
-                            if let Some(val) = changed.get("Value") {
-                                if let Ok(bytes) = Vec::<u8>::try_from(val.clone()) {
-                                    if st.button_char.as_deref() == Some(path) {
-                                        st.handle_button_bytes(&bytes);
-                                    } else if st.battery_char.as_deref() == Some(path) {
-                                        if let Some(&pct) = bytes.first() {
-                                            if pct <= 100 {
-                                                let dev = st.active_device.clone();
-                                                update_battery_dbus(&conn, &mut st, dev.as_deref(), Some(pct)).await;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        } else if changed_iface == "org.bluez.Device1" {
-                            next_tick = Some(Duration::from_millis(50));
+            Some(sig) = sig_rx.recv() => {
+                match sig {
+                    SpenSignal::PrepareForSleep(going) => {
+                        if going {
+                            st.suspending = true;
+                            next_tick = None;
+                        } else {
+                            st.suspending = false;
+                            st.repairs = 0;
+                            st.connect_failures = 0;
+                            st.pairing_attempted = false;
+                            st.pairing_attempts = 0;
+                            st.wake_attempted = false;
+                            st.last_connect_at = Some(Instant::now() + Duration::from_millis(2500));
+                            next_tick = Some(Duration::from_secs(3));
                         }
                     }
-                } else if iface == "org.freedesktop.DBus.ObjectManager" && member == "InterfacesAdded" {
-                    next_tick = Some(Duration::from_millis(100));
+                    SpenSignal::GattValue { path, bytes } => {
+                        if st.button_char.as_deref() == Some(path.as_str()) {
+                            st.handle_button_bytes(&bytes);
+                        } else if st.battery_char.as_deref() == Some(path.as_str()) {
+                            if let Some(&pct) = bytes.first() {
+                                if pct <= 100 {
+                                    let dev = st.active_device.clone();
+                                    update_battery_dbus(&conn, &mut st, dev.as_deref(), Some(pct))
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                    SpenSignal::DeviceChanged => {
+                        next_tick = Some(Duration::from_millis(50));
+                    }
+                    SpenSignal::InterfacesAdded => {
+                        next_tick = Some(Duration::from_millis(100));
+                    }
                 }
             }
         }

@@ -2,14 +2,16 @@ use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+use std::num::NonZeroUsize;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::Notify;
 use zbus::message::Header;
 use zbus::zvariant::OwnedValue;
-use zbus::{connection, interface, Connection, DBusError, Proxy};
+use zbus::{connection, interface, Connection, DBusError, MatchRule, MessageStream};
 
 const BUS_NAME: &str = "io.github.lymeeee.Gts9wifiFingerprintUI";
 const OBJECT_PATH: &str = "/io/github/lymeeee/Gts9wifiFingerprintUI";
@@ -162,34 +164,38 @@ struct Broker {
 
 impl Broker {
     async fn sender_uid(&self, sender: &str) -> Result<u32, BrokerError> {
-        let dbus = Proxy::new(
-            &self.conn,
-            "org.freedesktop.DBus",
-            "/org/freedesktop/DBus",
-            "org.freedesktop.DBus",
-        )
-        .await
-        .map_err(|_| BrokerError::NotActiveSession("Not the active local session".into()))?;
-        dbus.call("GetConnectionUnixUser", &(sender,))
+        let reply = self
+            .conn
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "GetConnectionUnixUser",
+                &(sender,),
+            )
             .await
+            .map_err(|_| BrokerError::NotActiveSession("Not the active local session".into()))?;
+        reply
+            .body()
+            .deserialize()
             .map_err(|_| BrokerError::NotActiveSession("Not the active local session".into()))
     }
 
     async fn check_active_session(&self, uid: u32, requested: &str) -> bool {
-        let Ok(seat) = Proxy::new(
-            &self.conn,
-            "org.freedesktop.login1",
-            "/org/freedesktop/login1/seat/seat0",
-            "org.freedesktop.DBus.Properties",
-        )
-        .await
+        let Ok(seat_reply) = self
+            .conn
+            .call_method(
+                Some("org.freedesktop.login1"),
+                "/org/freedesktop/login1/seat/seat0",
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &("org.freedesktop.login1.Seat", "ActiveSession"),
+            )
+            .await
         else {
             return false;
         };
-        let Ok(val) = seat
-            .call::<_, _, OwnedValue>("Get", &("org.freedesktop.login1.Seat", "ActiveSession"))
-            .await
-        else {
+        let Ok(val) = seat_reply.body().deserialize::<OwnedValue>() else {
             return false;
         };
         let Ok((active_id, sess_path)) =
@@ -200,22 +206,22 @@ impl Broker {
         if active_id.is_empty() || active_id != requested {
             return false;
         }
-        let Ok(sess) = Proxy::new(
-            &self.conn,
-            "org.freedesktop.login1",
-            sess_path.as_str(),
-            "org.freedesktop.DBus.Properties",
-        )
-        .await
-        else {
-            return false;
-        };
-        let Ok(props) = sess
-            .call::<_, _, HashMap<String, OwnedValue>>(
+        let Ok(sess_reply) = self
+            .conn
+            .call_method(
+                Some("org.freedesktop.login1"),
+                sess_path.as_str(),
+                Some("org.freedesktop.DBus.Properties"),
                 "GetAll",
                 &("org.freedesktop.login1.Session",),
             )
             .await
+        else {
+            return false;
+        };
+        let Ok(props) = sess_reply
+            .body()
+            .deserialize::<HashMap<String, OwnedValue>>()
         else {
             return false;
         };
@@ -416,35 +422,84 @@ async fn main() {
         }
     });
 
-    // Listen to D-Bus NameOwnerChanged & login1 SessionRemoved/PropertiesChanged.
-    let mut stream = zbus::MessageStream::from(&conn);
-    while let Some(Ok(msg)) = stream.next().await {
-        let hdr = msg.header();
-        let iface = hdr.interface().map(|i| i.as_str()).unwrap_or("");
-        let member = hdr.member().map(|m| m.as_str()).unwrap_or("");
-        if iface == "org.freedesktop.DBus" && member == "NameOwnerChanged" {
-            if let Ok((name, _old, new_owner)) =
-                msg.body().deserialize::<(String, String, String)>()
-            {
-                let mut st = state.lock().unwrap();
-                let clear = name == "org.freedesktop.login1" && new_owner.is_empty()
-                    || st.client.as_ref().map(|c| c.sender == name && new_owner.is_empty()).unwrap_or(false);
-                if clear {
-                    st.clear();
-                    deadline_notify.notify_one();
+    // Subscribe to D-Bus NameOwnerChanged & login1 SessionRemoved with proper AddMatch rules.
+    let qcap = NonZeroUsize::new(64).unwrap();
+    if let Some(rule) = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender("org.freedesktop.DBus")
+        .ok()
+        .and_then(|b| b.interface("org.freedesktop.DBus").ok())
+        .and_then(|b| b.member("NameOwnerChanged").ok())
+        .map(|b| b.build())
+    {
+        if let Ok(mut stream) = MessageStream::for_match_rule(rule, &conn, Some(qcap)).await {
+            let st_noc = state.clone();
+            let notify_noc = deadline_notify.clone();
+            tokio::spawn(async move {
+                while let Some(Ok(msg)) = stream.next().await {
+                    if let Ok((name, _old, new_owner)) =
+                        msg.body().deserialize::<(String, String, String)>()
+                    {
+                        let mut st = st_noc.lock().unwrap();
+                        let clear = name == "org.freedesktop.login1" && new_owner.is_empty()
+                            || st
+                                .client
+                                .as_ref()
+                                .map(|c| c.sender == name && new_owner.is_empty())
+                                .unwrap_or(false);
+                        if clear {
+                            st.clear();
+                            notify_noc.notify_one();
+                        }
+                    }
                 }
-            }
-        } else if iface == "org.freedesktop.login1.Manager" && member == "SessionRemoved" {
-            if let Ok((sid, _path)) =
-                msg.body().deserialize::<(String, zbus::zvariant::OwnedObjectPath)>()
-            {
-                let mut st = state.lock().unwrap();
-                if st.client.as_ref().map(|c| c.session == sid).unwrap_or(false) {
-                    st.clear();
-                    deadline_notify.notify_one();
-                }
-            }
+            });
         }
+    }
+
+    if let Some(rule) = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender("org.freedesktop.login1")
+        .ok()
+        .and_then(|b| b.interface("org.freedesktop.login1.Manager").ok())
+        .and_then(|b| b.member("SessionRemoved").ok())
+        .and_then(|b| b.path("/org/freedesktop/login1").ok())
+        .map(|b| b.build())
+    {
+        if let Ok(mut stream) = MessageStream::for_match_rule(rule, &conn, Some(qcap)).await {
+            let st_sr = state.clone();
+            let notify_sr = deadline_notify.clone();
+            tokio::spawn(async move {
+                while let Some(Ok(msg)) = stream.next().await {
+                    if let Ok((sid, _path)) =
+                        msg.body().deserialize::<(String, zbus::zvariant::OwnedObjectPath)>()
+                    {
+                        let mut st = st_sr.lock().unwrap();
+                        if st.client.as_ref().map(|c| c.session == sid).unwrap_or(false) {
+                            st.clear();
+                            notify_sr.notify_one();
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    let mut sigterm = signal(SignalKind::terminate()).ok();
+    let mut sigint = signal(SignalKind::interrupt()).ok();
+    tokio::select! {
+        _ = async {
+            match sigterm.as_mut() {
+                Some(s) => s.recv().await,
+                None => std::future::pending().await,
+            }
+        } => {}
+        _ = async {
+            match sigint.as_mut() {
+                Some(s) => s.recv().await,
+                None => std::future::pending().await,
+            }
+        } => {}
     }
 }
 
