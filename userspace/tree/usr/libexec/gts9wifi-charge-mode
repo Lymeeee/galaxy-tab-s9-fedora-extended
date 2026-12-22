@@ -24,7 +24,6 @@ STATE_DIR = os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'
 STATE_FILE = os.path.join(STATE_DIR, 'gts9wifi-charge-mode.state')
 POWER_KEY_MARK = os.path.join(STATE_DIR, 'gts9wifi-power-key-wake')
 GSD_RESTORE = '/var/lib/gts9wifi/charge-mode-gsd'
-SWITCH = '/var/lib/gts9wifi/charge-hold'
 LIMIT_SWITCH = '/var/lib/gts9wifi/charge-limit'
 HOLD = '/sys/bus/i2c/devices/4-0063/charge_hold'
 HOLD_STATUS = '/sys/bus/i2c/devices/4-0063/charge_hold_status'
@@ -76,7 +75,7 @@ def write_text(path, value):
 
 
 def switch_on():
-    return read_text(SWITCH, '1') != '0'
+    return True
 
 
 def end_threshold():
@@ -164,9 +163,6 @@ class ChargeMode:
         self.kick_pending = 0
         self.udev = GUdev.Client.new(['power_supply'])
         self.udev.connect('uevent', self.on_uevent)
-        self.switch_mon = Gio.File.new_for_path(SWITCH).monitor_file(
-            Gio.FileMonitorFlags.NONE, None)
-        self.switch_mon.connect('changed', lambda *a: self.kick())
         self.limit_mon = Gio.File.new_for_path(LIMIT_SWITCH).monitor_file(
             Gio.FileMonitorFlags.NONE, None)
         self.limit_mon.connect('changed', lambda *a: self.kick())
@@ -418,8 +414,6 @@ class ChargeMode:
         if gsd is None:
             gsd = read_text(GSD_RESTORE)
         write_text(HOLD, '0')
-        if fast in ('0', '1'):
-            write_text(FAST, fast)
         if gsd is not None:
             try:
                 self.gsd.set_string(GSD_KEY, gsd)
@@ -681,8 +675,8 @@ class ChargeMode:
                 self.nopps_ac = False
                 self.wake_grace_until = time.monotonic() + 15.0
                 self.acquire_inhibit()
-                if read_text(FAST) == '1':
-                    write_text(HOLD, '1')
+                write_text(FAST, '1')
+                write_text(HOLD, '1')
                 log(f'resume charge-hold armed (woke_by_pd={woke_by_pd} '
                     f'online={online} cap={cap})')
         self.update_poll()

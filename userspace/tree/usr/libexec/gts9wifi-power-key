@@ -337,8 +337,6 @@ class PowerKey:
             pass
 
     def charge_hold_eligible(self):
-        if read('/var/lib/gts9wifi/charge-hold') == '0':
-            return False
         if read('/sys/bus/i2c/devices/6-0049/charge_bypass') == '1':
             return False
         if read('/sys/class/power_supply/sm5714-usb/online') != '1':

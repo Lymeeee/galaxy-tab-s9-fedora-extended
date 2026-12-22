@@ -32,7 +32,6 @@ def make_mode(mod, tmpdir):
     mod.HOLD = os.path.join(tmpdir, 'charge_hold')
     mod.HOLD_STATUS = os.path.join(tmpdir, 'charge_hold_status')
     mod.FAST = os.path.join(tmpdir, 'fast_charge')
-    mod.SWITCH = os.path.join(tmpdir, 'switch_hold')
     os.makedirs(mod.USB, exist_ok=True)
     os.makedirs(mod.BAT, exist_ok=True)
 
@@ -141,7 +140,6 @@ class ChargeModeTests(unittest.TestCase):
             write(mod.END_THRESHOLD, 90)
             write(mod.BYPASS, 1)
             write(mod.HOLD, 1)
-            write(mod.SWITCH, 1)
 
             mode.tick()
             self.assertEqual(read(mod.HOLD), '0')
@@ -256,14 +254,21 @@ class DeviceControlTests(unittest.TestCase):
             sp = os.path.join(d, 'dc.sh')
             with open(sp, 'w') as f:
                 f.write(script)
-            write(f'{d}/fast', 1)
+            write(f'{d}/fast', 0)
             write(f'{d}/bypass', 1)
             write(f'{d}/bat/charge_control_end_threshold', 100)
             write(f'{d}/bat/charge_control_start_threshold', 85)
+            write(f'{d}/state/charge-limit', 1)
 
             out = subprocess.check_output(['sh', sp, 'list'], text=True)
             names = [line.split('\t')[0] for line in out.splitlines() if line]
-            self.assertEqual(names, ['fast-charge', 'charge-limit', 'charge-hold'])
+            self.assertEqual(names, ['charge-limit'])
+
+            subprocess.run(['sh', sp, 'apply'], check=True)
+            self.assertEqual(read(f'{d}/fast'), '1')
+            self.assertEqual(read(f'{d}/bat/charge_control_end_threshold'), '90')
+            self.assertEqual(read(f'{d}/bat/charge_control_start_threshold'), '85')
+            self.assertEqual(read(f'{d}/bypass'), '0')
 
             for arg, expected, end, start in (
                 ('1', '90', '90', '85'),
