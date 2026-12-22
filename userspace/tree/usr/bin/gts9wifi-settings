@@ -34,10 +34,10 @@ LOGGING = '/usr/libexec/gts9wifi-logging'
 LOGGING_FLAG = '/etc/gts9wifi/logging-off'
 SPEN_BUTTON_DEFAULT = 'KEY_PAGEDOWN'
 CHARGE_LIMIT_PRESETS = [
-    ('off', '关闭（充满 100%，满电自动旁路）'),
-    ('90', '最大化能量（90% 停 / 85% 充）'),
-    ('80', '平衡（80% 停 / 75% 充）'),
-    ('50', '工作站模式（50% 停 / 45% 充）'),
+    ('off', '关闭 完全充满'),
+    ('90', '最大化能量 停止于90%'),
+    ('80', '平衡 停止于80%'),
+    ('50', '工作站模式 停止于50%'),
 ]
 SPEN_BUTTON_PRESETS = [
     ('下一页', 'KEY_PAGEDOWN'),

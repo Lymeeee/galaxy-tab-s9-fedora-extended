@@ -16,7 +16,7 @@ pub const FAST_POLL_NODE: &str = "/sys/bus/i2c/devices/6-0049/fast_poll";
 pub const CONTROL_GROUP: &str = "电源";
 pub const CONTROL_LABEL: &str = "电池保护";
 pub const CONTROL_DESC: &str =
-    "限制最高充电电量以减缓电池老化（关闭时充满自动旁路，保护中达阈值停止充电并允许休眠）";
+    "限制最高充电电量以减缓电池老化（关闭时充满自动开启旁路供电，开启保护则达到阈值即停止充电并切入旁路供电；释放PPS协议守护进程以允许休眠）";
 
 /// Normalize a charge-limit string into `(canonical_name, end_pct, start_pct)`.
 pub fn normalize_charge_limit(raw: &str) -> Option<(&'static str, i64, i64)> {
