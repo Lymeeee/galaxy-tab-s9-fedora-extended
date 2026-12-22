@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.17.167
+Version:        0.17.168
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -378,10 +378,13 @@ fi
 %dir %{_sysconfdir}/systemd/system/hexagonrpcd-adsp-rootpd.service.d
 %config(noreplace) %{_sysconfdir}/systemd/system/hexagonrpcd-adsp-rootpd.service.d/10-gts9wifi-selinux.conf
 %attr(0755, root, root) %{_libexecdir}/gts9wifi-camera-suspend-pre
+%attr(0755, root, root) %{_libexecdir}/gts9wifi-suspend-charge-guard
 %attr(0755, root, root) %{_libexecdir}/gts9wifi-bt-resume
 %dir %{_unitdir}/systemd-suspend.service.d
+%{_unitdir}/systemd-suspend.service.d/05-gts9wifi-charge-guard.conf
 %{_unitdir}/systemd-suspend.service.d/10-gts9wifi-camera-suspend.conf
 %{_prefix}/lib/systemd/system-sleep/gts9wifi-camera-suspend
+%attr(0755, root, root) %{_prefix}/lib/systemd/system-sleep/gts9wifi-charge-resume
 %attr(0755, root, root) %{_prefix}/lib/systemd/system-sleep/gts9wifi-bt-sleep
 %attr(0755, root, root) %{_prefix}/lib/systemd/system-sleep/gts9wifi-speaker-protection
 %attr(0755, root, root) %{_prefix}/lib/systemd/system-sleep/gts9wifi-usb-host-resume
@@ -409,6 +412,19 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Tue Dec 22 2026 Lymeeee <mr_xunyu@163.com> - 0.17.168-1
+- gts9wifi-charge-mode: wait for SM5714 charging status to leave Charging
+  before releasing sleep inhibitors at 90% (15 s cap), back off and dedupe
+  OperationInProgress inhibitor errors, respect charge_bypass, watch
+  charge-limit/charge-bypass files, and align do_suspend() with display_off.
+- gts9wifi-power-key: defer to active sleep inhibitors before touching
+  charge_hold/fast_charge and skip hold when charge_bypass=1 or cleared=nopps.
+- gts9wifi-camera-suspend-pre: replace /proc fd shell fork loop with python3
+  scandir scan to avoid ~19 s CPU stalls per suspend attempt.
+- Add gts9wifi-charge-resume system-sleep hook and gts9wifi-suspend-charge-guard
+  pre-suspend drop-in (05-) to fail lid-closed AC-wake suspends fast instead
+  of looping past HoldoffTimeoutSec.
+
 * Mon Dec 21 2026 Lymeeee <mr_xunyu@163.com> - 0.17.167-1
 - spenOsd: replace 1 Hz present polling with GUdev power_supply uevent
   listener and match power_supply status case-insensitively.

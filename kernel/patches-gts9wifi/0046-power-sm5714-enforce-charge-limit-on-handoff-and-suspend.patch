@@ -1,0 +1,121 @@
+From: Lymeeee <mr_xunyu@163.com>
+Subject: [PATCH] power: sm5714: enforce charge limit on handoff and suspend
+
+When SM5440 direct charging exits at 90%, sm5440_restore_switching() calls
+sm5714_battery_set_direct_charge(false) -> sm5714_configure_charging().
+Because sm5714_poll_work() only samples fuel-gauge capacity every 10 s,
+sm->limit_hold could still be false during that window, causing Q4 to close
+and re-enable 9 V/3 A switching charging right before deep suspend.
+sm5714_suspend() only cancelled poll_work without checking capacity, so the
+pack charged all the way to 100% while suspended.
+
+- Sample capacity live and call sm5714_update_limit_hold() in
+  sm5714_configure_charging() and sm5714_charge_control_changed().
+- Enforce charge limit / bypass in sm5714_suspend() before entering sleep.
+- Raise sm5714_battery_set_pd_contract() ceiling from 10700 to 10800 mV to
+  match SM5440_MAX_PPS_MV.
+- Suppress redundant power_supply_changed() uevents on steady-state PPS
+  voltage updates while direct charging is active.
+
+---
+diff --git a/drivers/power/supply/sm5714_battery.c b/drivers/power/supply/sm5714_battery.c
+index 53378b9..ba69ab6 100644
+--- a/drivers/power/supply/sm5714_battery.c
++++ b/drivers/power/supply/sm5714_battery.c
+@@ -202,6 +202,7 @@ static struct sm5714_battery *sm5714_primary;
+ static int sm5714_get_online_raw(struct sm5714_battery *sm);
+ static int sm5714_get_online(struct sm5714_battery *sm);
+ static int sm5714_get_temp(struct sm5714_battery *sm, int *val);
++static int sm5714_get_capacity(struct sm5714_battery *sm, int *val);
+ static void sm5714_psy_changed(struct sm5714_battery *sm,
+ 			       struct power_supply *psy);
+ static bool sm5714_update_limit_hold(struct sm5714_battery *sm, int capacity);
+@@ -436,6 +437,14 @@ static int sm5714_configure_charging(struct sm5714_battery *sm)
+ 		goto out_unlock;
+ 	}
+ 
++	if (READ_ONCE(sm->end_threshold) < 100) {
++		int capacity;
++
++		if (sm5714_get_capacity(sm, &capacity))
++			capacity = sm->last_capacity;
++		sm5714_update_limit_hold(sm, capacity);
++	}
++
+ 	if (sm5714_charge_paused(sm)) {
+ 		ret = sm5714_chg_update_bits(sm, SM5714_CHG_REG_CNTL1,
+ 					     SM5714_CHG_CNTL1_ENQ4FET, 0);
+@@ -603,16 +612,17 @@ out_unlock:
+ int sm5714_battery_set_pd_contract(unsigned int mv, unsigned int ma)
+ {
+ 	struct sm5714_battery *sm;
++	bool was_present, now_present, direct;
+ 	int ret = 0;
+ 
+ 	/*
+ 	 * The DT sink PDOs are 5 V and 9 V only, so a fixed contract can
+ 	 * never ask for more than 9 V/3 A.  Anything above that is a PPS
+-	 * operating point for the SM5440 pump, which needs up to 10.7 V at
++	 * operating point for the SM5440 pump, which needs up to 10.8 V at
+ 	 * 4.5 A for line-loss compensation and the 45 W profile.  Do not clamp
+ 	 * the PPS path to the switching charger's 9 V/3 A budget.
+ 	 */
+-	if ((mv && (mv < 5000 || mv > 10700)) || ma > 5000)
++	if ((mv && (mv < 5000 || mv > 10800)) || ma > 5000)
+ 		return -ERANGE;
+ 
+ 	mutex_lock(&sm5714_global_lock);
+@@ -622,14 +632,18 @@ int sm5714_battery_set_pd_contract(unsigned int mv, unsigned int ma)
+ 		goto out;
+ 	}
+ 
++	was_present = sm->typec_mv && sm->typec_ma;
++	now_present = mv && ma;
++	direct = READ_ONCE(sm->direct_charging);
+ 	WRITE_ONCE(sm->typec_mv, mv);
+ 	WRITE_ONCE(sm->typec_ma, ma);
+-	if (mv && ma && sm5714_get_online(sm) > 0 &&
+-	    !READ_ONCE(sm->direct_charging))
++	if (now_present && sm5714_get_online(sm) > 0 && !direct)
+ 		ret = sm5714_configure_charging(sm);
+ 
+-	sm5714_psy_changed(sm, sm->psy_usb);
+-	sm5714_psy_changed(sm, sm->psy_bat);
++	if (!(direct && was_present && now_present)) {
++		sm5714_psy_changed(sm, sm->psy_usb);
++		sm5714_psy_changed(sm, sm->psy_bat);
++	}
+ out:
+ 	mutex_unlock(&sm5714_global_lock);
+ 	return ret;
+@@ -1228,7 +1242,10 @@ static enum power_supply_property sm5714_bat_props[] = {
+ 
+ static void sm5714_charge_control_changed(struct sm5714_battery *sm)
+ {
+-	int capacity = sm->last_capacity;
++	int capacity;
++
++	if (sm5714_get_capacity(sm, &capacity))
++		capacity = sm->last_capacity;
+ 
+ 	sm5714_update_limit_hold(sm, capacity);
+ 	if (sm5714_get_online(sm) > 0)
+@@ -1447,6 +1464,18 @@ static int sm5714_suspend(struct device *dev)
+ 	struct sm5714_battery *sm = dev_get_drvdata(dev);
+ 
+ 	cancel_delayed_work_sync(&sm->poll_work);
++	if (sm5714_get_online(sm) > 0 &&
++	    (READ_ONCE(sm->end_threshold) < 100 || sm5714_charge_paused(sm))) {
++		int capacity;
++
++		if (READ_ONCE(sm->end_threshold) < 100) {
++			if (sm5714_get_capacity(sm, &capacity))
++				capacity = sm->last_capacity;
++			sm5714_update_limit_hold(sm, capacity);
++		}
++		if (sm5714_charge_paused(sm))
++			sm5714_configure_charging(sm);
++	}
+ 	return 0;
+ }
+ 

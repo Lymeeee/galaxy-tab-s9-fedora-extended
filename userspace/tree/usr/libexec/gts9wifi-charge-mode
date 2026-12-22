@@ -26,6 +26,8 @@ POWER_KEY_MARK = os.path.join(STATE_DIR, 'gts9wifi-power-key-wake')
 GSD_RESTORE = '/var/lib/gts9wifi/charge-mode-gsd'
 SWITCH = '/var/lib/gts9wifi/charge-hold'
 FULL_BYPASS_SWITCH = '/var/lib/gts9wifi/charge-full-bypass'
+LIMIT_SWITCH = '/var/lib/gts9wifi/charge-limit'
+BYPASS_SWITCH = '/var/lib/gts9wifi/charge-bypass'
 HOLD = '/sys/bus/i2c/devices/4-0063/charge_hold'
 HOLD_STATUS = '/sys/bus/i2c/devices/4-0063/charge_hold_status'
 FAST = '/sys/bus/i2c/devices/6-0049/fast_charge'
@@ -36,6 +38,8 @@ BAT = '/sys/class/power_supply/sm5714-battery'
 DPMS = '/sys/class/drm/card0-DSI-1/dpms'
 POLL_MS = 2000
 THRESHOLD = 90
+LIMIT_SETTLE_TIMEOUT_S = 15.0
+INHIBIT_BACKOFF_S = 2.0
 IDLE_MS = 5000
 POWER_KEY_GRACE_S = 5
 GSD_SCHEMA = 'org.gnome.settings-daemon.plugins.power'
@@ -127,6 +131,11 @@ class ChargeMode:
         self.profile_cookie = None
         self.wake_grace_until = 0.0
         self.nopps_ac = False
+        self.sleeping = False
+        self.inhibit_backoff_until = 0.0
+        self.inhibit_err_logged = False
+        self.guard_err_logged = False
+        self.limit_settle_since = None
         self.usbpd_irq = irq_for('7-0033')
 
         if os.path.exists(STATE_FILE):
@@ -154,6 +163,12 @@ class ChargeMode:
         self.full_bypass_mon = Gio.File.new_for_path(
             FULL_BYPASS_SWITCH).monitor_file(Gio.FileMonitorFlags.NONE, None)
         self.full_bypass_mon.connect('changed', lambda *a: self.kick())
+        self.limit_mon = Gio.File.new_for_path(LIMIT_SWITCH).monitor_file(
+            Gio.FileMonitorFlags.NONE, None)
+        self.limit_mon.connect('changed', lambda *a: self.kick())
+        self.bypass_mon = Gio.File.new_for_path(BYPASS_SWITCH).monitor_file(
+            Gio.FileMonitorFlags.NONE, None)
+        self.bypass_mon.connect('changed', lambda *a: self.kick())
         self.kick()
         _unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self.quit)
         _unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self.quit)
@@ -207,6 +222,8 @@ class ChargeMode:
     def acquire_inhibit(self):
         if self.inhibit_fd is not None:
             return
+        if self.sleeping or time.monotonic() < self.inhibit_backoff_until:
+            return
         try:
             res, fd_list = self.system.call_with_unix_fd_list_sync(
                 'org.freedesktop.login1', '/org/freedesktop/login1',
@@ -221,8 +238,13 @@ class ChargeMode:
                 Gio.DBusCallFlags.NONE, 1000, None, None)
             if fd_list is not None:
                 self.inhibit_fd = fd_list.get(res.unpack()[0])
+                self.inhibit_err_logged = False
         except GLib.Error as e:
-            log(f'cannot acquire sleep inhibitor: {e.message}')
+            if 'OperationInProgress' in e.message:
+                self.inhibit_backoff_until = time.monotonic() + INHIBIT_BACKOFF_S
+            if not self.inhibit_err_logged:
+                self.inhibit_err_logged = True
+                log(f'cannot acquire sleep inhibitor: {e.message}')
 
     def release_inhibit(self):
         fd = self.inhibit_fd
@@ -233,16 +255,34 @@ class ChargeMode:
             except OSError:
                 pass
 
+    def limit_settling(self, capacity):
+        if (read_int(USB + '/online') == 1 and not bypass_active() and
+                limit_on() and capacity is not None and capacity >= THRESHOLD):
+            if read_text(BAT + '/status', '') == 'Charging':
+                now = time.monotonic()
+                if self.limit_settle_since is None:
+                    self.limit_settle_since = now
+                if now - self.limit_settle_since < LIMIT_SETTLE_TIMEOUT_S:
+                    return True
+                return False
+        self.limit_settle_since = None
+        return False
+
     def guard_reason(self):
         if read_int(USB + '/online') != 1 or bypass_active():
+            self.limit_settle_since = None
             return None
         capacity = read_int(BAT + '/capacity')
         if capacity is None:
             return None
         if limit_on():
             if capacity < THRESHOLD:
+                self.limit_settle_since = None
                 return f'charge-limit cap={capacity}% < {THRESHOLD}%'
+            if self.limit_settling(capacity):
+                return f'charge-limit settling cap={capacity}% status=Charging'
             return None
+        self.limit_settle_since = None
         if full_bypass_on():
             status = read_text(BAT + '/status', '')
             if capacity < 100 and status != 'Full':
@@ -251,6 +291,8 @@ class ChargeMode:
 
     def acquire_guard_inhibit(self, reason):
         if self.guard_inhibit_fd is not None:
+            return
+        if self.sleeping or time.monotonic() < self.inhibit_backoff_until:
             return
         try:
             res, fd_list = self.system.call_with_unix_fd_list_sync(
@@ -267,9 +309,14 @@ class ChargeMode:
             if fd_list is not None:
                 self.guard_inhibit_fd = fd_list.get(res.unpack()[0])
                 self.guard_active = reason
+                self.guard_err_logged = False
                 log(f'sleep blocked while charging: {reason}')
         except GLib.Error as e:
-            log(f'cannot acquire charge-guard sleep inhibitor: {e.message}')
+            if 'OperationInProgress' in e.message:
+                self.inhibit_backoff_until = time.monotonic() + INHIBIT_BACKOFF_S
+            if not self.guard_err_logged:
+                self.guard_err_logged = True
+                log(f'cannot acquire charge-guard sleep inhibitor: {e.message}')
 
     def release_guard_inhibit(self):
         fd = self.guard_inhibit_fd
@@ -442,7 +489,7 @@ class ChargeMode:
         capacity = read_int(BAT + '/capacity')
         if not (switch_on() and read_int(USB + '/online') == 1 and
                 capacity is not None and capacity >= THRESHOLD and
-                self.locked()):
+                (self.locked() or self.display_off())):
             return False
         res = self.call(self.system, 'org.freedesktop.login1',
                         '/org/freedesktop/login1',
@@ -484,10 +531,21 @@ class ChargeMode:
                     write_text(HOLD, '0')
             return True
 
+        if bypass_active():
+            if self.engaged:
+                self.release('bypass active')
+            else:
+                self.release_inhibit()
+                if read_text(HOLD) == '1':
+                    write_text(HOLD, '0')
+            return True
+
         locked = self.locked()
         display_off = self.display_off()
 
         if capacity >= THRESHOLD:
+            if self.limit_settling(capacity):
+                return True
             if self.engaged:
                 self.release('threshold', suspend=locked or display_off)
             else:
@@ -594,14 +652,19 @@ class ChargeMode:
 
     def on_prepare_for_sleep(self, bus, sender, path, iface, signal, args):
         if args.unpack()[0]:
+            self.sleeping = True
             self.sleep_asleep = asleep()
             return
+        self.sleeping = False
+        self.inhibit_backoff_until = 0.0
+        self.inhibit_err_logged = False
+        self.guard_err_logged = False
         guard = self.guard_reason()
         if guard:
             self.acquire_guard_inhibit(guard)
         # On resume, grab the sleep/lid inhibitor synchronously before logind
         # can immediately re-suspend a closed-lid tablet woken by AC attach.
-        if switch_on():
+        if switch_on() and not bypass_active():
             cap = read_int(BAT + '/capacity')
             woke_by_pd = (self.usbpd_irq is not None and
                           self.wake_irq() == self.usbpd_irq)
@@ -610,8 +673,8 @@ class ChargeMode:
                 self.nopps_ac = False
                 self.wake_grace_until = time.monotonic() + 15.0
                 self.acquire_inhibit()
-                write_text(FAST, '1')
-                write_text(HOLD, '1')
+                if read_text(FAST) == '1':
+                    write_text(HOLD, '1')
                 log(f'resume charge-hold armed (woke_by_pd={woke_by_pd} '
                     f'online={online} cap={cap})')
         self.update_poll()
