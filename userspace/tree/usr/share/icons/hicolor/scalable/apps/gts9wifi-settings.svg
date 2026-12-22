@@ -1,13 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
-  <!-- Option C v4: v2 design, zero shadows, equal-width switch & slider (x=20..72) -->
+  <!-- Option C v6: v4 design with solid dark 3D bottom lip (#241f31, no gradient), equal-width controls, S Pen -->
   <defs>
-    <linearGradient id="chassis-edge" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#241f31"/>
-      <stop offset="0.1" stop-color="#5e5c64"/>
-      <stop offset="0.5" stop-color="#3d3846"/>
-      <stop offset="0.9" stop-color="#5e5c64"/>
-      <stop offset="1" stop-color="#241f31"/>
-    </linearGradient>
     <linearGradient id="chassis-face" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0" stop-color="#4a4656"/>
       <stop offset="1" stop-color="#33303d"/>
@@ -38,8 +31,8 @@
     </clipPath>
   </defs>
 
-  <!-- 3D extruded metallic bottom chassis (no ambient contact shadow) -->
-  <rect x="6" y="25" width="104" height="82" rx="11.5" fill="url(#chassis-edge)"/>
+  <!-- Clean solid dark 3D bottom lip (no metallic gradient) -->
+  <rect x="6" y="24" width="104" height="82" rx="11.5" fill="#241f31"/>
 
   <!-- Top chassis face -->
   <rect x="6" y="19" width="104" height="82" rx="11.5" fill="url(#chassis-face)"/>
