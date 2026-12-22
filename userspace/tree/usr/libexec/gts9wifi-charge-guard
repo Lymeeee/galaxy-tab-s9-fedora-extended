@@ -1,47 +1,53 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
 #
-# Keep the pack off the charger once it is full: enable the charger's
-# charge_bypass switch at 100 %, release it at 95 %.  The policy is the
-# "Bypass when full" switch in Tab9 Settings; the latch remembers that this
-# boot already bypassed, so a manual "Charging bypass -> off" at 100 % is not
-# immediately undone.  Run from gts9wifi-charge-guard.timer as root.
+# Full-charge bypass guard: always enabled whenever charge_control_end_threshold
+# is >= 100 (battery protection set to "off").  Engages charge_bypass at 100 %
+# (or Full && >= 95 %) and releases it at <= 95 %.  When a lower protection tier
+# (90/80/60) is active, the kernel's charge limit handles stopping and bypassing,
+# so any leftover full-charge latch/bypass is cleared here.
 set -u
 
-state=/var/lib/gts9wifi/charge-full-bypass
 latch=/var/lib/gts9wifi/charge-full-bypass.latched
 bat=/sys/class/power_supply/sm5714-battery
 usb=/sys/class/power_supply/sm5714-usb
+end_thr_path="$bat/charge_control_end_threshold"
 bypass=/sys/bus/i2c/devices/6-0049/charge_bypass
 boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || boot_id=unknown
-
-policy=$(cat "$state" 2>/dev/null) || policy=1
-case "$policy" in
-0|1) ;;
-*) policy=1 ;;
-esac
 
 set_bypass() {
 	printf '%s\n' "$1" >"$bypass" 2>/dev/null
 }
-
-if [ "$policy" != 1 ]; then
-	if [ -e "$latch" ]; then
-		set_bypass 0 && rm -f "$latch"
-	fi
-	exit 0
-fi
 
 # A latch from an earlier boot is stale: the charger reset its registers.
 if [ -e "$latch" ] && [ "$(cat "$latch" 2>/dev/null)" != "$boot_id" ]; then
 	rm -f "$latch"
 fi
 
+end_thr=$(cat "$end_thr_path" 2>/dev/null) || end_thr=100
+case "$end_thr" in
+''|*[!0-9]*) end_thr=100 ;;
+esac
+
+if [ "$end_thr" -lt 100 ]; then
+	if [ -e "$latch" ] || [ "$(cat "$bypass" 2>/dev/null)" = "1" ]; then
+		set_bypass 0
+		rm -f "$latch"
+	fi
+	exit 0
+fi
+
 online=$(cat "$usb/online" 2>/dev/null) || exit 0
 capacity=$(cat "$bat/capacity" 2>/dev/null) || exit 0
 status=$(cat "$bat/status" 2>/dev/null) || status=
-case "$online" in 1) ;; *) exit 0 ;; esac
 case "$capacity" in ''|*[!0-9]*) exit 0 ;; esac
+
+if [ "$online" != "1" ]; then
+	if [ -e "$latch" ] && [ "$capacity" -le 95 ]; then
+		set_bypass 0 && rm -f "$latch"
+	fi
+	exit 0
+fi
 
 is_full=0
 if [ "$capacity" -ge 100 ]; then
@@ -51,7 +57,11 @@ elif [ "$status" = "Full" ] && [ "$capacity" -ge 95 ]; then
 fi
 
 if [ "$is_full" = 1 ] && [ ! -e "$latch" ]; then
-	set_bypass 1 && printf '%s\n' "$boot_id" >"$latch" 2>/dev/null
+	if set_bypass 1; then
+		printf '%s\n' "$boot_id" >"$latch" 2>/dev/null
+		chgrp video "$latch" 2>/dev/null || true
+		chmod 0664 "$latch" 2>/dev/null || true
+	fi
 elif [ "$capacity" -le 95 ] && [ -e "$latch" ]; then
 	set_bypass 0 && rm -f "$latch"
 fi

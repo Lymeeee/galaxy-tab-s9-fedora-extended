@@ -7,8 +7,8 @@
 # nothing at all in the app:
 #
 #   list           name, group, label, description and live value, tab separated
-#   get NAME       live value, 0 or 1
-#   set NAME 0|1   write the control now and remember it for the next boot
+#   get NAME       live value (0|1 for switches; off|90|80|60 for charge-limit)
+#   set NAME VAL   write the control now and remember it for the next boot
 #   apply          write every saved value; this is the boot unit's job
 #
 # Nothing here needs privileges: the udev rule opens the charger attributes to
@@ -21,27 +21,26 @@
 set -u
 
 state_dir=/var/lib/gts9wifi
+bat_dir=/sys/class/power_supply/sm5714-battery
+end_thr_path="$bat_dir/charge_control_end_threshold"
+start_thr_path="$bat_dir/charge_control_start_threshold"
+bypass_path=/sys/bus/i2c/devices/6-0049/charge_bypass
+full_bypass_latch="$state_dir/charge-full-bypass.latched"
 
-# name|group|label|description|default|sysfs path or state:NAME
+# name|group|label|description|default|sysfs path or state:NAME or mode:NAME
 CONTROLS='
 fast-charge|电源|快速充电|从充电器抽取更高功率以加快充电，建议使用 5A USB-C 线。|1|/sys/bus/i2c/devices/6-0049/fast_charge
-charge-limit|电源|充电上限 90%|保护电池：充到 90% 停止，低于 85% 恢复充电。|0|/sys/bus/i2c/devices/6-0049/charge_limit
-charge-bypass|电源|充电旁路|接充电器时直接用数据线供电、不使用电池（适合长时间游戏或视频）。|0|/sys/bus/i2c/devices/6-0049/charge_bypass
-charge-full-bypass|电源|充满后旁路|电池达到 100% 后停止充电，改用充电器供电；低于 95% 恢复充电。|1|state:charge-full-bypass
-charge-hold|电源|息屏直充|充电时保持PPS直充并熄灭屏幕，达到90%后进入深度休眠。|1|state:charge-hold
+charge-limit|电源|电池保护|到达上限后断充进入旁路供电；关闭时充满 100% 后自动进入旁路（低于 95% 恢复）。|off|mode:charge-limit
+charge-hold|电源|息屏直充|充电时保持PPS直充并熄灭屏幕，达到充电上限（或 90%）后退出直充并进入深度休眠。|1|state:charge-hold
 '
 
 usage() {
-	echo "usage: gts9wifi-device-control list|apply|get NAME|set NAME 0|1" >&2
+	echo "usage: gts9wifi-device-control list|apply|get NAME|set NAME VALUE" >&2
 	exit 2
 }
 
 ensure_state_dir() {
 	mkdir -p "$state_dir" 2>/dev/null || true
-	# Applied unconditionally so a directory created earlier by the session
-	# user, or by an older version of this helper, is still brought to
-	# root:video 0775.  Only root can do that; when the session user created
-	# it instead it is already theirs, so a failure here is expected.
 	chown root:video "$state_dir" 2>/dev/null || true
 	chmod 0775 "$state_dir" 2>/dev/null || true
 }
@@ -70,9 +69,71 @@ saved_value() { # saved_value <name> <default>
 	esac
 }
 
-is_state() { # is_state <path>
+normalize_limit() { # normalize_limit <raw>
+	case "${1:-}" in
+	off|0|100) printf 'off\n' ;;
+	90|1) printf '90\n' ;;
+	80) printf '80\n' ;;
+	60) printf '60\n' ;;
+	*) return 1 ;;
+	esac
+}
+
+saved_limit() { # saved_limit <default>
+	raw=$(cat "$state_dir/charge-limit" 2>/dev/null) || raw=""
+	normalize_limit "$raw" || printf '%s\n' "$1"
+}
+
+live_limit() { # live_limit <default>
+	raw=$(cat "$end_thr_path" 2>/dev/null) || raw=""
+	case "$raw" in
+	''|*[!0-9]*)
+		saved_limit "$1"
+		return 0
+		;;
+	esac
+	if [ "$raw" -ge 100 ]; then
+		printf 'off\n'
+	elif [ "$raw" -le 65 ]; then
+		printf '60\n'
+	elif [ "$raw" -le 85 ]; then
+		printf '80\n'
+	else
+		printf '90\n'
+	fi
+}
+
+write_limit() { # write_limit <off|90|80|60>
+	case "$1" in
+	off) end=100; start=85 ;;
+	90)  end=90;  start=85 ;;
+	80)  end=80;  start=75 ;;
+	60)  end=60;  start=55 ;;
+	*) return 1 ;;
+	esac
+	# Write end threshold first so the kernel's start>=end clamp never
+	# clobbers the requested start threshold.
+	printf '%s\n' "$end" >"$end_thr_path" 2>/dev/null || return 1
+	printf '%s\n' "$start" >"$start_thr_path" 2>/dev/null || return 1
+	if [ "$1" != "off" ]; then
+		if [ -w "$bypass_path" ] && [ "$(cat "$bypass_path" 2>/dev/null)" = "1" ]; then
+			printf '0\n' >"$bypass_path" 2>/dev/null || true
+		fi
+		rm -f "$full_bypass_latch" 2>/dev/null || true
+	fi
+	return 0
+}
+
+is_state() {
 	case "$1" in
 	state:*) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+is_mode() {
+	case "$1" in
+	mode:*) return 0 ;;
 	*) return 1 ;;
 	esac
 }
@@ -96,7 +157,9 @@ while IFS='|' read -r name group label description default path; do
 
 	case "$command" in
 	list)
-		if is_state "$path"; then
+		if is_mode "$path"; then
+			value=$(live_limit "$default")
+		elif is_state "$path"; then
 			value=$(saved_value "$name" "$default")
 		else
 			value=$(live_value "$path" "$default")
@@ -105,13 +168,29 @@ while IFS='|' read -r name group label description default path; do
 			"$name" "$group" "$label" "$description" "$value"
 		;;
 	get)
-		if is_state "$path"; then
+		if is_mode "$path"; then
+			live_limit "$default"
+		elif is_state "$path"; then
 			saved_value "$name" "$default"
 		else
 			live_value "$path" "$default"
 		fi
 		;;
 	set)
+		if is_mode "$path"; then
+			norm=$(normalize_limit "$value_arg") || {
+				echo "gts9wifi-device-control: charge-limit must be off, 90, 80 or 60" >&2
+				exit 2
+			}
+			if ! write_limit "$norm"; then
+				echo "gts9wifi-device-control: cannot write charge control thresholds" >&2
+				exit 1
+			fi
+			ensure_state_dir
+			printf '%s\n' "$norm" >"$state_dir/$name" 2>/dev/null || true
+			chmod 0664 "$state_dir/$name" 2>/dev/null || true
+			continue
+		fi
 		case "$value_arg" in
 		0|1) ;;
 		*)
@@ -137,18 +216,28 @@ while IFS='|' read -r name group label description default path; do
 		chmod 0664 "$state_dir/$name" 2>/dev/null || true
 		;;
 	apply)
-		# State-only controls have no device to wait for.
+		if is_mode "$path"; then
+			tries=0
+			while [ ! -e "$end_thr_path" ] && [ "$tries" -lt 20 ]; do
+				sleep 1
+				tries=$((tries + 1))
+			done
+			ensure_state_file "$name" "$default"
+			norm=$(saved_limit "$default")
+			if ! write_limit "$norm"; then
+				echo "gts9wifi-device-control: cannot write charge control thresholds" >&2
+			fi
+			continue
+		fi
 		if is_state "$path"; then
 			ensure_state_file "$name" "$default"
 			continue
 		fi
-		# The device the control lives on may still be probing at boot, so
-		# give it a bounded moment to appear before giving up on it.
 		tries=0
 		while [ ! -e "$path" ] && [ "$tries" -lt 20 ]; do
 			sleep 1
 			tries=$((tries + 1))
-			done
+		done
 		ensure_state_file "$name" "$default"
 		value=$(saved_value "$name" "$default")
 		if ! printf '%s\n' "$value" >"$path" 2>/dev/null; then
@@ -160,7 +249,7 @@ done <<EOF
 $CONTROLS
 EOF
 
-if [ "$matched" = 0 ] && [ -n "$name_arg" ]; then
-	echo "gts9wifi-device-control: unknown control '$name_arg'" >&2
+if [ -n "$name_arg" ] && [ "$matched" -eq 0 ]; then
+	echo "gts9wifi-device-control: unknown control: $name_arg" >&2
 	exit 2
 fi

@@ -13,6 +13,13 @@ read_val() {
 	cat "$1" 2>/dev/null
 }
 
+is_uint() {
+	case "${1:-}" in
+		''|*[!0-9]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
 bypass=$(read_val /sys/bus/i2c/devices/6-0049/charge_bypass || echo 0)
 [ "$bypass" = "1" ] && exit 0
 
@@ -33,11 +40,23 @@ fi
 hold_switch=$(read_val /var/lib/gts9wifi/charge-hold || echo 1)
 [ "$hold_switch" = "0" ] && exit 0
 
+end_thr=$(read_val /sys/class/power_supply/sm5714-battery/charge_control_end_threshold || true)
+if ! is_uint "$end_thr"; then
+	limit=$(read_val /sys/bus/i2c/devices/6-0049/charge_limit || echo 0)
+	if [ "$limit" = "1" ]; then
+		end_thr=90
+	else
+		end_thr=100
+	fi
+fi
+pps_thr=90
+[ "$end_thr" -lt 90 ] && pps_thr=$end_thr
+
 cap=$(read_val /sys/class/power_supply/sm5714-battery/capacity || true)
 case "$cap" in
 	'') ;;
 	*[!0-9]*) exit 0 ;;
-	*) [ "$cap" -lt 90 ] || exit 0 ;;
+	*) [ "$cap" -lt "$pps_thr" ] || exit 0 ;;
 esac
 
 hold_path=/sys/bus/i2c/devices/4-0063/charge_hold
