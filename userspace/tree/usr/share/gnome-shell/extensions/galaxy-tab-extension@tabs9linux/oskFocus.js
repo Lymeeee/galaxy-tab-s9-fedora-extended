@@ -54,6 +54,8 @@ export class OskFocus {
         const keyboard = Main.keyboard;
         if (typeof keyboard?._lastDeviceIsTouchscreen === 'function')
             return keyboard._lastDeviceIsTouchscreen();
-        return Clutter.get_default_backend().get_default_seat().touch_mode;
+        const backend = global.stage?.context?.get_backend?.() ??
+            Clutter.get_default_backend?.();
+        return Boolean(backend?.get_default_seat?.().touch_mode);
     }
 }
