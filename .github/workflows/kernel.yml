@@ -88,7 +88,8 @@ jobs:
                   openssl openssl-devel elfutils-libelf-devel python3 tar xz \
                   zstd rpm-build ccache dtc findutils dwarves dracut \
                   cpio lz4 iproute plymouth plymouth-plugin-script \
-                  wireless-regdb pkgconf-pkg-config >/dev/null
+                  wireless-regdb pkgconf-pkg-config \
+                  rust rust-src bindgen-cli clang-libs >/dev/null
 
               # --- kernel ---
               mkdir -p /tmp/kcache
@@ -98,6 +99,7 @@ jobs:
               fi
               tar xf /tmp/kcache/linux-7.4.tar.xz
               cd linux-7.4
+              make ARCH=arm64 LLVM=1 rustavailable
               bash /work/kernel/prepare.sh .
               echo "-gts9wifi" > localversion-gts9wifi
               cd ..
