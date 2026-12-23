@@ -435,7 +435,7 @@ fi
   and f45-testing release isolation.
 - Add fontconfig 65-gts9wifi-cjk-fallback.conf to keep English on Adwaita Sans
   and use static IBM Plex Sans SC as the Chinese fallback on Fedora 45, promoting
-  its Text (450) weight to Regular so strokes better match Adwaita Sans.
+  its Medium (500) weight to Regular so strokes better match Adwaita Sans.
 
 * Tue Dec 22 2026 Lymeeee <mr_xunyu@163.com> - 0.18.3-1
 - Fix zbus 5 MessageStream backpressure self-deadlock in gts9d-session by
