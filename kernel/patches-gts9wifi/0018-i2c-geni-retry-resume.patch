@@ -8,7 +8,7 @@ instead of failing the transfer immediately.
 
 --- a/drivers/i2c/busses/i2c-qcom-geni.c
 +++ b/drivers/i2c/busses/i2c-qcom-geni.c
-@@ -3,6 +3,7 @@
+@@ -6,6 +6,7 @@
  
  #include <linux/acpi.h>
  #include <linux/clk.h>
@@ -16,20 +16,19 @@ instead of failing the transfer immediately.
  #include <linux/dmaengine.h>
  #include <linux/dma-mapping.h>
  #include <linux/dma/qcom-gpi-dma.h>
-@@ -994,13 +995,27 @@ static int geni_i2c_xfer(struct i2c_adapter *adap,
+@@ -1025,12 +1026,26 @@ static int geni_i2c_xfer(struct i2c_adapter *adap,
  {
  	struct geni_i2c_dev *gi2c = i2c_get_adapdata(adap);
  	int ret;
 +	int retry;
  
--	ret = pm_runtime_get_sync(gi2c->se.dev);
+-	ret = pm_runtime_resume_and_get(gi2c->se.dev);
 -	if (ret < 0) {
 -		dev_err(gi2c->se.dev, "error turning SE resources:%d\n", ret);
 +	for (retry = 0; retry < 3; retry++) {
-+		ret = pm_runtime_get_sync(gi2c->se.dev);
++		ret = pm_runtime_resume_and_get(gi2c->se.dev);
 +		if (ret >= 0)
 +			break;
- 		pm_runtime_put_noidle(gi2c->se.dev);
  		/* Set device in suspended since resume failed */
  		pm_runtime_set_suspended(gi2c->se.dev);
 +		/*
