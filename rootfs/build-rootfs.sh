@@ -116,13 +116,10 @@ if [ "$desktop" = "gnome" ]; then
     # resolves "Adwaita Mono" to proportional Noto Sans and every terminal
     # renders letterspaced (verified on hardware, 2026-09-05).
     # Install adw-gtk3-theme so legacy GTK3 apps (e.g. LibreOffice) match
-    # libadwaita styling out of the box, and static Source Han Sans CN for
-    # Chinese fallback (keeps Latin on Adwaita Sans via
-    # 65-gts9wifi-cjk-fallback.conf and avoids Pango 1.58 / GTK 4.24
-    # NotoSansCJK-VF stretch regressions on Fedora 45).
+    # libadwaita styling out of the box.  Chinese fallback is configured in
+    # 65-gts9wifi-cjk-fallback.conf (Microsoft YaHei -> Noto Sans CJK SC).
     dnf -y --installroot="$rootfs" --use-host-config --setopt=tsflags=nodocs \
-        install adwaita-mono-fonts adwaita-sans-fonts adw-gtk3-theme \
-        adobe-source-han-sans-cn-fonts
+        install adwaita-mono-fonts adwaita-sans-fonts adw-gtk3-theme
     # The camera stack: the Workstation group installs no libcamera userspace
     # at all — Snapshot reaches cameras through PipeWire's libcamera monitor,
     # so without these the app reports "connect a camera" while the kernel

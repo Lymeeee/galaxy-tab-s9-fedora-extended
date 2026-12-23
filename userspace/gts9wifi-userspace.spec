@@ -431,8 +431,7 @@ fi
   GNOME Shell 51 extension support, RPM 6.1 --nosignature in gts9wifi-update,
   and f45-testing release isolation.
 - Add fontconfig 65-gts9wifi-cjk-fallback.conf to keep English on Adwaita Sans
-  and use static Source Han Sans CN (adobe-source-han-sans-cn-fonts) as the
-  Chinese fallback on Fedora 45.
+  and fall back to Microsoft YaHei then Noto Sans CJK SC for Chinese.
 
 * Tue Dec 22 2026 Lymeeee <mr_xunyu@163.com> - 0.18.3-1
 - Fix zbus 5 MessageStream backpressure self-deadlock in gts9d-session by
