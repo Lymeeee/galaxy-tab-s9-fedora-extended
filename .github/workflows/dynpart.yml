@@ -47,6 +47,13 @@ jobs:
               cp ~/rpmbuild/RPMS/aarch64/*.rpm /work/out-dynpart/
             '
 
+      - name: Upload dynpart RPM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gts9wifi-dynpart-rpms
+          path: out-dynpart/*.rpm
+          retention-days: 7
+
       - name: Publish and keep only the newest dynpart RPM
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
@@ -71,3 +78,12 @@ jobs:
             | grep -E '^gts9wifi-dynpart-.*\.aarch64\.rpm$' \
             | grep -vxF "$new" \
             | while read -r old; do gh release delete-asset "$REL" "$old" --yes; done || true
+
+  publish-repo:
+    needs: build-dynpart
+    uses: ./.github/workflows/publish-rpm.yml
+    with:
+      artifact_name: gts9wifi-dynpart-rpms
+      channel: f45
+      arch: aarch64
+      keep_versions: 2

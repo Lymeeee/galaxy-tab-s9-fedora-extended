@@ -40,6 +40,18 @@ jobs:
             quay.io/fedora/fedora:45 \
             bash /work/fingerprint/build-libfprint-rpm.sh
 
+      - name: Upload libfprint RPM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gts9wifi-libfprint-rpms
+          path: |
+            out-fingerprint/*.rpm
+            !out-fingerprint/*-debuginfo-*.rpm
+            !out-fingerprint/*-debugsource-*.rpm
+            !out-fingerprint/*-devel-*.rpm
+            !out-fingerprint/*-tests-*.rpm
+          retention-days: 7
+
       - name: Publish to the named release
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
@@ -56,3 +68,12 @@ jobs:
           gh release view "$REL" --json assets --jq '.assets[].name' \
             | grep -E '(debuginfo|debugsource|-devel-|-tests-)' \
             | while read -r old; do gh release delete-asset "$REL" "$old" --yes; done || true
+
+  publish-repo:
+    needs: build-libfprint
+    uses: ./.github/workflows/publish-rpm.yml
+    with:
+      artifact_name: gts9wifi-libfprint-rpms
+      channel: f45
+      arch: aarch64
+      keep_versions: 2
