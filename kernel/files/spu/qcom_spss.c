@@ -17,6 +17,7 @@
 #include <linux/of_platform.h>
 #include <linux/io.h>
 #include <linux/platform_device.h>
+#include <linux/firmware/qcom/qcom_pas.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/regulator/consumer.h>
 #include <linux/remoteproc.h>
@@ -341,7 +342,7 @@ static int spss_stop(struct rproc *rproc)
 	struct qcom_spss *spss = (struct qcom_spss *)rproc->priv;
 	int ret;
 
-	ret = qcom_scm_pas_shutdown(spss->pas_id);
+	ret = qcom_pas_shutdown(spss->pas_id);
 	if (ret)
 		dev_err(spss->dev, "remoteproc %s failed to shut down: %d\n",
 			rproc->name, ret);
@@ -444,7 +445,7 @@ static int spss_start(struct rproc *rproc)
 		}
 	}
 
-	ret = qcom_scm_pas_auth_and_reset(spss->pas_id);
+	ret = qcom_pas_auth_and_reset(spss->pas_id);
 	if (ret) {
 		dev_err(spss->dev, "auth and reset failed for remoteproc %s: %d\n",
 			rproc->name, ret);
