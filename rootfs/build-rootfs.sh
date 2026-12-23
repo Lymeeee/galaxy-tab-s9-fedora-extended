@@ -119,6 +119,26 @@ if [ "$desktop" = "gnome" ]; then
     # libadwaita styling out of the box.
     dnf -y --installroot="$rootfs" --use-host-config --setopt=tsflags=nodocs \
         install adwaita-mono-fonts adwaita-sans-fonts adw-gtk3-theme
+    # Install static IBM Plex Sans SC for Chinese fallback (keeps Latin on
+    # Adwaita Sans via 65-gts9wifi-cjk-fallback.conf and avoids Pango 1.58 /
+    # GTK 4.24 NotoSansCJK-VF stretch regressions on Fedora 45).
+    plexdir="$(mktemp -d)"
+    if curl -fsSL --max-time 120 \
+        "https://github.com/IBM/plex/releases/download/%40ibm/plex-sans-sc%401.1.0/ibm-plex-sans-sc.zip" \
+        -o "$plexdir/ibm-plex-sans-sc.zip"; then
+        python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
+            "$plexdir/ibm-plex-sans-sc.zip" "$plexdir/unpacked"
+        install -d "$rootfs/usr/share/fonts/ibm-plex-sans-sc"
+        find "$plexdir/unpacked" -type f -name '*.otf' -path '*/hinted/*' \
+            -exec install -m 0644 {} "$rootfs/usr/share/fonts/ibm-plex-sans-sc/" \;
+        if [ -z "$(ls -A "$rootfs/usr/share/fonts/ibm-plex-sans-sc" 2>/dev/null)" ]; then
+            find "$plexdir/unpacked" -type f \( -name '*.otf' -o -name '*.ttf' \) \
+                -exec install -m 0644 {} "$rootfs/usr/share/fonts/ibm-plex-sans-sc/" \;
+        fi
+    else
+        echo "    warning: failed to download IBM Plex Sans SC; Chinese will fall back to Noto Sans CJK SC" >&2
+    fi
+    rm -rf "$plexdir"
     # The camera stack: the Workstation group installs no libcamera userspace
     # at all — Snapshot reaches cameras through PipeWire's libcamera monitor,
     # so without these the app reports "connect a camera" while the kernel

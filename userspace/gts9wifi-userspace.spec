@@ -292,6 +292,7 @@ fi
 %config %{_sysconfdir}/dconf/profile/gdm
 %config %{_sysconfdir}/dconf/db/gdm.d/99-galaxy-tab-extension
 %config %{_sysconfdir}/dconf/db/gdm.d/locks/99-galaxy-tab-extension
+%config %{_sysconfdir}/fonts/conf.d/65-gts9wifi-cjk-fallback.conf
 %{_datadir}/glib-2.0/schemas/org.gnome.shell.extensions.gts9wifi.gschema.xml
 %{_datadir}/glib-2.0/schemas/99-gts9wifi.gschema.override
 %dir %{_datadir}/gts9wifi
@@ -429,6 +430,8 @@ fi
 - Rebase Fedora 45 / GNOME 51 userspace migration onto main (0.18.3): keep
   GNOME Shell 51 extension support, RPM 6.1 --nosignature in gts9wifi-update,
   and f45-testing release isolation.
+- Add fontconfig 65-gts9wifi-cjk-fallback.conf to keep English on Adwaita Sans
+  and use static IBM Plex Sans SC as the Chinese fallback on Fedora 45.
 
 * Tue Dec 22 2026 Lymeeee <mr_xunyu@163.com> - 0.18.3-1
 - Fix zbus 5 MessageStream backpressure self-deadlock in gts9d-session by
