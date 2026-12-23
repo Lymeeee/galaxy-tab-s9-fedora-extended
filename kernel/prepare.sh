@@ -213,6 +213,7 @@ grep -q 'QCOM_SPSS$' drivers/remoteproc/Kconfig || sed -i '/^endmenu$/i \
 config QCOM_SPSS\
 \ttristate "Qualcomm Secure Processor Subsystem (SPSS) remoteproc"\
 \tdepends on ARCH_QCOM && REMOTEPROC && QCOM_SCM\
+\tselect QCOM_PAS\
 ' drivers/remoteproc/Kconfig
 grep -q 'qcom_spss.o' drivers/remoteproc/Makefile || \
     printf 'obj-$(CONFIG_QCOM_SPSS)\t+= qcom_spss.o\n' >> drivers/remoteproc/Makefile
