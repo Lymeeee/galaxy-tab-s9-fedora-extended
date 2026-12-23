@@ -40,6 +40,13 @@ jobs:
             quay.io/fedora/fedora:45 \
             bash /work/librepods/build-librepods-rpm.sh
 
+      - name: Upload librepods RPM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gts9wifi-librepods-rpms
+          path: out-librepods/*.rpm
+          retention-days: 7
+
       - name: Publish to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
@@ -56,3 +63,12 @@ jobs:
             | while read -r old; do gh release delete-asset "$REL" "$old" --yes; done || true
           gh release upload "$REL" --clobber \
             out-librepods/*.rpm out-librepods/SHA256SUMS out-librepods/BUILD-METADATA.txt
+
+  publish-repo:
+    needs: build-librepods
+    uses: ./.github/workflows/publish-rpm.yml
+    with:
+      artifact_name: gts9wifi-librepods-rpms
+      channel: f45
+      arch: aarch64
+      keep_versions: 2

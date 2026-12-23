@@ -33,6 +33,16 @@ jobs:
             quay.io/fedora/fedora:45 \
             bash /work/mutter/build-mutter.sh
 
+      - name: Upload mutter RPM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gts9wifi-mutter-rpms
+          path: |
+            out-mutter/*.rpm
+            !out-mutter/*-debuginfo-*.rpm
+            !out-mutter/*-debugsource-*.rpm
+          retention-days: 7
+
       - name: Publish to release
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
@@ -58,3 +68,12 @@ jobs:
             [ -f "out-mutter/$name" ] && continue
             gh release delete-asset "$REL" "$name" --yes || true
           done
+
+  publish-repo:
+    needs: build-mutter
+    uses: ./.github/workflows/publish-rpm.yml
+    with:
+      artifact_name: gts9wifi-mutter-rpms
+      channel: f45
+      arch: aarch64
+      keep_versions: 2

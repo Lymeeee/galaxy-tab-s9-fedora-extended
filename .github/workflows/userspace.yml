@@ -96,6 +96,13 @@ jobs:
               cp ~/rpmbuild/RPMS/aarch64/*.rpm /work/out-userspace/
             '
 
+      - name: Upload userspace RPM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gts9wifi-userspace-rpms
+          path: out-userspace/*.rpm
+          retention-days: 7
+
       - name: Publish and keep only the newest userspace RPM
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
@@ -120,3 +127,12 @@ jobs:
             | grep -E '^gts9wifi-userspace-.*\.(aarch64|noarch)\.rpm$' \
             | grep -vxF "$new" \
             | while read -r old; do gh release delete-asset "$REL" "$old" --yes; done || true
+
+  publish-repo:
+    needs: build-userspace
+    uses: ./.github/workflows/publish-rpm.yml
+    with:
+      artifact_name: gts9wifi-userspace-rpms
+      channel: f45
+      arch: aarch64
+      keep_versions: 2
