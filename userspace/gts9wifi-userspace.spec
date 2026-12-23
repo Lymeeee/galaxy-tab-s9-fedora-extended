@@ -247,9 +247,6 @@ if command -v rpm >/dev/null 2>&1 && command -v setcap >/dev/null 2>&1; then
         setcap "$cap_value" "$cap_path" >/dev/null 2>&1 || :
     done
 fi
-if command -v fc-cache >/dev/null 2>&1 && [ -d /usr/share/fonts/ibm-plex-sans-sc ]; then
-    fc-cache -f /usr/share/fonts/ibm-plex-sans-sc >/dev/null 2>&1 || :
-fi
 
 %postun
 if [ "$1" = 0 ] && command -v semodule >/dev/null 2>&1; then
@@ -434,8 +431,8 @@ fi
   GNOME Shell 51 extension support, RPM 6.1 --nosignature in gts9wifi-update,
   and f45-testing release isolation.
 - Add fontconfig 65-gts9wifi-cjk-fallback.conf to keep English on Adwaita Sans
-  and use static IBM Plex Sans SC as the Chinese fallback on Fedora 45, promoting
-  its Medium (500) weight to Regular so strokes better match Adwaita Sans.
+  and use static Source Han Sans CN (adobe-source-han-sans-cn-fonts) as the
+  Chinese fallback on Fedora 45.
 
 * Tue Dec 22 2026 Lymeeee <mr_xunyu@163.com> - 0.18.3-1
 - Fix zbus 5 MessageStream backpressure self-deadlock in gts9d-session by
