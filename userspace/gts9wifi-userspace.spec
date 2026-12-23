@@ -425,6 +425,11 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Wed Dec 23 2026 Lymeeee <mr_xunyu@163.com> - 0.18.3-1
+- Rebase Fedora 45 / GNOME 51 userspace migration onto main (0.18.3): keep
+  GNOME Shell 51 extension support, RPM 6.1 --nosignature in gts9wifi-update,
+  and f45-testing release isolation.
+
 * Tue Dec 22 2026 Lymeeee <mr_xunyu@163.com> - 0.18.3-1
 - Fix zbus 5 MessageStream backpressure self-deadlock in gts9d-session by
   replacing ephemeral Proxy::new calls with direct call_method timeouts and
