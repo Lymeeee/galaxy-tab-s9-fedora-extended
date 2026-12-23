@@ -11,7 +11,10 @@ VARS=/etc/dnf/vars/releasever
 STATE=/var/lib/gts9wifi/protect
 BEGIN='# BEGIN gts9wifi-protect'
 END='# END gts9wifi-protect'
-EXCLUDES='kernel*,linux-firmware*,atheros-firmware,qcom-firmware,gts9wifi-*,libfprint,qcom-va-driver,iio-sensor-proxy,hexagonrpcd*,libssc*,pd-mapper,fedora-release*,fedora-repos*'
+# Packages hosted in the gts9wifi DNF repo (gts9wifi-*, libfprint,
+# libcamera, mutter, qcom-va-driver, librepods) are protected natively via
+# priority=10 in /etc/yum.repos.d/gts9wifi.repo and no longer excluded here.
+EXCLUDES='kernel*,linux-firmware*,atheros-firmware,qcom-firmware,iio-sensor-proxy,hexagonrpcd*,libssc*,pd-mapper,fedora-release*,fedora-repos*'
 
 enabled() {
     grep -q "^$BEGIN$" "$CONF" 2>/dev/null && [ -f "$VARS" ]

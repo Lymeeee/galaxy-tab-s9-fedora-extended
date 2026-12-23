@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.3
+Version:        0.18.4
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -132,6 +132,13 @@ udevadm trigger --subsystem-match=block >/dev/null 2>&1 || :
 udevadm trigger --subsystem-match=power_supply >/dev/null 2>&1 || :
 # 0.17.2: double-tap-to-wake was removed from the kernel driver.
 rm -f /usr/lib/udev/rules.d/71-gts9wifi-touchscreen-perms.rules
+# 0.18.4: gts9wifi.repo (priority=10) handles port package precedence
+# natively in DNF5; drop stale per-component versionlock files and refresh
+# gts9wifi-protect excludes if enabled.
+rm -f %{_datadir}/gts9wifi/versionlock.d/*.list >/dev/null 2>&1 || :
+if [ -x %{_libexecdir}/gts9wifi-protect ] && [ "$(%{_libexecdir}/gts9wifi-protect status 2>/dev/null)" = protected ]; then
+    %{_libexecdir}/gts9wifi-protect on >/dev/null 2>&1 || :
+fi
 # 0.17.123: restore Wacom WEZ01 (10-0056) wakeup if 0.17.122 disabled it so
 # keyboard folio lid-open wake works immediately without rebooting.
 if [ -w /sys/bus/i2c/devices/10-0056/power/wakeup ]; then
@@ -292,6 +299,7 @@ fi
 %config %{_sysconfdir}/dconf/profile/gdm
 %config %{_sysconfdir}/dconf/db/gdm.d/99-galaxy-tab-extension
 %config %{_sysconfdir}/dconf/db/gdm.d/locks/99-galaxy-tab-extension
+%config(noreplace) %{_sysconfdir}/yum.repos.d/gts9wifi.repo
 %config %{_sysconfdir}/fonts/conf.d/65-gts9wifi-cjk-fallback.conf
 %{_datadir}/glib-2.0/schemas/org.gnome.shell.extensions.gts9wifi.gschema.xml
 %{_datadir}/glib-2.0/schemas/99-gts9wifi.gschema.override
@@ -426,6 +434,12 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Wed Dec 23 2026 Lymeeee <mr_xunyu@163.com> - 0.18.4-1
+- Ship /etc/yum.repos.d/gts9wifi.repo (priority=10) so DNF5 prefers the
+  self-hosted GitHub Pages repository over Fedora official repos.
+- Drop gts9wifi-*, libfprint, and qcom-va-driver from gts9wifi-protect
+  excludes and remove legacy versionlock.d/*.list files on upgrade.
+
 * Wed Dec 23 2026 Lymeeee <mr_xunyu@163.com> - 0.18.3-1
 - Rebase Fedora 45 / GNOME 51 userspace migration onto main (0.18.3): keep
   GNOME Shell 51 extension support, RPM 6.1 --nosignature in gts9wifi-update,

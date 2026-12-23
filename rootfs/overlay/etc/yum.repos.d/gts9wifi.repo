@@ -1,0 +1,9 @@
+[gts9wifi]
+name=Galaxy Tab S9 Wi-Fi (Fedora 45)
+baseurl=https://lymeeee.github.io/galaxy-tab-s9-fedora-extended/f45/$basearch/
+enabled=1
+# TODO: enable gpgcheck once repo signing key is configured in CI Secrets.
+gpgcheck=0
+repo_gpgcheck=0
+priority=10
+metadata_expire=30m
