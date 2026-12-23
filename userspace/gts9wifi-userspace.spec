@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.7
+Version:        0.18.8
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -434,6 +434,10 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Wed Dec 23 2026 Lymeeee <mr_xunyu@163.com> - 0.18.8-1
+- Narrow gts9wifi-protect kernel excludes so kernel-headers,
+  kernel-srpm-macros, kernel-tools, and kernel-tools-libs can update.
+
 * Wed Dec 23 2026 Lymeeee <mr_xunyu@163.com> - 0.18.7-1
 - Move the package protection switch to the Advanced tab in
   gts9wifi-settings and update its description to match the DNF repo.
