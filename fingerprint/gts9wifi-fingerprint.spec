@@ -6,7 +6,7 @@
 %global __requires_exclude ^libc[.]so[(]
 
 Name:           gts9wifi-fingerprint
-Version:        0.1.8
+Version:        0.1.9
 Release:        1%{?dist}
 Summary:        EL721 secure-start runtime for the Galaxy Tab S9 Wi-Fi
 License:        MIT AND LGPL-2.1-or-later AND BSD-3-Clause
@@ -79,6 +79,10 @@ fi
 %{_unitdir}/fprintd.service.d/10-gts9wifi-el721.conf
 
 %changelog
+* Wed Dec 23 2026 Lymeeee <mr_xunyu@163.com> - 0.1.9-1
+- Mount binderfs at /dev/binderfs and symlink /dev/vndbinder when missing
+  so gts9wifi-binder-ctxmgr works on Linux 7.4+ Rust Binder kernels.
+
 * Tue Dec 22 2026 Lymeeee <mr_xunyu@163.com> - 0.1.8-1
 - Replace ephemeral Proxy::new calls with direct call_method and subscribe
   to NameOwnerChanged and SessionRemoved via MessageStream::for_match_rule
