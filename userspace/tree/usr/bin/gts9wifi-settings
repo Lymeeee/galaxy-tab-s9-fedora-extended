@@ -786,20 +786,6 @@ class Settings(Adw.Application):
     def advanced_page(self):
         page = Adw.PreferencesPage(title='高级', icon_name='dialog-warning-symbolic')
 
-        components = Adw.PreferencesGroup(
-            title='组件更新',
-            description='更新 userspace、dynpart、libcamera、VA-API、Mutter (HDR) 和指纹组件；'
-                        '内核请在下方单独刷写。')
-        self.action_row(components, '一键更新所有组件',
-            '安装所有已安装组件的 RPM 更新（不含内核）。',
-            '更新', lambda: self.confirm_simple(
-                '更新所有组件？',
-                '从 GitHub Releases 下载并安装 userspace、dynpart、'
-                'libcamera、VA-API、Mutter (HDR) 和指纹的更新（不含内核）。'
-                '完成后可能需要重启或重新登录。',
-                lambda: self.open_terminal(['pkexec', 'dnf', 'upgrade'])))
-        page.add(components)
-
         kernel = Adw.PreferencesGroup(
             title='内核与启动',
             description='点击确认后才会写入 boot 分区；工具会自动校验并保留备份。')
