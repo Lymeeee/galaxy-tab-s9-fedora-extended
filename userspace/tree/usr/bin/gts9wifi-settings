@@ -797,7 +797,7 @@ class Settings(Adw.Application):
                 '从 GitHub Releases 下载并安装 userspace、dynpart、'
                 'libcamera、VA-API、Mutter (HDR) 和指纹的更新（不含内核）。'
                 '完成后可能需要重启或重新登录。',
-                lambda: self.open_terminal(['pkexec', UPDATE, 'all'])))
+                lambda: self.open_terminal(['pkexec', 'dnf', 'upgrade'])))
         page.add(components)
 
         kernel = Adw.PreferencesGroup(

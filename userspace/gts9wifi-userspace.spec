@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.4
+Version:        0.18.5
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -434,6 +434,11 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Wed Dec 23 2026 Lymeeee <mr_xunyu@163.com> - 0.18.5-1
+- Strip userspace RPM update and versionlock logic from gts9wifi-update;
+  keep only check, kernel, rollback, calib, and wifi helpers.
+- Point gts9wifi-settings "Update all" button to pkexec dnf upgrade.
+
 * Wed Dec 23 2026 Lymeeee <mr_xunyu@163.com> - 0.18.4-1
 - Ship /etc/yum.repos.d/gts9wifi.repo (priority=10) so DNF5 prefers the
   self-hosted GitHub Pages repository over Fedora official repos.

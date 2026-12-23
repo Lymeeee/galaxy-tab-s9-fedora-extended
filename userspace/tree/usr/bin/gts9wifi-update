@@ -1,19 +1,22 @@
 #!/bin/bash
-# gts9wifi-update: userspace and boot-partition updates for the nacht Fedora port.
+# gts9wifi-update: boot-partition kernel updates, rollback, and device helpers
+# for the Galaxy Tab S9 Wi-Fi Fedora port.
 #
-# Userspace updates are ordinary RPM installs.  Kernel updates are a paired
-# kernel RPM + Android boot bundle; flashing boot partitions is irreversible
-# and therefore requires --flash explicitly.  This tool never writes vbmeta,
-# persist, modemst or efs.
+# Userspace RPM packages (gts9wifi-*, libfprint, libcamera, mutter,
+# qcom-va-driver, librepods) are updated directly via DNF from the self-hosted
+# GitHub Pages repository (/etc/yum.repos.d/gts9wifi.repo, priority=10):
+#
+#   sudo dnf upgrade
+#
+# Flashing Android boot partitions is irreversible and therefore requires
+# --flash explicitly.  This tool never writes vbmeta, persist, modemst or efs.
 set -euo pipefail
 
 REPO=${GTS9WIFI_REPO:-Lymeeee/galaxy-tab-s9-fedora-extended}
 DEFAULT_TAG=${GTS9WIFI_TAG:-f45-testing}
-DEFAULT_LIBFPRINT_TAG=${GTS9WIFI_LIBFPRINT_TAG:-libfprint-1.94.100-f45-gts9wifi-7}
-DEFAULT_FINGERPRINT_TAG=${GTS9WIFI_FINGERPRINT_TAG:-gts9wifi-fingerprint-0.1.8-1-f45}
 STATE=${GTS9WIFI_STATE:-/var/lib/gts9wifi}
-LOCKDIR=/usr/share/gts9wifi/versionlock.d
 BOOT_PARTS=(boot init_boot vendor_boot dtbo)
+
 part_size() {
     case "$1" in
         boot|vendor_boot) echo 100663296 ;;
@@ -26,8 +29,6 @@ part_size() {
 cmd=${1:-check}
 [ $# -gt 0 ] && shift || true
 tag=${GTS9WIFI_TAG:-}
-libfprint_tag=""
-fingerprint_tag=""
 calib_dir=""
 calib_from_device=0
 dry=0
@@ -39,31 +40,22 @@ usage() {
     cat <<'EOF'
 Usage: gts9wifi-update <command> [options]
 
+Userspace RPM packages are updated directly via DNF:
+  sudo dnf upgrade
+
 Commands:
-  check                 show installed versions, release assets and boot state
-  check-all             compare every installed component with its release
-  all                   update userspace, dynpart, libcamera, vaapi, mutter and fingerprint
-  userspace             install the userspace RPM from the release
-  wifi                  reapply the WCN6855 board data (5 GHz RX fix)
-  vaapi                 install qcom-va-driver (Iris VA-API) + Flatpak override
-  ffmpeg                install full ffmpeg (HEVC/H.264/HDR10) from RPM Fusion
-  libcamera             install the patched libcamera (HI1337 AWB/autofocus)
-  mutter                install the patched mutter (built-in OLED EDR/HDR)
-  fingerprint           install libfprint EL721 + the secure-start runtime
-  calib [--calib-from-device|--calib DIR]
-                        import the fingerprint calibration only
+  check                 show installed kernel/boot state and release assets
   kernel [--flash]      download/verify the kernel pair; write boot partitions with --flash
   rollback [--backup D] restore the latest (or D) boot-partition backup
-
-The kernel is never flashed by "all"; use the kernel command with --flash.
+  calib [--calib-from-device|--calib DIR]
+                        import the fingerprint calibration only
+  wifi                  reapply the WCN6855 board data (5 GHz RX fix)
 
 Options:
-  --tag TAG             release tag (default: f45-testing)
-  --libfprint-tag TAG   libfprint EL721 release (default: libfprint-1.94.100-f45-gts9wifi-7)
-  --fingerprint-tag TAG runtime release (default: gts9wifi-fingerprint-0.1.8-1-f45)
+  --tag TAG             release tag for kernel bundles (default: f45-testing)
   --calib DIR           copy calib.dat/egoptbds.dat from DIR into the firmware store
   --calib-from-device   import this unit's calibration from sec_efs (ro)
-  --dry-run             print the plan without installing or writing
+  --dry-run             print the plan without writing
   --flash               allow kernel boot-partition writes (kernel command only)
   --reboot              reboot after a successful kernel update/rollback
   --backup DIR          backup directory for rollback
@@ -77,8 +69,6 @@ need_cmd() { command -v "$1" >/dev/null 2>&1 || die "missing command: $1"; }
 while [ $# -gt 0 ]; do
     case "$1" in
         --tag) tag=${2:?missing value}; shift 2 ;;
-        --libfprint-tag) libfprint_tag=${2:?missing value}; shift 2 ;;
-        --fingerprint-tag) fingerprint_tag=${2:?missing value}; shift 2 ;;
         --calib) calib_dir=${2:?missing value}; shift 2 ;;
         --calib-from-device) calib_from_device=1; shift ;;
         --dry-run) dry=1; shift ;;
@@ -92,7 +82,6 @@ done
 
 api_json() {
     local t=${1:-$tag}
-    # check-all runs unprivileged from Settings; fall back to the user cache.
     mkdir -p "$STATE" 2>/dev/null || true
     [ -w "$STATE" ] ||
         STATE=${XDG_CACHE_HOME:-$HOME/.cache}/gts9wifi
@@ -113,35 +102,7 @@ api_json() {
     printf '%s\n' "$f"
 }
 
-# asset_for <tag> <regex> -> "name<TAB>url" for the first matching asset
-asset_for() {
-    local t=$1 pat=$2 json line
-    json=$(api_json "$t") || return 1
-    line=$(python3 - "$json" "$pat" <<'PY'
-import json, re, sys
-try:
-    data = json.load(open(sys.argv[1]))
-except Exception:
-    sys.exit(1)
-pat = re.compile(sys.argv[2])
-matches = []
-for item in data.get("assets", []):
-    name = item.get("name", "")
-    if pat.search(name):
-        matches.append((name, item.get("browser_download_url", "")))
-if matches:
-    def version_key(name):
-        return [int(part) if part.isdigit() else part
-                for part in re.split(r"(\d+)", name)]
-    matches.sort(key=lambda item: version_key(item[0]), reverse=True)
-    print(matches[0][0] + "\t" + matches[0][1])
-PY
-) || return 1
-    [ -n "$line" ] || return 1
-    printf '%s\n' "$line"
-}
-
-# asset <regex> -> "name<TAB>url" for the first matching release asset
+# asset <regex> -> "name<TAB>url" for the newest matching release asset
 asset() {
     local json line
     json=$(api_json) || return 1
@@ -175,8 +136,6 @@ asset_meta() {
     t=$(printf '%s\n' "$url" |
         sed -n 's#^https://github.com/[^/]*/[^/]*/releases/download/\([^/]*\)/.*#\1#p')
     [ -n "$t" ] || return 0
-    # Always refresh: the rolling latest release clobbers its assets, so a
-    # cached JSON may describe a different file under the same name.
     json=$(GTS9WIFI_REFRESH=1 api_json "$t" 2>/dev/null) || return 0
     python3 - "$json" "$name" <<'PY'
 import json, sys
@@ -222,8 +181,6 @@ download_asset() {
     echo "downloading $name" >&2
     for i in 1 2 3 4 5 6; do
         rc=1
-        # -C - resumes after a TLS EOF; a truncated body can still exit 0,
-        # so completeness is decided by the release metadata, not curl.
         curl -fL --retry 5 --retry-all-errors --retry-delay 2 -C - -o "$f" "$url" && rc=0
         if [ -n "$size" ]; then
             if asset_complete "$f" "$size" "$sha"; then
@@ -241,123 +198,6 @@ download_asset() {
     done
     [ "$rc" -eq 0 ] && [ -s "$f" ] || die "download failed or incomplete: $name"
     printf '%s\n' "$f"
-}
-
-# assets <regex> -> "name<TAB>url" for every matching release asset
-assets() {
-    local json
-    json=$(api_json) || return 1
-    python3 - "$json" "$1" <<'PY'
-import json, re, sys
-try:
-    data = json.load(open(sys.argv[1]))
-except Exception:
-    sys.exit(1)
-pat = re.compile(sys.argv[2])
-for item in data.get("assets", []):
-    name = item.get("name", "")
-    if pat.search(name):
-        print(name + "\t" + item.get("browser_download_url", ""))
-PY
-}
-
-dnf_cmd() {
-    if command -v dnf5 >/dev/null 2>&1; then printf 'dnf5\n'; else printf 'dnf\n'; fi
-}
-
-protect_is_on() {
-    [ -x /usr/libexec/gts9wifi-protect ] &&
-        [ "$(/usr/libexec/gts9wifi-protect status 2>/dev/null)" = protected ]
-}
-
-lock_specs() {
-    local line
-    [ -d "$LOCKDIR" ] || return 0
-    while IFS= read -r line; do
-        line=${line%%#*}
-        line=${line#"${line%%[![:space:]]*}"}
-        line=${line%"${line##*[![:space:]]}"}
-        [ -n "$line" ] && printf '%s\n' "$line"
-    done < <(cat "$LOCKDIR"/*.list 2>/dev/null || true)
-}
-
-# Run a dnf install with gts9wifi-protect suspended, then restore it even on
-# failure or interrupt.  The port packages are in its exclude= list, so the
-# install would otherwise be refused.
-guarded_dnf() {
-    if protect_is_on; then
-        echo "port package protection temporarily disabled for this transaction"
-        (
-            trap '/usr/libexec/gts9wifi-protect on >/dev/null 2>&1 || true' EXIT
-            trap 'exit 130' INT TERM
-            /usr/libexec/gts9wifi-protect off >/dev/null 2>&1 ||
-                { echo "could not disable port package protection" >&2; exit 1; }
-            "$@"
-        )
-    else
-        "$@"
-    fi
-}
-
-# Versionlock entries hide the new NEVRA from dnf while the update is staged.
-unlock_port_packages() {
-    local dnf specs=() line
-    [ -d "$LOCKDIR" ] || return 0
-    while IFS= read -r line; do specs+=("$line"); done < <(lock_specs)
-    [ ${#specs[@]} -gt 0 ] || return 0
-    dnf=$(dnf_cmd)
-    "$dnf" versionlock delete "${specs[@]}" >/dev/null 2>&1 ||
-        echo "warning: could not drop versionlocks; update may be refused" >&2
-}
-
-guard_protect_was=0
-guard_locks_dropped=0
-guard_restore() {
-    if [ "${guard_locks_dropped:-0}" -eq 1 ]; then
-        apply_versionlock
-        guard_locks_dropped=0
-    fi
-    if [ "${guard_protect_was:-0}" -eq 1 ]; then
-        /usr/libexec/gts9wifi-protect on >/dev/null 2>&1 ||
-            echo "warning: could not re-enable port package protection" >&2
-        guard_protect_was=0
-    fi
-}
-
-# Open a window for a port update: drop the dnf excludes and versionlocks,
-# then re-apply both after the install.  The trap also restores protection if
-# dnf fails or the command is interrupted.
-update_begin() {
-    if protect_is_on; then
-        if /usr/libexec/gts9wifi-protect off >/dev/null 2>&1; then
-            guard_protect_was=1
-            echo "port package protection temporarily disabled"
-        else
-            echo "warning: could not disable port package protection" >&2
-        fi
-    fi
-    trap 'guard_restore' EXIT
-    trap 'guard_restore; exit 130' INT TERM
-    guard_locks_dropped=1
-    unlock_port_packages
-}
-
-update_end() {
-    guard_restore
-    trap - EXIT INT TERM
-}
-
-apply_versionlock() {
-    local specs=() line
-    [ -d "$LOCKDIR" ] || return 0
-    while IFS= read -r line; do specs+=("$line"); done < <(lock_specs)
-    [ ${#specs[@]} -gt 0 ] || return 0
-    local dnf
-    dnf=$(dnf_cmd)
-    echo "locking: ${specs[*]}"
-    if ! "$dnf" versionlock add "${specs[@]}" >/dev/null 2>&1; then
-        echo "warning: versionlock unavailable or failed; install dnf-plugins-core/dnf5-plugins" >&2
-    fi
 }
 
 battery_ok() {
@@ -435,36 +275,22 @@ do_reboot() {
 
 cmd_check() {
     [ -n "$tag" ] || tag=$DEFAULT_TAG
-    echo "release tag: $tag"
+    echo "kernel release tag: $tag"
+    echo "userspace packages: managed via DNF (sudo dnf upgrade)"
     if ! api_json >/dev/null 2>&1; then
         echo "release metadata: unavailable" >&2
     else
-        echo "assets:"
+        echo "kernel assets:"
         python3 - "$(api_json)" <<'PY'
 import json, sys
 for a in json.load(open(sys.argv[1])).get("assets", []):
-    print("  " + a.get("name", ""))
+    name = a.get("name", "")
+    if name.startswith(("linux-gts9wifi-", "gts9wifi-fedora-")):
+        print("  " + name)
 PY
     fi
     echo "installed:"
-    rpm -q linux-gts9wifi gts9wifi-userspace 2>/dev/null || true
-    if rpm -q qcom-va-driver >/dev/null 2>&1; then
-        echo "vaapi driver: $(rpm -q --qf '%{NAME}-%{VERSION}-%{RELEASE}' qcom-va-driver)"
-    else
-        echo "vaapi driver: not installed"
-    fi
-    if rpm -q ffmpeg-libs >/dev/null 2>&1; then
-        echo "ffmpeg codecs: $(rpm -q --qf '%{NAME}-%{VERSION}-%{RELEASE}' ffmpeg-libs) (RPM Fusion full)"
-    elif rpm -q libavcodec-free >/dev/null 2>&1; then
-        echo "ffmpeg codecs: $(rpm -q --qf '%{NAME}-%{VERSION}-%{RELEASE}' libavcodec-free) (Fedora free; run 'gts9wifi-update ffmpeg' for full HEVC/H.264)"
-    else
-        echo "ffmpeg codecs: not installed"
-    fi
-    if rpm -q libfprint gts9wifi-fingerprint >/dev/null 2>&1; then
-        echo "fingerprint: $(rpm -q --qf '%{NAME}-%{VERSION}-%{RELEASE} ' libfprint gts9wifi-fingerprint)"
-    else
-        echo "fingerprint: not installed"
-    fi
+    rpm -q linux-gts9wifi gts9wifi-userspace libfprint gts9wifi-fingerprint 2>/dev/null || true
     if [ -e /dev/esfp0 ]; then
         echo "fingerprint device: /dev/esfp0 present"
     fi
@@ -478,263 +304,9 @@ PY
     battery_ok || true
 }
 
-cmd_userspace() {
-    [ -n "$tag" ] || tag=$DEFAULT_TAG
-    need_root
-    need_cmd dnf
-    local line name url rpm dir dline dname durl drpm
-    line=$(asset '^gts9wifi-userspace-.*\.aarch64\.rpm$') ||
-        line=$(asset '^gts9wifi-userspace-.*\.noarch\.rpm$') ||
-        die "no userspace RPM in release $tag"
-    IFS=$'\t' read -r name url <<<"$line"
-    dline=$(asset '^gts9wifi-dynpart-[0-9].*\.aarch64\.rpm$') || true
-    dname= durl= drpm=
-    if [ -n "$dline" ]; then
-        IFS=$'\t' read -r dname durl <<<"$dline"
-    fi
-    [ "$dry" -eq 0 ] || {
-        echo "would install $name from $tag"
-        [ -n "$dname" ] && echo "would install $dname from $tag"
-        return 0
-    }
-    dir="$STATE/cache/$tag"
-    rpm=$(download_asset "$name" "$url" "$dir")
-    if [ -n "$dname" ]; then
-        drpm=$(download_asset "$dname" "$durl" "$dir")
-    fi
-    echo "installing $name"
-    update_begin
-    if [ -n "$drpm" ]; then
-        echo "installing $dname"
-        dnf -y --nogpgcheck install "$rpm" "$drpm"
-    else
-        dnf -y --nogpgcheck install "$rpm"
-    fi
-    update_end
-    prune_cache_family "$dir" "$rpm" "gts9wifi-userspace-" ".rpm"
-    [ -n "$drpm" ] && prune_cache_family "$dir" "$drpm" "gts9wifi-dynpart-" ".rpm" || true
-    glib-compile-schemas /usr/share/glib-2.0/schemas >/dev/null 2>&1 || true
-    udevadm control --reload-rules >/dev/null 2>&1 || true
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    for unit in gts9wifi-fast-charge-default.service \
-                gts9wifi-power.service; do
-        if [ -f "/usr/lib/systemd/system/$unit" ]; then
-            systemctl enable --now "$unit" >/dev/null 2>&1 || true
-        fi
-    done
-    echo "power defaults applied"
-    echo "userspace updated; log out and back in for the GNOME extension"
-}
-
-install_firefox_policy() {
-    mkdir -p /etc/firefox/policies
-    python3 - <<'PY'
-import json
-import os
-import tempfile
-
-path = "/etc/firefox/policies/policies.json"
-data = {}
-if os.path.exists(path) and os.path.getsize(path):
-    try:
-        with open(path) as f:
-            data = json.load(f)
-    except Exception as e:
-        raise SystemExit("cannot parse %s: %s" % (path, e))
-prefs = data.setdefault("policies", {}).setdefault("Preferences", {})
-prefs["media.hardware-video-decoding.force-enabled"] = True
-fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
-with os.fdopen(fd, "w") as f:
-    json.dump(data, f, indent=2)
-    f.write("\n")
-os.chmod(tmp, 0o644)
-os.replace(tmp, path)
-PY
-}
-
-remove_firefox_policy() {
-    local path="/etc/firefox/policies/policies.json"
-    [ -f "$path" ] || return 0
-    python3 - <<'PY'
-import json
-import os
-import tempfile
-
-path = "/etc/firefox/policies/policies.json"
-try:
-    with open(path) as f:
-        data = json.load(f)
-except Exception:
-    raise SystemExit(0)
-policies = data.get("policies")
-if not isinstance(policies, dict):
-    raise SystemExit(0)
-prefs = policies.get("Preferences")
-if not isinstance(prefs, dict) or "media.hardware-video-decoding.force-enabled" not in prefs:
-    raise SystemExit(0)
-del prefs["media.hardware-video-decoding.force-enabled"]
-if not prefs:
-    del policies["Preferences"]
-if not policies:
-    del data["policies"]
-if not data:
-    os.remove(path)
-    raise SystemExit(0)
-fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
-with os.fdopen(fd, "w") as f:
-    json.dump(data, f, indent=2)
-    f.write("\n")
-os.chmod(tmp, 0o644)
-os.replace(tmp, path)
-PY
-}
-
-cmd_ffmpeg() {
-    local fedver rpmfusion_url
-    need_cmd rpm
-    fedver=$(rpm -E %fedora)
-    rpmfusion_url="https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-${fedver}.noarch.rpm"
-
-    if [ "$dry" -eq 1 ]; then
-        if ! rpm -q rpmfusion-free-release >/dev/null 2>&1; then
-            echo "would enable RPM Fusion Free ($rpmfusion_url)"
-        fi
-        if [ -f "$LOCKDIR/50-ffmpeg.list" ]; then
-            echo "would remove legacy versionlock $LOCKDIR/50-ffmpeg.list"
-        fi
-        if rpm -q ffmpeg-free >/dev/null 2>&1 || rpm -q libavcodec-free >/dev/null 2>&1; then
-            echo "would run: dnf -y swap ffmpeg-free ffmpeg --allowerasing"
-        elif rpm -q ffmpeg >/dev/null 2>&1 && rpm -q ffmpeg-libs >/dev/null 2>&1; then
-            echo "full RPM Fusion ffmpeg is already installed ($(installed_evr ffmpeg-libs))"
-        else
-            echo "would run: dnf -y install ffmpeg"
-        fi
-        return 0
-    fi
-
-    need_root
-    need_cmd dnf
-    update_begin
-    rm -f "$LOCKDIR/50-ffmpeg.list"
-    if ! rpm -q rpmfusion-free-release >/dev/null 2>&1; then
-        echo "enabling RPM Fusion Free for Fedora $fedver"
-        dnf -y install "$rpmfusion_url"
-    fi
-    if rpm -q ffmpeg-free >/dev/null 2>&1 || rpm -q libavcodec-free >/dev/null 2>&1; then
-        echo "swapping Fedora ffmpeg-free for full RPM Fusion ffmpeg"
-        dnf -y swap ffmpeg-free ffmpeg --allowerasing
-    elif ! rpm -q ffmpeg >/dev/null 2>&1 || ! rpm -q ffmpeg-libs >/dev/null 2>&1; then
-        echo "installing full RPM Fusion ffmpeg"
-        dnf -y install ffmpeg
-    else
-        echo "full RPM Fusion ffmpeg is already installed ($(installed_evr ffmpeg-libs))"
-    fi
-    rpm -q ffmpeg-libs >/dev/null || die "ffmpeg-libs is not installed"
-    update_end
-    echo "full RPM Fusion ffmpeg ($(installed_evr ffmpeg-libs)) ready; uses qcom-va-driver for Iris VA-API"
-}
-
-cmd_fingerprint() {
-    [ -n "$libfprint_tag" ] || libfprint_tag=$DEFAULT_LIBFPRINT_TAG
-    [ -n "$fingerprint_tag" ] || fingerprint_tag=$DEFAULT_FINGERPRINT_TAG
-    local line name url dir lrpm frpm
-    if [ "$calib_from_device" -eq 1 ] && [ -n "$calib_dir" ]; then
-        die "use either --calib or --calib-from-device, not both"
-    fi
-
-    api_json "$libfprint_tag" >/dev/null || die "release $libfprint_tag not found"
-    api_json "$fingerprint_tag" >/dev/null || die "release $fingerprint_tag not found"
-
-    if [ "$dry" -eq 1 ]; then
-        echo "would install libfprint from $libfprint_tag"
-        echo "would install the runtime from $fingerprint_tag"
-        echo "would enable authselect with-fingerprint"
-        if [ "$calib_from_device" -eq 1 ]; then
-            echo "would import this unit's calibration from sec_efs"
-        elif [ -n "$calib_dir" ]; then
-            echo "would install calibration from $calib_dir"
-        fi
-        return 0
-    fi
-
-    need_root
-    need_cmd dnf
-    need_cmd python3
-    need_cmd sha256sum
-
-    dir="$STATE/cache/$libfprint_tag"
-    line=$(asset_for "$libfprint_tag" '^SHA256SUMS$') ||
-        die "no SHA256SUMS in $libfprint_tag"
-    IFS=$'\t' read -r name url <<<"$line"
-    download_asset "$name" "$url" "$dir" >/dev/null
-    line=$(asset_for "$libfprint_tag" '^libfprint-[0-9].*\.aarch64\.rpm$') ||
-        die "no libfprint RPM in $libfprint_tag"
-    IFS=$'\t' read -r name url <<<"$line"
-    lrpm=$(download_asset "$name" "$url" "$dir")
-    (cd "$dir" && sha256sum -c --ignore-missing SHA256SUMS) ||
-        die "libfprint checksum verification failed"
-
-    dir="$STATE/cache/$fingerprint_tag"
-    line=$(asset_for "$fingerprint_tag" '^SHA256SUMS$') ||
-        die "no SHA256SUMS in $fingerprint_tag"
-    IFS=$'\t' read -r name url <<<"$line"
-    download_asset "$name" "$url" "$dir" >/dev/null
-    line=$(asset_for "$fingerprint_tag" '^gts9wifi-fingerprint-[0-9].*\.aarch64\.rpm$') ||
-        die "no fingerprint runtime RPM in $fingerprint_tag"
-    IFS=$'\t' read -r name url <<<"$line"
-    frpm=$(download_asset "$name" "$url" "$dir")
-    (cd "$dir" && sha256sum -c --ignore-missing SHA256SUMS) ||
-        die "fingerprint runtime checksum verification failed"
-
-    echo "installing libfprint EL721 and the fingerprint runtime"
-    update_begin
-    dnf -y --nogpgcheck install "$lrpm" "$frpm" fprintd fprintd-pam
-
-    if [ -d "$LOCKDIR" ]; then
-        cat > "$LOCKDIR/40-fingerprint.list" <<'EOF'
-libfprint
-gts9wifi-fingerprint
-EOF
-    fi
-    update_end
-
-    if command -v authselect >/dev/null 2>&1; then
-        authselect enable-feature with-fingerprint >/dev/null 2>&1 ||
-            echo "warning: could not enable authselect with-fingerprint; GNOME will not offer fingerprint login" >&2
-    fi
-
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    for unit in gts9wifi-android-parts.service vendor.mount \
-                vendor-firmware_mnt.mount \
-                gts9wifi-fingerprint-runtime.service \
-                gts9wifi-fingerprint-secure.service; do
-        if [ -f "/usr/lib/systemd/system/$unit" ]; then
-            systemctl enable "$unit" >/dev/null 2>&1 || true
-        fi
-    done
-    systemctl start gts9wifi-android-parts.service >/dev/null 2>&1 || true
-    systemctl start vendor.mount vendor-firmware_mnt.mount >/dev/null 2>&1 || true
-    systemctl start gts9wifi-fingerprint-runtime.service >/dev/null 2>&1 ||
-        echo "warning: runtime assembly failed; check /vendor and apnhlos mounts" >&2
-
-    if [ "$calib_from_device" -eq 1 ]; then
-        /usr/libexec/gts9wifi-fingerprint-runtime import-calibration ||
-            echo "warning: sec_efs calibration import failed" >&2
-    elif [ -n "$calib_dir" ]; then
-        /usr/libexec/gts9wifi-fingerprint-runtime import-calibration "$calib_dir" ||
-            echo "warning: calibration import from $calib_dir failed" >&2
-    fi
-
-    echo "fingerprint stack installed and locked"
-    echo "  runtime assets: /var/lib/gts9wifi/fingerprint"
-    echo "  calibration: calib.dat and egoptbds.dat in .../firmware (0600)"
-    echo "  GNOME fingerprint login enabled (authselect with-fingerprint)"
-    echo "  reboot, then enroll with GNOME Settings or: fprintd-enroll"
-}
-
 cmd_kernel() {
     [ -n "$tag" ] || tag=$DEFAULT_TAG
-    local line krpm_name krpm_url kzip_name kzip_url dir rpm zip imgdir p dev
+    local line krpm_name krpm_url kzip_name kzip_url dir rpm zip imgdir p
     local backup running
     GTS9WIFI_REFRESH=1 api_json "$tag" >/dev/null ||
         die "failed to refresh release metadata for $tag"
@@ -786,40 +358,36 @@ cmd_kernel() {
     tar -C /lib/modules -czf "$backup/modules-$running.tar.gz" "$running"
     rpm -qa | grep -E 'linux-gts9wifi|gts9wifi-userspace' > "$backup/rpm-list.txt" || true
 
-    if [ "$flash" -eq 1 ]; then
-        echo "flashing boot/init_boot/vendor_boot/dtbo (vbmeta untouched)"
-        for p in "${BOOT_PARTS[@]}"; do
-            dd if="$imgdir/$p.img" of="$(part_dev "$p")" bs=4M conv=fsync 2>/dev/null || {
-                restore_boot "$backup" || true
-                die "failed writing $p; restore attempted"
-            }
-        done
-        sync
-        echo "verifying written partitions"
-        for p in "${BOOT_PARTS[@]}"; do
-            dd if="$(part_dev "$p")" of="$imgdir/read-$p.img" bs=4M 2>/dev/null
-            cmp -s "$imgdir/$p.img" "$imgdir/read-$p.img" ||
-                { restore_boot "$backup" || true; die "readback mismatch for $p"; }
-        done
-        echo "provisioning the native Bluetooth address into the new boot images"
-        if ! /usr/libexec/gts9wifi-bt-provision; then
-            echo "warning: Bluetooth address provisioning failed;" \
-                 "the first boot may need another reboot" >&2
-        fi
-    else
-        echo "boot bundle verified; not writing (pass --flash)"
+    echo "flashing boot/init_boot/vendor_boot/dtbo (vbmeta untouched)"
+    for p in "${BOOT_PARTS[@]}"; do
+        dd if="$imgdir/$p.img" of="$(part_dev "$p")" bs=4M conv=fsync 2>/dev/null || {
+            restore_boot "$backup" || true
+            die "failed writing $p; restore attempted"
+        }
+    done
+    sync
+    echo "verifying written partitions"
+    for p in "${BOOT_PARTS[@]}"; do
+        dd if="$(part_dev "$p")" of="$imgdir/read-$p.img" bs=4M 2>/dev/null
+        cmp -s "$imgdir/$p.img" "$imgdir/read-$p.img" ||
+            { restore_boot "$backup" || true; die "readback mismatch for $p"; }
+    done
+    echo "provisioning the native Bluetooth address into the new boot images"
+    if ! /usr/libexec/gts9wifi-bt-provision; then
+        echo "warning: Bluetooth address provisioning failed;" \
+             "the first boot may need another reboot" >&2
     fi
 
     echo "installing $krpm_name"
     if rpm -q linux-gts9wifi >/dev/null 2>&1; then
         rpm -Uvh --nosignature --replacepkgs --replacefiles "$rpm" || {
-            [ "$flash" -eq 1 ] && restore_boot "$backup" || true
+            restore_boot "$backup" || true
             restore_modules "$backup"
             die "kernel RPM install failed"
         }
     else
-        guarded_dnf dnf -y --nogpgcheck install "$rpm" || {
-            [ "$flash" -eq 1 ] && restore_boot "$backup" || true
+        dnf -y --nogpgcheck install "$rpm" || {
+            restore_boot "$backup" || true
             restore_modules "$backup"
             die "kernel RPM install failed"
         }
@@ -862,287 +430,10 @@ cmd_rollback() {
     do_reboot
 }
 
-installed_evr() {
-    rpm -q --qf '%{VERSION}-%{RELEASE}' "$1" 2>/dev/null || true
-}
-
-asset_evr() {
-    local pkg=$1 file=$2 evr
-    evr=${file#"$pkg"-}
-    evr=${evr%.aarch64.rpm}
-    evr=${evr%.noarch.rpm}
-    printf '%s\n' "$evr"
-}
-
-is_newer() {
-    [ -n "${1:-}" ] && [ -n "${2:-}" ] || return 1
-    [ "$1" = "$2" ] && return 1
-    [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1)" = "$2" ]
-}
-
-asset_evr_for() {
-    local line name
-    line=$(asset_for "$1" "$2") || return 1
-    name=${line%%$'\t'*}
-    asset_evr "$3" "$name"
-}
-
-component_update_available() {
-    [ -n "${1:-}" ] && [ -n "${2:-}" ] && is_newer "$1" "$2"
-}
-
-report_component() {
-    local label=$1 inst=${2:-} avail=${3:-} note=${4:-} status
-    if [ -z "$inst" ]; then
-        printf '%-13s %-28s %-28s %s\n' "$label" '-' "${avail:-unknown}" 'not installed'
-        return 0
-    fi
-    if [ -z "$avail" ]; then
-        printf '%-13s %-28s %-28s %s\n' "$label" "$inst" 'unknown' 'release unavailable'
-        return 0
-    fi
-    if [ "$inst" = "$avail" ]; then
-        status='up to date'
-    elif is_newer "$inst" "$avail"; then
-        status='UPDATE'
-        updates=$((updates + 1))
-    else
-        status='newer than release'
-    fi
-    if [ -n "$note" ] && [ "$status" = UPDATE ]; then
-        printf '%-13s %-28s %-28s %s (%s)\n' "$label" "$inst" "$avail" "$status" "$note"
-    else
-        printf '%-13s %-28s %-28s %s\n' "$label" "$inst" "$avail" "$status"
-    fi
-}
-
-cmd_check_all() {
-    [ -n "$tag" ] || tag=$DEFAULT_TAG
-    local latest=$tag
-    local lf_tag=${libfprint_tag:-$DEFAULT_LIBFPRINT_TAG}
-    local fp_tag=${fingerprint_tag:-$DEFAULT_FINGERPRINT_TAG}
-    local updates=0 avail
-    echo "release tags: latest=$latest"
-    echo "              libfprint=$lf_tag fingerprint=$fp_tag"
-    printf '%-13s %-28s %-28s %s\n' component installed available status
-
-    avail=$(asset_evr_for "$latest" '^gts9wifi-userspace-.*\.(aarch64|noarch)\.rpm$' gts9wifi-userspace || true)
-    report_component userspace "$(installed_evr gts9wifi-userspace)" "$avail"
-    avail=$(asset_evr_for "$latest" '^gts9wifi-dynpart-[0-9].*\.aarch64\.rpm$' gts9wifi-dynpart || true)
-    report_component dynpart "$(installed_evr gts9wifi-dynpart)" "$avail"
-    avail=$(asset_evr_for "$latest" '^libcamera-[0-9].*\.aarch64\.rpm$' libcamera || true)
-    report_component libcamera "$(installed_evr libcamera)" "$avail"
-    avail=$(asset_evr_for "$latest" '^qcom-va-driver-[0-9].*\.aarch64\.rpm$' qcom-va-driver || true)
-    report_component vaapi "$(installed_evr qcom-va-driver)" "$avail"
-    avail=$(asset_evr_for "$latest" '^mutter-[0-9].*\.aarch64\.rpm$' mutter || true)
-    report_component mutter "$(installed_evr mutter)" "$avail"
-    avail=$(asset_evr_for "$fp_tag" '^gts9wifi-fingerprint-[0-9].*\.aarch64\.rpm$' gts9wifi-fingerprint || true)
-    report_component fingerprint "$(installed_evr gts9wifi-fingerprint)" "$avail"
-    avail=$(asset_evr_for "$lf_tag" '^libfprint-[0-9].*\.aarch64\.rpm$' libfprint || true)
-    report_component libfprint "$(installed_evr libfprint)" "$avail"
-    if rpm -q ffmpeg-libs >/dev/null 2>&1; then
-        printf '%-13s %-28s %-28s %s\n' ffmpeg "$(installed_evr ffmpeg-libs)" 'rpmfusion' 'up to date (full)'
-    elif rpm -q libavcodec-free >/dev/null 2>&1; then
-        printf '%-13s %-28s %-28s %s\n' ffmpeg "$(installed_evr libavcodec-free)" 'rpmfusion (full)' 'free only (run ffmpeg)'
-    else
-        printf '%-13s %-28s %-28s %s\n' ffmpeg '-' 'rpmfusion (full)' 'not installed'
-    fi
-    avail=$(asset_evr_for "$latest" '^linux-gts9wifi-.*\.aarch64\.rpm$' linux-gts9wifi || true)
-    report_component kernel "$(installed_evr linux-gts9wifi)" "$avail" 'needs flash'
-
-    echo "running kernel: $(uname -r)"
-    if [ "$updates" -eq 0 ]; then
-        echo "all installed components are up to date"
-    else
-        echo "$updates update(s) available; run 'gts9wifi-update all' for the RPM components"
-    fi
-    echo "kernel updates are never installed by 'all'; use the kernel command with --flash"
-}
-
-cmd_libcamera() {
-    [ -n "$tag" ] || tag=$DEFAULT_TAG
-    local -a installed=() rpms=() names=() urls=()
-    local p pat line name url dir="$STATE/cache/$tag"
-    local libcamera_name='' inst avail
-    need_root
-    need_cmd dnf
-    need_cmd rpm
-    need_cmd sha256sum
-    for p in libcamera libcamera-ipa libcamera-tools libcamera-gstreamer \
-             libcamera-v4l2 libcamera-qcam python3-libcamera; do
-        rpm -q --quiet "$p" 2>/dev/null && installed+=("$p")
-    done
-    [ ${#installed[@]} -gt 0 ] || {
-        echo "libcamera is not installed; nothing to do"
-        return 0
-    }
-    line=$(asset_for "$tag" '^libcamera-[0-9].*\.aarch64\.rpm$') ||
-        die "no libcamera asset in release $tag"
-    IFS=$'\t' read -r libcamera_name url <<<"$line"
-    inst=$(installed_evr libcamera)
-    avail=$(asset_evr libcamera "$libcamera_name")
-    if ! component_update_available "$inst" "$avail"; then
-        echo "libcamera $inst is up to date (release $avail)"
-        return 0
-    fi
-    for p in "${installed[@]}"; do
-        if [ "$p" = libcamera ]; then
-            pat='^libcamera-[0-9].*\.aarch64\.rpm$'
-        else
-            pat="^${p}-[0-9].*\.aarch64\.rpm$"
-        fi
-        line=$(asset_for "$tag" "$pat") || die "no $p asset in release $tag"
-        IFS=$'\t' read -r name url <<<"$line"
-        names+=("$name")
-        urls+=("$url")
-    done
-    if [ "$dry" -eq 1 ]; then
-        echo "would install from $tag:"
-        printf '  %s\n' "${names[@]}"
-        return 0
-    fi
-    local i
-    for i in "${!names[@]}"; do
-        rpms+=("$(download_asset "${names[i]}" "${urls[i]}" "$dir")")
-    done
-    if line=$(asset_for "$tag" '^LIBCAMERA-SHA256SUMS$' 2>/dev/null); then
-        IFS=$'\t' read -r name url <<<"$line"
-        download_asset "$name" "$url" "$dir" >/dev/null
-        (cd "$dir" && sha256sum -c --ignore-missing LIBCAMERA-SHA256SUMS) ||
-            die "libcamera checksum verification failed"
-    fi
-    echo "installing libcamera $avail"
-    update_begin
-    dnf -y --nogpgcheck install "${rpms[@]}"
-    if [ -d "$LOCKDIR" ]; then
-        printf '%s\n' "${installed[@]}" > "$LOCKDIR/60-libcamera.list"
-    fi
-    update_end
-    echo "libcamera updated; reboot or log out so PipeWire loads the new library"
-}
-
-cmd_mutter() {
-    [ -n "$tag" ] || tag=$DEFAULT_TAG
-    local -a installed=() rpms=() names=() urls=()
-    local p pat line name url dir="$STATE/cache/$tag"
-    local mutter_name='' inst avail
-    need_root
-    need_cmd dnf
-    need_cmd rpm
-    need_cmd sha256sum
-    for p in mutter mutter-common; do
-        rpm -q --quiet "$p" 2>/dev/null && installed+=("$p")
-    done
-    [ ${#installed[@]} -gt 0 ] || {
-        echo "mutter is not installed; nothing to do"
-        return 0
-    }
-    line=$(asset_for "$tag" '^mutter-[0-9].*\.aarch64\.rpm$') ||
-        die "no mutter asset in release $tag"
-    IFS=$'\t' read -r mutter_name url <<<"$line"
-    inst=$(installed_evr mutter)
-    avail=$(asset_evr mutter "$mutter_name")
-    if ! component_update_available "$inst" "$avail"; then
-        echo "mutter $inst is up to date (release $avail)"
-        return 0
-    fi
-    for p in "${installed[@]}"; do
-        if [ "$p" = mutter ]; then
-            pat='^mutter-[0-9].*\.aarch64\.rpm$'
-        else
-            pat="^${p}-[0-9].*\.noarch\.rpm$"
-        fi
-        line=$(asset_for "$tag" "$pat") || die "no $p asset in release $tag"
-        IFS=$'\t' read -r name url <<<"$line"
-        names+=("$name")
-        urls+=("$url")
-    done
-    if [ "$dry" -eq 1 ]; then
-        echo "would install from $tag:"
-        printf '  %s\n' "${names[@]}"
-        return 0
-    fi
-    local i
-    for i in "${!names[@]}"; do
-        rpms+=("$(download_asset "${names[i]}" "${urls[i]}" "$dir")")
-    done
-    if line=$(asset_for "$tag" '^MUTTER-SHA256SUMS$' 2>/dev/null); then
-        IFS=$'\t' read -r name url <<<"$line"
-        download_asset "$name" "$url" "$dir" >/dev/null
-        (cd "$dir" && sha256sum -c --ignore-missing MUTTER-SHA256SUMS) ||
-            die "mutter checksum verification failed"
-    fi
-    echo "installing mutter $avail"
-    update_begin
-    dnf -y --nogpgcheck install "${rpms[@]}"
-    if [ -d "$LOCKDIR" ]; then
-        printf '%s\n' "${installed[@]}" > "$LOCKDIR/65-mutter.list"
-    fi
-    update_end
-    echo "mutter updated; reboot or log out so GNOME Shell loads the new compositor"
-}
-
-configure_flatpak_vaapi() {
-    command -v flatpak >/dev/null 2>&1 || return 0
-    [ -f /usr/lib64/qcom-va-driver-flatpak/qcom_drv_video.so ] || return 0
-    # Strip the obsolete /usr/lib64/qcom-va-driver-flatpak:ro entry (Flatpak
-    # reserves /usr and refuses to share subpaths under it directly).
-    if [ -f /var/lib/flatpak/overrides/global ]; then
-        sed -i 's|/usr/lib64/qcom-va-driver-flatpak:ro;||g' /var/lib/flatpak/overrides/global
-    fi
-    flatpak override --system \
-        --device=all \
-        --filesystem=host-os:ro \
-        --env=LIBVA_DRIVERS_PATH=/run/host/usr/lib64/qcom-va-driver-flatpak \
-        --env=GST_VA_ALL_DRIVERS=1 \
-        --env=GST_PLUGIN_FEATURE_RANK=vah264dec:1000,vah264enc:1000,vah265dec:1000,vah265enc:1000,vavp9dec:1000,vaav1dec:1000
-}
-
-cmd_vaapi() {
-    [ -n "$tag" ] || tag=$DEFAULT_TAG
-    local line name url rpm dir="$STATE/cache/$tag"
-    local inst avail
-    need_root
-    need_cmd dnf
-    need_cmd rpm
-    need_cmd sha256sum
-    line=$(asset_for "$tag" '^qcom-va-driver-[0-9].*\.aarch64\.rpm$') ||
-        die "no qcom-va-driver asset in release $tag"
-    IFS=$'\t' read -r name url <<<"$line"
-    inst=$(installed_evr qcom-va-driver)
-    avail=$(asset_evr qcom-va-driver "$name")
-    if [ "$dry" -eq 1 ]; then
-        echo "would install $name from $tag"
-        echo "would apply system Flatpak VA-API override"
-        return 0
-    fi
-    rpm=$(download_asset "$name" "$url" "$dir")
-    if line=$(asset_for "$tag" '^VAAPI-SHA256SUMS$' 2>/dev/null); then
-        local sname surl
-        IFS=$'\t' read -r sname surl <<<"$line"
-        download_asset "$sname" "$surl" "$dir" >/dev/null
-        (cd "$dir" && sha256sum -c --ignore-missing VAAPI-SHA256SUMS) ||
-            die "vaapi checksum verification failed"
-    fi
-    echo "installing $name"
-    update_begin
-    dnf -y --nogpgcheck install "$rpm"
-    rm -f "$LOCKDIR/50-ffmpeg.list"
-    remove_firefox_policy
-    configure_flatpak_vaapi
-    update_end
-    echo "qcom-va-driver ($avail) installed; system Flatpak VA-API override applied"
-    if command -v v4l2-ctl >/dev/null 2>&1 && [ -e /dev/video17 ]; then
-        if ! v4l2-ctl -d /dev/video17 --list-ctrls 2>/dev/null | grep -q 'display_delay'; then
-            echo "note: running kernel lacks iris decode-order output; flash the latest kernel and reboot before testing VA-API"
-        fi
-    fi
-}
-
 cmd_calib() {
     need_root
     [ -x /usr/libexec/gts9wifi-fingerprint-runtime ] ||
-        die "fingerprint runtime is not installed; run 'gts9wifi-update fingerprint' first"
+        die "fingerprint runtime is not installed; run 'sudo dnf install gts9wifi-fingerprint libfprint' first"
     if [ "$calib_from_device" -eq 1 ] && [ -n "$calib_dir" ]; then
         die "use either --calib or --calib-from-device, not both"
     elif [ "$calib_from_device" -eq 1 ]; then
@@ -1154,96 +445,15 @@ cmd_calib() {
     fi
 }
 
-cmd_all() {
-    need_root
-    local latest=${tag:-$DEFAULT_TAG}
-    local lf_tag=${libfprint_tag:-$DEFAULT_LIBFPRINT_TAG}
-    local fp_tag=${fingerprint_tag:-$DEFAULT_FINGERPRINT_TAG}
-    local up_userspace=0 up_libcamera=0 up_vaapi=0 up_mutter=0 up_fprint=0
-    local inst avail
-
-    inst=$(installed_evr gts9wifi-userspace)
-    avail=$(asset_evr_for "$latest" '^gts9wifi-userspace-.*\.(aarch64|noarch)\.rpm$' gts9wifi-userspace || true)
-    if component_update_available "$inst" "$avail"; then up_userspace=1; fi
-    inst=$(installed_evr gts9wifi-dynpart)
-    avail=$(asset_evr_for "$latest" '^gts9wifi-dynpart-[0-9].*\.aarch64\.rpm$' gts9wifi-dynpart || true)
-    if component_update_available "$inst" "$avail"; then up_userspace=1; fi
-
-    inst=$(installed_evr libcamera)
-    avail=$(asset_evr_for "$latest" '^libcamera-[0-9].*\.aarch64\.rpm$' libcamera || true)
-    if component_update_available "$inst" "$avail"; then up_libcamera=1; fi
-
-    inst=$(installed_evr qcom-va-driver)
-    avail=$(asset_evr_for "$latest" '^qcom-va-driver-[0-9].*\.aarch64\.rpm$' qcom-va-driver || true)
-    if component_update_available "$inst" "$avail"; then up_vaapi=1; fi
-
-    inst=$(installed_evr mutter)
-    avail=$(asset_evr_for "$latest" '^mutter-[0-9].*\.aarch64\.rpm$' mutter || true)
-    if component_update_available "$inst" "$avail"; then up_mutter=1; fi
-
-    inst=$(installed_evr libfprint)
-    avail=$(asset_evr_for "$lf_tag" '^libfprint-[0-9].*\.aarch64\.rpm$' libfprint || true)
-    if component_update_available "$inst" "$avail"; then up_fprint=1; fi
-    inst=$(installed_evr gts9wifi-fingerprint)
-    avail=$(asset_evr_for "$fp_tag" '^gts9wifi-fingerprint-[0-9].*\.aarch64\.rpm$' gts9wifi-fingerprint || true)
-    if component_update_available "$inst" "$avail"; then up_fprint=1; fi
-
-    if [ "$up_userspace$up_libcamera$up_vaapi$up_mutter$up_fprint" = 00000 ]; then
-        echo "all installed components are up to date"
-    elif [ "$dry" -eq 1 ]; then
-        echo "would update:"
-        if [ "$up_userspace" -eq 1 ]; then echo "  userspace/dynpart ($latest)"; fi
-        if [ "$up_libcamera" -eq 1 ]; then echo "  libcamera ($latest)"; fi
-        if [ "$up_vaapi" -eq 1 ]; then echo "  vaapi ($latest)"; fi
-        if [ "$up_mutter" -eq 1 ]; then echo "  mutter ($latest)"; fi
-        if [ "$up_fprint" -eq 1 ]; then echo "  fingerprint/libfprint ($lf_tag, $fp_tag)"; fi
-    else
-        tag=$latest
-        if [ "$up_userspace" -eq 1 ]; then
-            echo "== userspace =="
-            cmd_userspace
-        fi
-        if [ "$up_libcamera" -eq 1 ]; then
-            echo "== libcamera =="
-            cmd_libcamera
-        fi
-        if [ "$up_vaapi" -eq 1 ]; then
-            echo "== vaapi =="
-            cmd_vaapi
-        fi
-        if [ "$up_mutter" -eq 1 ]; then
-            echo "== mutter =="
-            cmd_mutter
-        fi
-        tag=
-        if [ "$up_fprint" -eq 1 ]; then
-            echo "== fingerprint =="
-            cmd_fingerprint
-        fi
-        echo "component updates complete"
-        echo "reboot or log out for libcamera and the GNOME extension"
-    fi
-    inst=$(installed_evr linux-gts9wifi)
-    avail=$(asset_evr_for "$latest" '^linux-gts9wifi-.*\.aarch64\.rpm$' linux-gts9wifi || true)
-    if component_update_available "$inst" "$avail"; then
-        echo "kernel $avail is also available; use the kernel command with --flash"
-    fi
-}
-
 case "$cmd" in
     check) cmd_check ;;
-    check-all) cmd_check_all ;;
-    all) cmd_all ;;
-    userspace) cmd_userspace ;;
-    wifi) need_root; /usr/libexec/gts9wifi-wifi-bdf ;;
-    vaapi) cmd_vaapi ;;
-    ffmpeg) cmd_ffmpeg ;;
-    libcamera) cmd_libcamera ;;
-    mutter) cmd_mutter ;;
-    fingerprint) cmd_fingerprint ;;
-    calib) cmd_calib ;;
     kernel) cmd_kernel ;;
     rollback) cmd_rollback ;;
+    calib) cmd_calib ;;
+    wifi) need_root; /usr/libexec/gts9wifi-wifi-bdf ;;
+    all|check-all|userspace|vaapi|ffmpeg|libcamera|mutter|fingerprint)
+        die "command '$cmd' removed; userspace packages are now updated via DNF: sudo dnf upgrade"
+        ;;
     -h|--help|help) usage ;;
     *) die "unknown command: $cmd" ;;
 esac
