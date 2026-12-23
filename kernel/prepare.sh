@@ -286,14 +286,19 @@ scripts/kconfig/merge_config.sh -m .config "$here/files/config-gts9wifi.fragment
 unset LDFLAGS
 make ARCH=arm64 LLVM=1 olddefconfig
 
-# Linux 7.4 removed the C Binder driver; CONFIG_ANDROID_BINDER_IPC now requires
-# CONFIG_RUST, and the EL721 fingerprint stack (ctxmgr) depends on /dev/vndbinder.
-for sym in CONFIG_RUST CONFIG_ANDROID_BINDER_IPC; do
-    grep -q "^${sym}=y$" .config || {
-        echo "ERROR: ${sym}=y missing from .config after olddefconfig" >&2
-        exit 1
-    }
-done
+# Linux 7.4 removed the C Binder driver; Binder now lives under
+# CONFIG_ANDROID_BINDER_IPC_RUST (requires CONFIG_RUST), and the EL721
+# fingerprint stack (ctxmgr) depends on /dev/vndbinder.
+echo ">>> Binder/Rust config after olddefconfig:"
+grep -E '^(# )?CONFIG_(RUST|ANDROID_BINDER)' .config || true
+grep -q '^CONFIG_RUST=y$' .config || {
+    echo "ERROR: CONFIG_RUST=y missing from .config after olddefconfig" >&2
+    exit 1
+}
+grep -qE '^CONFIG_ANDROID_BINDER_IPC(_RUST)?=y$' .config || {
+    echo "ERROR: CONFIG_ANDROID_BINDER_IPC(=y) / CONFIG_ANDROID_BINDER_IPC_RUST(=y) missing from .config after olddefconfig" >&2
+    exit 1
+}
 grep -q '^CONFIG_ANDROID_BINDER_DEVICES=.*vndbinder' .config || {
     echo "ERROR: vndbinder missing from CONFIG_ANDROID_BINDER_DEVICES after olddefconfig" >&2
     exit 1
