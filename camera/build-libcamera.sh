@@ -17,7 +17,7 @@
 # keeps being signed by the package build.
 set -euxo pipefail
 
-srpm_url=https://kojipkgs.fedoraproject.org/packages/libcamera/0.7.2/2.fc44/src/libcamera-0.7.2-2.fc44.src.rpm
+srpm_url=https://kojipkgs.fedoraproject.org/packages/libcamera/0.7.2/6.fc45/src/libcamera-0.7.2-6.fc45.src.rpm
 patch=/work/camera/gts9wifi-libcamera-0.7.2.patch
 patch2=/work/camera/gts9wifi-libcamera-camss-concurrent.patch
 patch3=/work/camera/gts9wifi-libcamera-awb-unclipped.patch
@@ -30,7 +30,7 @@ out=/work/out-camera
 dnf -y install rpm-build dnf5-plugins curl bzip2 tar findutils
 
 curl -fsSL -o /tmp/libcamera.src.rpm "$srpm_url"
-rpm -i /tmp/libcamera.src.rpm
+rpm -i --nosignature /tmp/libcamera.src.rpm
 dnf -y builddep /root/rpmbuild/SPECS/libcamera.spec
 
 cp "$patch" "$patch2" "$patch3" "$patch4" "$patch5" "$patch6" "$patch7" /root/rpmbuild/SOURCES/
@@ -42,7 +42,7 @@ sed -i '/^Patch05:/a Patch06: gts9wifi-libcamera-af-gentle.patch' "$spec"
 sed -i '/^Patch06:/a Patch07: gts9wifi-libcamera-clean-sizes.patch' "$spec"
 sed -i '/^Patch07:/a Patch08: gts9wifi-libcamera-argb-only.patch' "$spec"
 sed -i '/^Patch08:/a Patch09: gts9wifi-libcamera-denoise-awb.patch' "$spec"
-sed -i 's/^Release:.*/Release: 3%{?dist}.gts9wifi12/' "$spec"
+sed -i 's/^Release:.*/Release: 7%{?dist}.gts9wifi12/' "$spec"
 
 rpmbuild -bb "$spec"
 
