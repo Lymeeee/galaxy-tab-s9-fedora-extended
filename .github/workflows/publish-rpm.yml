@@ -27,7 +27,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: rpm-repo-publish
+  group: rpm-repo-publish-${{ inputs.artifact_name }}
   cancel-in-progress: false
 
 jobs:
@@ -56,35 +56,55 @@ jobs:
           git -C pages config user.name "github-actions[bot]"
           git -C pages config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-      - name: Update repository and regenerate repodata
+      - name: Update repository, regenerate repodata, and push with retry
         env:
           CHANNEL: ${{ inputs.channel }}
           ARCH: ${{ inputs.arch }}
           KEEP_VERSIONS: ${{ inputs.keep_versions }}
+          ARTIFACT_NAME: ${{ inputs.artifact_name }}
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
         run: |
-          docker run --rm --platform linux/arm64 \
-            -v "$PWD/incoming:/incoming:ro" \
-            -v "$PWD/pages:/pages" \
-            -e CHANNEL \
-            -e ARCH \
-            -e KEEP_VERSIONS \
-            quay.io/fedora/fedora:45 \
-            bash -euo pipefail -c '
-              dnf -y -q install createrepo_c python3-rpm >/dev/null
-              dest="/pages/${CHANNEL}/${ARCH}"
-              mkdir -p "$dest"
+          set -euo pipefail
+          repo_url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          for attempt in 1 2 3 4 5 6; do
+            if [ "$attempt" -gt 1 ]; then
+              sleep $((attempt * 2 + RANDOM % 4))
+              rm -rf pages
+              if git ls-remote --exit-code --heads "$repo_url" gh-pages >/dev/null 2>&1; then
+                git clone --depth 1 --branch gh-pages "$repo_url" pages
+              else
+                mkdir -p pages
+                git -C pages init -b gh-pages
+                git -C pages remote add origin "$repo_url"
+              fi
+              git -C pages config user.name "github-actions[bot]"
+              git -C pages config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            fi
 
-              # Copy only runtime binary RPMs (skip src, debuginfo, debugsource).
-              find /incoming -type f -name "*.rpm" \
-                ! -name "*.src.rpm" \
-                ! -name "*-debuginfo-*.rpm" \
-                ! -name "*-debugsource-*.rpm" \
-                -exec cp -f {} "$dest/" \;
+            docker run --rm --platform linux/arm64 \
+              -v "$PWD/incoming:/incoming:ro" \
+              -v "$PWD/pages:/pages" \
+              -e CHANNEL \
+              -e ARCH \
+              -e KEEP_VERSIONS \
+              quay.io/fedora/fedora:45 \
+              bash -euo pipefail -c '
+                dnf -y -q install createrepo_c python3-rpm >/dev/null
+                dest="/pages/${CHANNEL}/${ARCH}"
+                mkdir -p "$dest"
 
-              python3 - "$dest" "$KEEP_VERSIONS" <<'\''PY'\''
+                # Copy only runtime binary RPMs (skip src, debuginfo, debugsource).
+                find /incoming -type f -name "*.rpm" \
+                  ! -name "*.src.rpm" \
+                  ! -name "*-debuginfo-*.rpm" \
+                  ! -name "*-debugsource-*.rpm" \
+                  -exec cp -f {} "$dest/" \;
+
+                python3 - "$dest" "$KEEP_VERSIONS" <<'\''PY'\''
           import os
           import sys
           from collections import defaultdict
+          from functools import cmp_to_key
           import rpm
 
           dest = sys.argv[1]
@@ -107,8 +127,6 @@ jobs:
               by_name[(name, arch)].append(((epoch, ver, rel), path))
 
           for (name, arch), items in sorted(by_name.items()):
-              # Sort newest EVR first using RPM native comparison.
-              from functools import cmp_to_key
               items.sort(
                   key=cmp_to_key(lambda a, b: rpm.labelCompare(b[0], a[0]))
               )
@@ -117,15 +135,11 @@ jobs:
                   os.unlink(path)
           PY
 
-              createrepo_c --update --workers 2 "$dest"
-            '
+                createrepo_c --update --workers 2 "$dest"
+              '
 
-      - name: Write landing page and gts9wifi.repo if missing
-        env:
-          CHANNEL: ${{ inputs.channel }}
-        run: |
-          if [ ! -f pages/index.html ]; then
-            cat > pages/index.html <<'HTML'
+            if [ ! -f pages/index.html ]; then
+              cat > pages/index.html <<'HTML'
           <!doctype html>
           <html lang="en">
           <head>
@@ -140,8 +154,8 @@ jobs:
           </body>
           </html>
           HTML
-          fi
-          cat > pages/gts9wifi.repo <<REPO
+            fi
+            cat > pages/gts9wifi.repo <<REPO
           [gts9wifi]
           name=Galaxy Tab S9 Wi-Fi (Fedora 45)
           baseurl=https://lymeeee.github.io/galaxy-tab-s9-fedora-extended/${CHANNEL}/\$basearch/
@@ -151,15 +165,19 @@ jobs:
           priority=10
           metadata_expire=30m
           REPO
-          touch pages/.nojekyll
+            touch pages/.nojekyll
 
-      - name: Commit and push gh-pages
-        run: |
-          cd pages
-          git add -A
-          if git diff --cached --quiet; then
-            echo "No repository changes to commit."
-            exit 0
-          fi
-          git commit -m "repo: publish ${{ inputs.artifact_name }} (${{ inputs.channel }}/${{ inputs.arch }})"
-          git push origin gh-pages
+            (
+              cd pages
+              git add -A
+              if git diff --cached --quiet; then
+                echo "No repository changes to commit."
+                exit 0
+              fi
+              git commit -m "repo: publish ${ARTIFACT_NAME} (${CHANNEL}/${ARCH})"
+              git push origin gh-pages
+            ) && exit 0
+            echo "push race detected (attempt ${attempt}/6); retrying..." >&2
+          done
+          echo "failed to push gh-pages after 6 attempts" >&2
+          exit 1
