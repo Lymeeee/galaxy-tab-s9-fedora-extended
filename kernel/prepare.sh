@@ -286,6 +286,19 @@ scripts/kconfig/merge_config.sh -m .config "$here/files/config-gts9wifi.fragment
 unset LDFLAGS
 make ARCH=arm64 LLVM=1 olddefconfig
 
+# Linux 7.4 removed the C Binder driver; CONFIG_ANDROID_BINDER_IPC now requires
+# CONFIG_RUST, and the EL721 fingerprint stack (ctxmgr) depends on /dev/vndbinder.
+for sym in CONFIG_RUST CONFIG_ANDROID_BINDER_IPC; do
+    grep -q "^${sym}=y$" .config || {
+        echo "ERROR: ${sym}=y missing from .config after olddefconfig" >&2
+        exit 1
+    }
+done
+grep -q '^CONFIG_ANDROID_BINDER_DEVICES=.*vndbinder' .config || {
+    echo "ERROR: vndbinder missing from CONFIG_ANDROID_BINDER_DEVICES after olddefconfig" >&2
+    exit 1
+}
+
 for sym in CONFIG_QCOM_SPSS CONFIG_QCOM_GLINK_SPSS CONFIG_QCOM_SPCOM \
            CONFIG_QCOM_SPSS_UTILS CONFIG_QCOM_SPSS_IRQ CONFIG_DMABUF_HEAPS_SP_HLOS; do
     grep -q "^${sym}=m$" .config || {
