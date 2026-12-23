@@ -541,38 +541,6 @@ class Settings(Adw.Application):
             self.enable_rpmfusion)
         page.add(repositories)
 
-        protection = Adw.PreferencesGroup(title='保护')
-        self.protect_row = Adw.SwitchRow(
-            title='保护不可升级的包',
-            subtitle='固定系统版本，内核以及魔改过的驱动包'
-                     '保证你安心运行系统更新也不会重启就崩',
-            active=self.protect_enabled())
-        guard = {'busy': False}
-
-        def protect_toggled(row, _pspec, guard=guard):
-            if guard['busy']:
-                return
-            action = 'on' if row.get_active() else 'off'
-            guard['busy'] = True
-            row.set_sensitive(False)
-
-            def worker():
-                result = run(['pkexec', PROTECT, action], timeout=30)
-                GLib.idle_add(finish, result)
-
-            def finish(result):
-                row.set_sensitive(True)
-                if result is None or result.returncode != 0:
-                    row.set_active(self.protect_enabled())
-                guard['busy'] = False
-                return False
-
-            threading.Thread(target=worker, daemon=True).start()
-
-        self.protect_row.connect('notify::active', protect_toggled)
-        protection.add(self.protect_row)
-        page.add(protection)
-
         locale = Adw.PreferencesGroup(title='语言')
         self.action_row(locale, '简体中文',
             '安装zh_CN语言包，设置系统语言和 GNOME 区域，并重装缺少中文'
@@ -799,6 +767,37 @@ class Settings(Adw.Application):
             '恢复最近一次系统分区及内核备份。',
             '回滚', self.rollback_boot, destructive=True)
         page.add(kernel)
+
+        protection = Adw.PreferencesGroup(title='保护')
+        self.protect_row = Adw.SwitchRow(
+            title='保护不可升级的包',
+            subtitle='固定系统版本、内核、固件及未入源的传感器栈，安心运行 dnf upgrade',
+            active=self.protect_enabled())
+        guard = {'busy': False}
+
+        def protect_toggled(row, _pspec, guard=guard):
+            if guard['busy']:
+                return
+            action = 'on' if row.get_active() else 'off'
+            guard['busy'] = True
+            row.set_sensitive(False)
+
+            def worker():
+                result = run(['pkexec', PROTECT, action], timeout=30)
+                GLib.idle_add(finish, result)
+
+            def finish(result):
+                row.set_sensitive(True)
+                if result is None or result.returncode != 0:
+                    row.set_active(self.protect_enabled())
+                guard['busy'] = False
+                return False
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        self.protect_row.connect('notify::active', protect_toggled)
+        protection.add(self.protect_row)
+        page.add(protection)
 
         self.add_logging_group(page)
         return page
