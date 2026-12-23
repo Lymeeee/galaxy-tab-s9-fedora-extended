@@ -31,10 +31,10 @@ Signed-off-by: Xilin Wu <sophon@radxa.com>
 diff --git a/drivers/media/platform/qcom/iris/iris_ctrls.c b/drivers/media/platform/qcom/iris/iris_ctrls.c
 --- a/drivers/media/platform/qcom/iris/iris_ctrls.c
 +++ b/drivers/media/platform/qcom/iris/iris_ctrls.c
-@@ -156,6 +156,10 @@ static enum platform_inst_fw_cap_type iris_get_cap_id(u32 id)
- 		return LAYER5_BITRATE_HEVC;
- 	case V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME:
- 		return REQUEST_SYNC_FRAME;
+@@ -162,6 +162,10 @@ static enum platform_inst_fw_cap_type iris_get_cap_id(u32 id)
+ 		return SLICE_MAX_BYTES;
+ 	case V4L2_CID_MPEG_VIDEO_MULTI_SLICE_MAX_MB:
+ 		return SLICE_MAX_MB;
 +	case V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE:
 +		return DISPLAY_DELAY_ENABLE;
 +	case V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY:
@@ -42,10 +42,10 @@ diff --git a/drivers/media/platform/qcom/iris/iris_ctrls.c b/drivers/media/platf
  	default:
  		return INST_FW_CAP_MAX;
  	}
-@@ -300,6 +304,10 @@ static u32 iris_get_v4l2_id(enum platform_inst_fw_cap_type cap_id)
- 		return V4L2_CID_MPEG_VIDEO_HEVC_HIER_CODING_L5_BR;
- 	case REQUEST_SYNC_FRAME:
- 		return V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME;
+@@ -313,6 +317,10 @@ static u32 iris_get_v4l2_id(enum platform_inst_fw_cap_type cap_id)
+ 		return V4L2_CID_MPEG_VIDEO_MULTI_SLICE_MAX_BYTES;
+ 	case SLICE_MAX_MB:
+ 		return V4L2_CID_MPEG_VIDEO_MULTI_SLICE_MAX_MB;
 +	case DISPLAY_DELAY_ENABLE:
 +		return V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE;
 +	case DISPLAY_DELAY:
@@ -160,10 +160,11 @@ diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen2_defines.h b/drivers/
 diff --git a/drivers/media/platform/qcom/iris/iris_platform_common.h b/drivers/media/platform/qcom/iris/iris_platform_common.h
 --- a/drivers/media/platform/qcom/iris/iris_platform_common.h
 +++ b/drivers/media/platform/qcom/iris/iris_platform_common.h
-@@ -185,6 +185,8 @@ enum platform_inst_fw_cap_type {
- 	LAYER5_BITRATE_HEVC,
- 	REQUEST_SYNC_FRAME,
+@@ -210,7 +210,9 @@ enum platform_inst_fw_cap_type {
  	TIME_DELTA_BASED_RC,
+ 	SLICE_MODE,
+ 	SLICE_MAX_BYTES,
+ 	SLICE_MAX_MB,
 +	DISPLAY_DELAY_ENABLE,
 +	DISPLAY_DELAY,
  	INST_FW_CAP_MAX,

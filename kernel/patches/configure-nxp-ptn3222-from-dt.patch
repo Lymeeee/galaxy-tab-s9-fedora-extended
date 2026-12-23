@@ -85,14 +85,14 @@ index 6cb79b5c4..9fc82f0d1 100644
  }
  
  static int ptn3222_exit(struct phy *phy)
-@@ -64,13 +98,34 @@ static int ptn3222_probe(struct i2c_client *client)
+@@ -62,13 +96,34 @@ static int ptn3222_probe(struct i2c_client *client)
  	struct device *dev = &client->dev;
  	struct phy_provider *phy_provider;
  	struct ptn3222 *ptn3222;
 -	int ret;
 +	int count, ret;
  
- 	ptn3222 = devm_kzalloc(dev, sizeof(*ptn3222), GFP_KERNEL);
+ 	ptn3222 = devm_kzalloc_obj(dev, *ptn3222);
  	if (!ptn3222)
  		return -ENOMEM;
  

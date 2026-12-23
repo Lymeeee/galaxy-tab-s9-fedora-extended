@@ -28,7 +28,7 @@ Signed-off-by: Lymeeee <mr_xunyu@163.com>
 diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
 --- a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
 +++ b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
-@@ -4260,15 +4260,10 @@ static int qmp_combo_usb_power_on(struct
+@@ -4407,15 +4407,10 @@ static int qmp_combo_usb_power_on(struct phy *phy)
  			PHY_INIT_COMPLETE_TIMEOUT);
  	if (ret) {
  		dev_err(qmp->dev, "phy initialization timed-out\n");
@@ -45,7 +45,7 @@ diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c b/drivers/phy/qualcomm/ph
  }
  
  static int qmp_combo_usb_power_off(struct phy *phy)
-@@ -4427,6 +4422,11 @@ static int __maybe_unused qmp_combo_runt
+@@ -4722,6 +4717,11 @@ static int __maybe_unused qmp_combo_runtime_suspend(struct device *dev)
  		return 0;
  	}
  
@@ -57,47 +57,71 @@ diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c b/drivers/phy/qualcomm/ph
  	qmp_combo_enable_autonomous_mode(qmp);
  
  	clk_disable_unprepare(qmp->pipe_clk);
-@@ -4778,10 +4778,15 @@ static int qmp_combo_typec_switch_set(st
+@@ -5072,6 +5072,7 @@ static int qmp_combo_typec_switch_set(struct typec_switch_dev *sw,
  {
  	struct qmp_combo *qmp = typec_switch_get_drvdata(sw);
  	const struct qmp_phy_cfg *cfg = qmp->cfg;
 +	int ret;
  
+ 	if (qmp->qmpphy_mode == QMPPHY_MODE_USB4) {
+ 		/* QMPPHY has no orientation handling in USB4 mode, don't cache the setting */
+@@ -5082,7 +5083,11 @@ static int qmp_combo_typec_switch_set(struct typec_switch_dev *sw,
  	if (orientation == qmp->orientation || orientation == TYPEC_ORIENTATION_NONE)
  		return 0;
  
+-	guard(mutex)(&qmp->phy_mutex);
 +	ret = pm_runtime_resume_and_get(qmp->dev);
 +	if (ret)
 +		return ret;
 +
- 	mutex_lock(&qmp->phy_mutex);
++	mutex_lock(&qmp->phy_mutex);
  	qmp->orientation = orientation;
  
-@@ -4798,6 +4803,8 @@ static int qmp_combo_typec_switch_set(st
+ 	if (qmp->init_count) {
+@@ -5096,6 +5101,9 @@ static int qmp_combo_typec_switch_set(struct typec_switch_dev *sw,
+ 		if (qmp->dp_init_count)
+ 			cfg->dp_aux_init(qmp);
  	}
- 	mutex_unlock(&qmp->phy_mutex);
- 
-+	pm_runtime_put(qmp->dev);
++	mutex_unlock(&qmp->phy_mutex);
 +
++	pm_runtime_put(qmp->dev);
+ 
  	return 0;
  }
- 
-@@ -4807,8 +4814,13 @@ static int qmp_combo_typec_mux_set(struc
- 	const struct qmp_phy_cfg *cfg = qmp->cfg;
+@@ -5105,8 +5113,13 @@ static int qmp_combo_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_s
+ 	struct qmp_combo *qmp = typec_mux_get_drvdata(mux);
  	enum qmpphy_mode new_mode;
  	unsigned int svid;
 +	int ret;
-+
+ 
+-	guard(mutex)(&qmp->phy_mutex);
 +	ret = pm_runtime_resume_and_get(qmp->dev);
 +	if (ret)
 +		return ret;
- 
--	guard(mutex)(&qmp->phy_mutex);
++
 +	mutex_lock(&qmp->phy_mutex);
  
  	if (state->alt)
  		svid = state->alt->svid;
-@@ -4839,12 +4851,12 @@ static int qmp_combo_typec_mux_set(struc
+@@ -5126,7 +5139,7 @@ static int qmp_combo_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_s
+ 	 * will initialize it in the right mode.
+ 	 */
+ 	if (qmp->usb4_init_count)
+-		return 0;
++		goto out_unlock;
+ 
+ 	/*
+ 	 * Explicitly ignore TBT/USB4 mode requests that may come if the USB4 PHY hasn't been
+@@ -5134,7 +5147,7 @@ static int qmp_combo_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_s
+ 	 * lacking USB4 support.
+ 	 */
+ 	if (svid == USB_TYPEC_TBT_SID || (!state->alt && state->mode == TYPEC_MODE_USB4))
+-		return 0;
++		goto out_unlock;
+ 
+ 	if (svid == USB_TYPEC_DP_SID) {
+ 		switch (state->mode) {
+@@ -5160,18 +5173,23 @@ static int qmp_combo_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_s
  
  	if (new_mode == qmp->qmpphy_mode) {
  		dev_dbg(qmp->dev, "typec_mux_set: same qmpphy mode, bail out\n");
@@ -111,15 +135,17 @@ diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c b/drivers/phy/qualcomm/ph
 +		goto out_unlock;
  	}
  
- 	dev_dbg(qmp->dev, "typec_mux_set: switching from qmpphy mode %d to %d\n",
-@@ -4881,6 +4893,10 @@ static int qmp_combo_typec_mux_set(struc
- 		}
- 	}
+ 	/* The mux still receives Type-C events, even if all PHYs are uninitialized */
+ 	if (!qmp->init_count)
+-		return 0;
++		goto out_unlock;
  
+-	return qmp_combo_reconfigure_phy(qmp, new_mode);
++	ret = qmp_combo_reconfigure_phy(qmp, new_mode);
++
 +out_unlock:
 +	mutex_unlock(&qmp->phy_mutex);
 +	pm_runtime_put(qmp->dev);
-+
- 	return 0;
++	return ret;
  }
  

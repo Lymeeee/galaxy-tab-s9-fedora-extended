@@ -4,11 +4,11 @@
 # APKBUILD package() to RPM.
 %define flavor gts9wifi
 %define debug_package %{nil}
-%define kversion 7.3.6
+%define kversion 7.4.0
 %{!?buildid: %global buildid 0.1}
 
 Name:           linux-%{flavor}
-Version:        7.3.6
+Version:        7.4.0
 Release:        %{buildid}%{?dist}
 Summary:        Mainline Linux kernel for Samsung Galaxy Tab S9 Wi-Fi (gts9wifi)
 License:        GPL-2.0-only

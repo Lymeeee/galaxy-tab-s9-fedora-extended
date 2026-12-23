@@ -13,15 +13,14 @@ resume.
 
 --- a/drivers/mailbox/qcom-ipcc.c
 +++ b/drivers/mailbox/qcom-ipcc.c
-@@ -287,6 +287,7 @@ static int qcom_ipcc_probe(struct platform_device *pdev)
+@@ -287,5 +287,6 @@ static int qcom_ipcc_probe(struct platform_device *pdev)
+ 	struct qcom_ipcc *ipcc;
  	u32 config_value;
- 	static int id;
- 	char *name;
 +	unsigned long irqflags = IRQF_TRIGGER_HIGH | IRQF_NO_THREAD;
  	int ret;
  
- 	ipcc = devm_kzalloc(&pdev->dev, sizeof(*ipcc), GFP_KERNEL);
-@@ -329,9 +330,12 @@ static int qcom_ipcc_probe(struct platform_device *pdev)
+ 	ipcc = devm_kzalloc_obj(&pdev->dev, *ipcc);
+@@ -324,9 +325,12 @@ static int qcom_ipcc_probe(struct platform_device *pdev)
  	if (ret)
  		goto err_mbox;
  
@@ -31,8 +30,8 @@ resume.
 +
  	ret = devm_request_irq(&pdev->dev, ipcc->irq, qcom_ipcc_irq_fn,
 -			       IRQF_TRIGGER_HIGH | IRQF_NO_SUSPEND |
--			       IRQF_NO_THREAD, name, ipcc);
-+			       irqflags, name, ipcc);
+-			       IRQF_NO_THREAD, dev_name(&pdev->dev), ipcc);
++			       irqflags, dev_name(&pdev->dev), ipcc);
  	if (ret < 0)
  		goto err_mbox;
  
