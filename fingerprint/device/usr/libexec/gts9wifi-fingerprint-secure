@@ -39,6 +39,8 @@ LOG = Path('/var/log/gts9wifi-fingerprint-secure')
 OWNER = '/usr/libexec/gts9wifi-fingerprint-secure-owner'
 # This vendor's spdaemon waits for a context manager on /dev/vndbinder.
 CTXMGR = '/usr/libexec/gts9wifi-binder-ctxmgr'
+BINDERFS = Path('/dev/binderfs')
+VNDBINDER = Path('/dev/vndbinder')
 # This port's own bionic LD_PRELOAD shims (fingerprint/*.c); runtime/ holds
 # only what is copied from the tablet's Android partitions.
 SHIMS = Path('/usr/lib/gts9wifi/fingerprint')
@@ -155,6 +157,29 @@ def daemon_argv(name):
             str(RUNTIME / 'bin/linker64'), str(RUNTIME / 'bin' / name)]
 
 
+def ensure_vndbinder():
+    """Expose /dev/vndbinder on Linux 7.4+ Rust Binder kernels.
+
+    Unlike the legacy C driver, CONFIG_ANDROID_BINDER_IPC_RUST only provides
+    binderfs and does not register static /dev/*binder misc devices.
+    """
+    if VNDBINDER.exists():
+        return
+    mounted = any(
+        len(parts) >= 3 and parts[1] == str(BINDERFS) and parts[2] == 'binder'
+        for parts in (line.split() for line in Path('/proc/mounts').read_text().splitlines())
+    )
+    if not BINDERFS.joinpath('vndbinder').exists() and not mounted:
+        BINDERFS.mkdir(mode=0o755, exist_ok=True)
+        subprocess.check_call(['mount', '-t', 'binder', 'binder', str(BINDERFS)], timeout=10)
+    target = BINDERFS / 'vndbinder'
+    if not target.exists():
+        raise RuntimeError(f'{target} missing after mounting binderfs')
+    if VNDBINDER.is_symlink() or VNDBINDER.exists():
+        VNDBINDER.unlink()
+    VNDBINDER.symlink_to(target)
+
+
 def boot():
     if os.geteuid() != 0:
         raise RuntimeError('root required')
@@ -196,6 +221,7 @@ def boot():
         real = list(Path('/sys/devices').glob('**/spss_utils*/firmware_name'))
         name_file.write_text(real[0].read_text() if real else 'spss1p.mdt\n')
         env = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin'}
+        ensure_vndbinder()
         with (LOG / 'ctxmgr.log').open('wb') as log:
             children.append(subprocess.Popen([CTXMGR, '/dev/vndbinder'],
                 stdin=subprocess.DEVNULL, stdout=log, stderr=log))
