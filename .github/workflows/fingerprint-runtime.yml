@@ -32,6 +32,13 @@ jobs:
             quay.io/fedora/fedora:45 \
             bash /work/fingerprint/build-runtime-rpm.sh
 
+      - name: Upload runtime RPM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gts9wifi-fingerprint-rpms
+          path: out-fingerprint/*.rpm
+          retention-days: 7
+
       - name: Publish to the named release
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
@@ -44,3 +51,12 @@ jobs:
               --notes "EL721 secure-start runtime for the Galaxy Tab S9 Wi-Fi."
           gh release upload "$REL" --clobber \
             out-fingerprint/*.rpm out-fingerprint/SHA256SUMS out-fingerprint/BUILD-METADATA.txt
+
+  publish-repo:
+    needs: build-runtime
+    uses: ./.github/workflows/publish-rpm.yml
+    with:
+      artifact_name: gts9wifi-fingerprint-rpms
+      channel: f45
+      arch: aarch64
+      keep_versions: 2

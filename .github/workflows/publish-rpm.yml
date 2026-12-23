@@ -1,0 +1,165 @@
+name: Publish RPM to GitHub Pages DNF repo
+
+on:
+  workflow_call:
+    inputs:
+      artifact_name:
+        description: "Name of the workflow artifact containing *.rpm files"
+        required: true
+        type: string
+      channel:
+        description: "Repository channel directory (e.g. f45)"
+        required: false
+        default: "f45"
+        type: string
+      arch:
+        description: "Repository architecture directory (e.g. aarch64)"
+        required: false
+        default: "aarch64"
+        type: string
+      keep_versions:
+        description: "Maximum number of versions to keep per package name"
+        required: false
+        default: 2
+        type: number
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rpm-repo-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - name: Download built RPM artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: incoming
+
+      - name: Checkout or initialize gh-pages branch
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+        run: |
+          repo_url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git ls-remote --exit-code --heads "$repo_url" gh-pages >/dev/null 2>&1; then
+            git clone --depth 1 --branch gh-pages "$repo_url" pages
+          else
+            mkdir -p pages
+            git -C pages init -b gh-pages
+            git -C pages remote add origin "$repo_url"
+          fi
+          git -C pages config user.name "github-actions[bot]"
+          git -C pages config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Update repository and regenerate repodata
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          ARCH: ${{ inputs.arch }}
+          KEEP_VERSIONS: ${{ inputs.keep_versions }}
+        run: |
+          docker run --rm --platform linux/arm64 \
+            -v "$PWD/incoming:/incoming:ro" \
+            -v "$PWD/pages:/pages" \
+            -e CHANNEL \
+            -e ARCH \
+            -e KEEP_VERSIONS \
+            quay.io/fedora/fedora:45 \
+            bash -euo pipefail -c '
+              dnf -y -q install createrepo_c python3-rpm >/dev/null
+              dest="/pages/${CHANNEL}/${ARCH}"
+              mkdir -p "$dest"
+
+              # Copy only runtime binary RPMs (skip src, debuginfo, debugsource).
+              find /incoming -type f -name "*.rpm" \
+                ! -name "*.src.rpm" \
+                ! -name "*-debuginfo-*.rpm" \
+                ! -name "*-debugsource-*.rpm" \
+                -exec cp -f {} "$dest/" \;
+
+              python3 - "$dest" "$KEEP_VERSIONS" <<'\''PY'\''
+          import os
+          import sys
+          from collections import defaultdict
+          import rpm
+
+          dest = sys.argv[1]
+          keep = max(1, int(sys.argv[2]))
+          ts = rpm.TransactionSet()
+          ts.setVSFlags(rpm._RPMVSF_NOSIGNATURES | rpm._RPMVSF_NODIGESTS)
+
+          by_name = defaultdict(list)
+          for entry in sorted(os.listdir(dest)):
+              if not entry.endswith(".rpm"):
+                  continue
+              path = os.path.join(dest, entry)
+              with open(path, "rb") as fd:
+                  hdr = ts.hdrFromFdno(fd.fileno())
+              name = hdr[rpm.RPMTAG_NAME]
+              epoch = str(hdr[rpm.RPMTAG_EPOCH] or 0)
+              ver = hdr[rpm.RPMTAG_VERSION]
+              rel = hdr[rpm.RPMTAG_RELEASE]
+              arch = hdr[rpm.RPMTAG_ARCH]
+              by_name[(name, arch)].append(((epoch, ver, rel), path))
+
+          for (name, arch), items in sorted(by_name.items()):
+              # Sort newest EVR first using RPM native comparison.
+              from functools import cmp_to_key
+              items.sort(
+                  key=cmp_to_key(lambda a, b: rpm.labelCompare(b[0], a[0]))
+              )
+              for (_, path) in items[keep:]:
+                  print(f"pruning old package: {os.path.basename(path)}")
+                  os.unlink(path)
+          PY
+
+              createrepo_c --update --workers 2 "$dest"
+            '
+
+      - name: Write landing page and gts9wifi.repo if missing
+        env:
+          CHANNEL: ${{ inputs.channel }}
+        run: |
+          if [ ! -f pages/index.html ]; then
+            cat > pages/index.html <<'HTML'
+          <!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <title>Galaxy Tab S9 Wi-Fi Fedora RPM Repository</title>
+          </head>
+          <body>
+            <h1>Galaxy Tab S9 Wi-Fi Fedora RPM Repository</h1>
+            <p>Install the repository config:</p>
+            <pre>sudo curl -fsSL https://lymeeee.github.io/galaxy-tab-s9-fedora-extended/gts9wifi.repo -o /etc/yum.repos.d/gts9wifi.repo
+          sudo dnf upgrade</pre>
+          </body>
+          </html>
+          HTML
+          fi
+          cat > pages/gts9wifi.repo <<REPO
+          [gts9wifi]
+          name=Galaxy Tab S9 Wi-Fi (Fedora 45)
+          baseurl=https://lymeeee.github.io/galaxy-tab-s9-fedora-extended/${CHANNEL}/\$basearch/
+          enabled=1
+          gpgcheck=0
+          repo_gpgcheck=0
+          priority=10
+          metadata_expire=30m
+          REPO
+          touch pages/.nojekyll
+
+      - name: Commit and push gh-pages
+        run: |
+          cd pages
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No repository changes to commit."
+            exit 0
+          fi
+          git commit -m "repo: publish ${{ inputs.artifact_name }} (${{ inputs.channel }}/${{ inputs.arch }})"
+          git push origin gh-pages
