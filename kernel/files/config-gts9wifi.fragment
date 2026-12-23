@@ -265,9 +265,10 @@ CONFIG_VIDEO_DEV=y
 CONFIG_SM_VIDEOCC_8550=y
 CONFIG_VIDEO_QCOM_IRIS=y
 
-# Rust is not needed for the bring-up kernel and would couple the build to a
-# newer toolchain than Ubuntu 24.04 currently ships.
-# CONFIG_RUST is not set
+# Linux 7.4 removed the legacy C Binder driver; CONFIG_ANDROID_BINDER_IPC now
+# requires Rust, and the EL721 fingerprint stack (ctxmgr) depends on
+# /dev/vndbinder.
+CONFIG_RUST=y
 CONFIG_DRM_DISPLAY_HELPER=y
 CONFIG_DRM_DISPLAY_DP_HELPER=y
 CONFIG_DRM_DISPLAY_DSC_HELPER=y
