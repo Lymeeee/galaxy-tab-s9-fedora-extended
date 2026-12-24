@@ -2,9 +2,9 @@
 #pragma once
 #include <glib.h>
 
-/* HBM is already active for the whole auth session; allow a short settle
- * after the compositor presents the solid white aperture frame. */
-#define EL721_LIGHT_SETTLE_US (40 * 1000)
+/* HBM is already active for the whole auth session; allow the OLED aperture
+ * frame and panel FOD circle command to settle before optical capture. */
+#define EL721_LIGHT_SETTLE_US (80 * 1000)
 #define EL721_POLL_MS 20
 #define EL721_PRESENT_POLL_MS 5
 

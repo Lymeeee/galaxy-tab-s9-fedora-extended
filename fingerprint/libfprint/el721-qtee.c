@@ -99,7 +99,9 @@
 #define CONTROL_SELECT_MODEL 88U
 #define CONTROL_LATE_TEMPLATE_UPDATE 89U
 #define LATE_TEMPLATE_UPDATE_MAX 0x226000U
-#define EL721_MODEL "X916"
+#define EL721_MODEL_SYSFS "/sys/devices/platform/egis-el721/model"
+#define EL721_MODEL_FALLBACK "X716"
+#define EL721_MODEL_LEGACY "X916"
 #define EL721_MODEL_FIELD 10U
 #define EL721_BDS_MAX (4U * 1024U * 1024U)
 #define EL721_BDS_CHUNK 0x3000U
@@ -2441,6 +2443,83 @@ el721_qtee_load_bds (El721Qtee *session, GError **error)
   return TRUE;
 }
 
+static void
+load_model_code (gchar model[EL721_MODEL_FIELD])
+{
+  const gchar *override = g_getenv ("EL721_MODEL");
+  g_autofree gchar *contents = NULL;
+  const gchar *selected = EL721_MODEL_FALLBACK;
+
+  memset (model, 0, EL721_MODEL_FIELD);
+  if (override && override[0])
+    {
+      selected = override;
+    }
+  else if (g_file_get_contents (EL721_MODEL_SYSFS, &contents, NULL, NULL))
+    {
+      g_strstrip (contents);
+      if (contents[0])
+        selected = contents;
+    }
+  g_strlcpy (model, selected, EL721_MODEL_FIELD);
+}
+
+static void
+el721_try_optional_optical_init (El721Qtee *session)
+{
+  g_autofree gchar *window_type = NULL;
+  gsize window_len = 0;
+
+  if (g_file_get_contents (EL721_WINDOW_TYPE_SYSFS, &window_type,
+                           &window_len, NULL))
+    {
+      g_strstrip (window_type);
+      window_len = strlen (window_type);
+      if (window_len > 0 && window_len <= 16)
+        {
+          g_autoptr(GError) opt_err = NULL;
+          if (!el721_qtee_control_bytes (session, CONTROL_LCD_WINDOW_TYPE,
+                                         (const guint8 *) window_type,
+                                         window_len, &opt_err))
+            g_warning ("EL721 init: optional LCD window_type (op %u) failed: %s",
+                       CONTROL_LCD_WINDOW_TYPE, opt_err ? opt_err->message : "unknown");
+          else
+            g_message ("EL721 init: applied LCD window_type=%s (op %u)",
+                       window_type, CONTROL_LCD_WINDOW_TYPE);
+        }
+    }
+
+  if (g_getenv ("EL721_PROBE_OPTICAL"))
+    {
+      g_autoptr(GError) opt_err = NULL;
+      guint8 panel_type = (guint8) el721_probe_u32 ("EL721_PANEL_TYPE", 0);
+      g_autofree gchar *gdxopt = NULL;
+      gsize gdxopt_size = 0;
+
+      if (!el721_qtee_control_bytes (session, CONTROL_LCD_PANEL_TYPE,
+                                     &panel_type, sizeof (panel_type), &opt_err))
+        g_warning ("EL721 init: optional LCD panel_type (op %u) failed: %s",
+                   CONTROL_LCD_PANEL_TYPE, opt_err ? opt_err->message : "unknown");
+      else
+        g_message ("EL721 init: applied LCD panel_type=%u (op %u)",
+                   panel_type, CONTROL_LCD_PANEL_TYPE);
+
+      if (load_runtime_file (session, "gdxopt_calib.dat", CONTROL_DATA_MAX,
+                             &gdxopt, &gdxopt_size, NULL))
+        {
+          g_clear_error (&opt_err);
+          if (!el721_qtee_control_bytes (session, CONTROL_GDXOPT_CALIB,
+                                         (const guint8 *) gdxopt, gdxopt_size,
+                                         &opt_err))
+            g_warning ("EL721 init: optional gdxopt_calib (op %u) failed: %s",
+                       CONTROL_GDXOPT_CALIB, opt_err ? opt_err->message : "unknown");
+          else
+            g_message ("EL721 init: loaded gdxopt_calib size=%zu (op %u)",
+                       gdxopt_size, CONTROL_GDXOPT_CALIB);
+        }
+    }
+}
+
 gboolean
 el721_qtee_prepare (El721Qtee *session, GError **error)
 {
@@ -2539,30 +2618,47 @@ el721_qtee_prepare (El721Qtee *session, GError **error)
   if (!el721_qtee_control_scalar (session, CONTROL_BOOTSTRAP, 0,
                                   CONTROL_BOOTSTRAP_RESPONSE, error))
     return FALSE;
-  /* Operation 88 selects the board from a table of Samsung model codes the TA
-   * carries; this one is "X916", the model the kernel driver reports. */
-  /* The TA resolves the board against a table of twenty-nine Samsung model
-   * codes and keeps the index in the structure the matcher is configured
-   * from; "X916" is what this tablet's driver reports.  Operation 88 both
-   * selects that entry and constructs the matcher.  Operation 90 stops after
-   * the lookup and is retained only as a diagnostic override. */
-  {
-    guint8 model[EL721_MODEL_FIELD] = { 0 };
-    guint32 op = el721_probe_u32 ("EL721_MODEL_OP", CONTROL_SELECT_MODEL);
 
-    memcpy (model, EL721_MODEL, strlen (EL721_MODEL));
+  /* Operation 88 selects the board from a table of Samsung model codes the TA
+   * carries and constructs the matcher configuration.  Read the running board
+   * from sysfs (X716 on Tab S9 Wi-Fi) instead of hardcoding Tab S9 Ultra's
+   * X916, falling back to X916 only if the TA rejects the reported code. */
+  {
+    gchar model[EL721_MODEL_FIELD] = { 0 };
+    guint32 op = el721_probe_u32 ("EL721_MODEL_OP", CONTROL_SELECT_MODEL);
+    g_autoptr(GError) model_err = NULL;
+
+    load_model_code (model);
 
     if (!op)
       {
         g_debug ("init: model selection skipped by request");
         goto model_done;
       }
-    g_debug ("init: selecting model through control %u", op);
-    if (!el721_qtee_control_bytes (session, op, model,
-                                   strlen (EL721_MODEL) + 1, error))
-      return FALSE;
+    g_message ("EL721 init: selecting model=%s through control %u", model, op);
+    if (!el721_qtee_control_bytes (session, op, (const guint8 *) model,
+                                   strlen (model) + 1, &model_err))
+      {
+        if (g_strcmp0 (model, EL721_MODEL_LEGACY) == 0 ||
+            g_getenv ("EL721_MODEL"))
+          {
+            g_propagate_error (error, g_steal_pointer (&model_err));
+            return FALSE;
+          }
+        g_warning ("EL721 init: TA rejected model=%s (%s); falling back to %s",
+                   model, model_err ? model_err->message : "unknown",
+                   EL721_MODEL_LEGACY);
+        g_clear_error (&model_err);
+        memset (model, 0, sizeof (model));
+        g_strlcpy (model, EL721_MODEL_LEGACY, sizeof (model));
+        if (!el721_qtee_control_bytes (session, op, (const guint8 *) model,
+                                       strlen (model) + 1, error))
+          return FALSE;
+        g_message ("EL721 init: fallback model=%s accepted", model);
+      }
   }
 model_done:
+  el721_try_optional_optical_init (session);
   g_debug ("init: uploading the optical blob");
   return el721_qtee_load_bds (session, error);
 }

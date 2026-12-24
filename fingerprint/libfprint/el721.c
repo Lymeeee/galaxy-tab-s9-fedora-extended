@@ -232,6 +232,24 @@ udfps_publish (FpiDeviceEl721 *self, GError **error)
   return TRUE;
 }
 
+static void
+udfps_circle (FpiDeviceEl721 *self, gboolean enabled)
+{
+  g_autoptr(GError) err = NULL;
+
+  if (enabled && !self->udfps_lit)
+    return;
+  if (self->udfps_circle == enabled)
+    return;
+  if (!write_child (EL721_PANEL, "fod_circle", enabled ? "1\n" : "0\n", &err))
+    {
+      g_warning ("EL721 fod_circle=%u failed: %s",
+                 enabled, err ? err->message : "unknown");
+      return;
+    }
+  self->udfps_circle = enabled;
+}
+
 static gboolean
 udfps_light (FpiDeviceEl721 *self, gboolean enabled, GError **error)
 {
@@ -257,6 +275,8 @@ udfps_light (FpiDeviceEl721 *self, gboolean enabled, GError **error)
   self->udfps_refreshed = enabled ? g_get_monotonic_time () : 0;
   if (!enabled)
     {
+      /* Disabling fod_mode cleans up fod_circle in the panel driver. */
+      self->udfps_circle = FALSE;
       self->light_requested = 0;
       g_unlink (EL721_LIGHT_REQUEST);
     }
@@ -266,6 +286,7 @@ udfps_light (FpiDeviceEl721 *self, gboolean enabled, GError **error)
 static void
 udfps_clear_light_request (FpiDeviceEl721 *self)
 {
+  udfps_circle (self, FALSE);
   self->light_requested = 0;
   g_unlink (EL721_LIGHT_REQUEST);
 }
@@ -414,6 +435,7 @@ udfps_end (FpiDeviceEl721 *self)
   write_touch ("fod_enable", "0\n", NULL);
   self->udfps_active = FALSE;
   self->udfps_lit = FALSE;
+  self->udfps_circle = FALSE;
   self->touch_inhibited = TRUE;
   self->capture_deadline = 0;
   self->visual_refreshed = 0;
@@ -501,6 +523,14 @@ learned_template_path (const gchar *cache_key)
   return g_strdup_printf ("%s/%s.bin", EL721_LEARNED_DIR, cache_key);
 }
 
+static guint el721_learned_misses = 0;
+
+static gboolean
+entry_uses_learned (const El721GalleryEntry *entry)
+{
+  return entry && entry->original_opaque && entry->opaque != entry->original_opaque;
+}
+
 static void
 learned_template_load (El721GalleryEntry *entry)
 {
@@ -510,6 +540,12 @@ learned_template_load (El721GalleryEntry *entry)
 
   if (!entry || !entry->cache_key)
     return;
+  if (el721_learned_misses >= 3)
+    {
+      g_warning ("EL721 skipping self-learned template slot=%u after %u consecutive misses; trying original",
+                 entry->slot, el721_learned_misses);
+      return;
+    }
   path = learned_template_path (entry->cache_key);
   if (!path || !g_file_get_contents (path, &contents, &len, NULL))
     return;
@@ -973,9 +1009,12 @@ handle_identify_do (FpiDeviceEl721 *self, GError **error)
     }
   if (!el721_qtee_identify_final (self->qtee, &final, error))
     goto fail;
-  g_message ("EL721 verify result=%u final=%u matched_slot=%u score=%u learned=%zu steps=%s candidate=%u/%u",
+  g_message ("EL721 verify result=%u final=%u matched_slot=%u score=%u score_hi=%u learned=%zu tpl=%s steps=%s candidate=%u/%u",
              reply.result, final.result, reply.template_id, reply.quality,
-             learned ? g_bytes_get_size (learned) : 0, steps->str,
+             reply.quality >> 16,
+             learned ? g_bytes_get_size (learned) : 0,
+             entry_uses_learned (el721_gallery_current (&self->gallery)) ? "learned" : "orig",
+             steps->str,
              self->gallery.current + 1, self->gallery.entries->len);
   if (final.result)
     {
@@ -998,6 +1037,9 @@ handle_identify_do (FpiDeviceEl721 *self, GError **error)
     }
   else if (el721_identify_is_no_match (&reply))
     {
+      El721GalleryEntry *current_entry = el721_gallery_current (&self->gallery);
+      if (entry_uses_learned (current_entry))
+        el721_learned_misses++;
       el721_reply_clear (&reply);
       if (el721_gallery_next (&self->gallery))
         {
@@ -1021,6 +1063,7 @@ handle_identify_do (FpiDeviceEl721 *self, GError **error)
   else if (reply.opcode == 0)
     {
       guint32 template_id = reply.template_id;
+      El721GalleryEntry *current_entry = el721_gallery_current (&self->gallery);
       el721_reply_clear (&reply);
       if (!el721_gallery_matches_current (&self->gallery, template_id))
         {
@@ -1028,8 +1071,15 @@ handle_identify_do (FpiDeviceEl721 *self, GError **error)
                                "EL721 match returned a slot outside the loaded identity");
           return FALSE;
         }
+      if (!entry_uses_learned (current_entry) && el721_learned_misses >= 3)
+        {
+          g_warning ("EL721 original template matched after %u learned misses; discarding drifted cache",
+                     el721_learned_misses);
+          learned_template_discard (current_entry);
+        }
+      el721_learned_misses = 0;
       if (learned)
-        learned_template_save (el721_gallery_current (&self->gallery), learned);
+        learned_template_save (current_entry, learned);
       finish_identify (self, template_id);
       return TRUE;
     }
@@ -1181,8 +1231,9 @@ poll_action (FpDevice *device, gpointer user_data)
           else
             {
               self->light_requested = 0;
-              /* HBM is already settled for the session; wait briefly for the
-               * solid white aperture frame to scan out on the OLED. */
+              udfps_circle (self, TRUE);
+              /* HBM is already settled for the session; wait for the solid
+               * white aperture frame and panel FOD circle to scan out. */
               self->capture_deadline = g_get_monotonic_time () + EL721_LIGHT_SETTLE_US;
             }
         }

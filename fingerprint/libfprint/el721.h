@@ -26,6 +26,7 @@ struct _FpiDeviceEl721
   gboolean finger_present;
   gboolean udfps_active;
   gboolean udfps_lit;
+  gboolean udfps_circle;
   gboolean touch_inhibited;
   gint64 capture_deadline;
   gint64 light_requested;
