@@ -1,0 +1,365 @@
+diff --git a/include/libcamera/internal/software_isp/debayer_params.h b/include/libcamera/internal/software_isp/debayer_params.h
+index 6772b43..cacd7c3 100644
+--- a/include/libcamera/internal/software_isp/debayer_params.h
++++ b/include/libcamera/internal/software_isp/debayer_params.h
+@@ -25,6 +25,10 @@ struct DebayerParams {
+ 	float gamma = 1.0;
+ 	float contrastExp = 1.0;
+ 	RGB<float> gains = RGB<float>({ 1.0, 1.0, 1.0 });
++	float analogueGain = 1.0;
++	float lscK1 = 0.0;
++	float lscK2 = 0.0;
++	float lscMaxGain = 1.0;
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/src/ipa/simple/algorithms/awb.cpp b/src/ipa/simple/algorithms/awb.cpp
+index cf4b30a..621a02c 100644
+--- a/src/ipa/simple/algorithms/awb.cpp
++++ b/src/ipa/simple/algorithms/awb.cpp
+@@ -32,6 +32,14 @@ int Awb::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
+ 		tuningData["bGainScale"].get<double>().value_or(1.0));
+ 	maxBlueGain_ = static_cast<float>(
+ 		tuningData["maxBlueGain"].get<double>().value_or(4.0));
++	emaAlpha_ = std::clamp(static_cast<float>(
++		tuningData["awbEmaAlpha"].get<double>().value_or(0.22)), 0.05f, 1.0f);
++	lscK1_ = static_cast<float>(
++		tuningData["lscK1"].get<double>().value_or(0.0));
++	lscK2_ = static_cast<float>(
++		tuningData["lscK2"].get<double>().value_or(0.0));
++	lscMaxGain_ = static_cast<float>(
++		tuningData["lscMaxGain"].get<double>().value_or(1.0));
+ 
+ 	return 0;
+ }
+@@ -41,6 +49,7 @@ int Awb::configure(IPAContext &context,
+ {
+ 	auto &gains = context.activeState.awb.gains;
+ 	gains = { { 1.0, 1.0, 1.0 } };
++	initialized_ = false;
+ 
+ 	return 0;
+ }
+@@ -54,6 +63,9 @@ void Awb::prepare(IPAContext &context,
+ 
+ 	frameContext.gains = gains;
+ 	params->gains = gains;
++	params->lscK1 = lscK1_;
++	params->lscK2 = lscK2_;
++	params->lscMaxGain = lscMaxGain_;
+ }
+ 
+ void Awb::process(IPAContext &context,
+@@ -107,12 +119,20 @@ void Awb::process(IPAContext &context,
+ 	 */
+ 	const float rawR = sum.r() <= sum.g() / 4 ? 4.0f : static_cast<float>(sum.g()) / sum.r();
+ 	const float rawB = sum.b() <= sum.g() / 4 ? 4.0f : static_cast<float>(sum.g()) / sum.b();
++	const float targetR = std::clamp(rawR * rGainScale_, 0.5f, 4.0f);
++	const float targetB = std::clamp(rawB * bGainScale_, 0.5f, maxBlueGain_);
+ 	auto &gains = context.activeState.awb.gains;
+-	gains = { {
+-		std::clamp(rawR * rGainScale_, 0.5f, 4.0f),
+-		1.0f,
+-		std::clamp(rawB * bGainScale_, 0.5f, maxBlueGain_),
+-	} };
++	if (!initialized_) {
++		gains = { { targetR, 1.0f, targetB } };
++		initialized_ = true;
++	} else {
++		const float k = 1.0f - emaAlpha_;
++		gains = { {
++			gains.r() * k + targetR * emaAlpha_,
++			1.0f,
++			gains.b() * k + targetB * emaAlpha_,
++		} };
++	}
+ 
+ 	RGB<double> rgbGains{ { 1 / gains.r(), 1 / gains.g(), 1 / gains.b() } };
+ 	context.activeState.awb.temperatureK = estimateCCT(rgbGains);
+diff --git a/src/ipa/simple/algorithms/awb.h b/src/ipa/simple/algorithms/awb.h
+index 81b570b..1a1aa45 100644
+--- a/src/ipa/simple/algorithms/awb.h
++++ b/src/ipa/simple/algorithms/awb.h
+@@ -35,6 +35,11 @@ private:
+ 	float rGainScale_ = 1.0f;
+ 	float bGainScale_ = 1.0f;
+ 	float maxBlueGain_ = 4.0f;
++	float emaAlpha_ = 0.22f;
++	bool initialized_ = false;
++	float lscK1_ = 0.0f;
++	float lscK2_ = 0.0f;
++	float lscMaxGain_ = 1.0f;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+diff --git a/src/ipa/simple/data/hi1337-gts9u-front.yaml b/src/ipa/simple/data/hi1337-gts9u-front.yaml
+index 9438083..cd8d5a1 100644
+--- a/src/ipa/simple/data/hi1337-gts9u-front.yaml
++++ b/src/ipa/simple/data/hi1337-gts9u-front.yaml
+@@ -10,6 +10,11 @@ algorithms:
+       rGainScale: 1.06
+       bGainScale: 0.86
+       maxBlueGain: 2.2
++      awbEmaAlpha: 0.22
++      # 4:3 radial LSC fit extracted from OEM com.samsung.tuned.hynix_hi1337_front.bin.
++      lscK1: 0.0
++      lscK2: 0.80
++      lscMaxGain: 1.55
+   - Ccm:
+       # Front module. Matrices extracted from the OEM
+       # Chromatix tuning; every row sums to one so neutral scenes stay
+diff --git a/src/ipa/simple/data/hi1337-gts9u-rear.yaml b/src/ipa/simple/data/hi1337-gts9u-rear.yaml
+index bd8e5f4..7fb1734 100644
+--- a/src/ipa/simple/data/hi1337-gts9u-rear.yaml
++++ b/src/ipa/simple/data/hi1337-gts9u-rear.yaml
+@@ -6,6 +6,11 @@ algorithms:
+   - BlackLevel:
+   - Awb:
+       algorithm: grey
++      awbEmaAlpha: 0.22
++      # 4:3 radial LSC fit extracted from OEM com.samsung.tuned.hynix_hi1337.bin.
++      lscK1: 1.08
++      lscK2: 0.33
++      lscMaxGain: 1.65
+   - Ccm:
+       # Rear module. Matrices extracted from the OEM
+       # Chromatix tuning; every row sums to one so neutral scenes stay
+diff --git a/src/ipa/simple/soft_simple.cpp b/src/ipa/simple/soft_simple.cpp
+index 5b7e737..df982ed 100644
+--- a/src/ipa/simple/soft_simple.cpp
++++ b/src/ipa/simple/soft_simple.cpp
+@@ -112,6 +112,8 @@ private:
+ 	uint64_t afProbeScore_ = 0;
+ 	uint64_t afMinScore_ = 0;
+ 	unsigned int afFailedScans_ = 0;
++	unsigned int afWarmupFrames_ = 0;
++	bool afDeferredStart_ = false;
+ 	bool afHasPrior_ = false;
+ 	int32_t afHillStart_ = 384;
+ 	int32_t afHillDir_ = 1;
+@@ -319,8 +321,12 @@ int IPASoftSimple::configure(const IPAConfigInfo &configInfo)
+ 			return ret;
+ 	}
+ 
+-	if (hasFocus_)
+-		startFocusScan();
++	if (hasFocus_) {
++		afWarmupFrames_ = 12;
++		afDeferredStart_ = true;
++		afPhase_ = AfPhase::Idle;
++		afState_ = controls::AfStateIdle;
++	}
+ 
+ 	LOG(IPASoft, Info)
+ 		<< "Exposure " << context_.configuration.agc.exposureMin << "-"
+@@ -350,6 +356,7 @@ void IPASoftSimple::queueRequest(const uint32_t frame, const ControlList &contro
+ 		if (std::optional<int32_t> mode = controls.get(controls::AfMode)) {
+ 			if (*mode != afMode_) {
+ 				afMode_ = *mode;
++				afDeferredStart_ = false;
+ 				if (afMode_ == controls::AfModeContinuous)
+ 					startFocusScan();
+ 				else {
+@@ -361,8 +368,10 @@ void IPASoftSimple::queueRequest(const uint32_t frame, const ControlList &contro
+ 
+ 		if (afMode_ == controls::AfModeAuto) {
+ 			if (std::optional<int32_t> trigger = controls.get(controls::AfTrigger)) {
+-				if (*trigger == controls::AfTriggerStart)
++				if (*trigger == controls::AfTriggerStart) {
++					afDeferredStart_ = false;
+ 					startFocusScan();
++				}
+ 				else {
+ 					afPhase_ = AfPhase::Idle;
+ 					afState_ = controls::AfStateIdle;
+@@ -383,6 +392,7 @@ void IPASoftSimple::computeParams(const uint32_t frame)
+ 	for (const auto &algo : algorithms())
+ 		algo->prepare(context_, frame, frameContext, params_);
+ 	params_->combinedMatrix = context_.activeState.combinedMatrix;
++	params_->analogueGain = static_cast<float>(std::max(context_.activeState.agc.again, 1.0));
+ 
+ 	setIspParams.emit();
+ }
+@@ -408,8 +418,17 @@ void IPASoftSimple::processStats(const uint32_t frame,
+ 		if (stats_->valid && stats_->luminance)
+ 			score = stats_->focus * 65536 / stats_->luminance;
+ 
+-		if (stats_->valid)
++		if (stats_->valid) {
++			if (afDeferredStart_) {
++				if (afWarmupFrames_ > 0)
++					afWarmupFrames_--;
++				else {
++					afDeferredStart_ = false;
++					startFocusScan();
++				}
++			}
+ 			focusPosition = processFocusStats(score);
++		}
+ 
+ 		metadata.set(controls::FocusFoM,
+ 			     static_cast<int32_t>(std::min<uint64_t>(
+diff --git a/src/libcamera/shaders/bayer_1x_packed.frag b/src/libcamera/shaders/bayer_1x_packed.frag
+index ffb8036..dba2a6a 100644
+--- a/src/libcamera/shaders/bayer_1x_packed.frag
++++ b/src/libcamera/shaders/bayer_1x_packed.frag
+@@ -70,6 +70,8 @@ uniform mat3 ccm;
+ uniform vec3 blacklevel;
+ uniform float gamma;
+ uniform float contrastExp;
++uniform float again;
++uniform vec3 lscParams;
+ 
+ float apply_contrast(float value)
+ {
+@@ -241,16 +243,27 @@ void main(void)
+ 	 * - On G (EO/OE) sites, lightly smooth C against the 4 already-fetched
+ 	 *   diagonal G neighbors with a tighter edge threshold to keep luma sharp.
+ 	 */
++	/* Scale bilateral edge thresholds with analogue gain (1x..12x): keep
++	 * daytime textures crisp while suppressing high-ISO chroma noise. */
++	float gainT = clamp(log2(max(again, 1.0)) / log2(12.0), 0.0, 1.0);
++	float rbInvSigma2 = mix(1100.0, 200.0, gainT);
++	float gInvSigma2 = mix(2400.0, 520.0, gainT);
++	float maxTexY = (tex_size.y - 1.0) * tex_step.y;
++	float yMinus2 = clamp(center_bytes.y - 2.0 * tex_step.y, 0.0, maxTexY);
++	float yPlus2 = clamp(center_bytes.y + 2.0 * tex_step.y, 0.0, maxTexY);
+ 	float c_denoised;
+ 	if (even_col == even_row) {
+ 		vec4 same4 = vec4(
+ 			fetch(bayer_byte_x(center_pixel.x - 2.0), center_bytes.y),
+ 			fetch(bayer_byte_x(center_pixel.x + 2.0), center_bytes.y),
+-			fetch(center_bytes.x, center_bytes.y - 2.0 * tex_step.y),
+-			fetch(center_bytes.x, center_bytes.y + 2.0 * tex_step.y));
+-		c_denoised = bilateral5(C, same4, 450.0);
++			fetch(center_bytes.x, yMinus2),
++			fetch(center_bytes.x, yPlus2));
++		c_denoised = bilateral5(C, same4, rbInvSigma2);
+ 	} else {
+-		c_denoised = bilateral5(C, diag, 1100.0);
++		c_denoised = bilateral5(C, diag, gInvSigma2);
++		/* Mild low-ISO luma sharpening from already-fetched G neighbors. */
++		float sharp = 0.22 * (1.0 - smoothstep(1.5, 4.5, again));
++		c_denoised = clamp(c_denoised + sharp * (c_denoised - patterns.z), 0.0, 1.0);
+ 	}
+ 
+ 	rgb = even_col ?
+@@ -267,6 +280,17 @@ void main(void)
+ 	 */
+ 	rgb = (rgb - blacklevel) / (1.0 - blacklevel);
+ 
++	/* Radial 4:3 lens shading correction (attenuated at high ISO to avoid
++	 * lifting corner shadow noise). */
++	if (lscParams.z > 1.001) {
++		vec2 ndc = (textureOut - 0.5) * 2.0;
++		float r2 = ndc.x * ndc.x + 0.5625 * ndc.y * ndc.y;
++		float lscRaw = 1.0 + lscParams.x * r2 + lscParams.y * r2 * r2;
++		float lscAtten = mix(1.0, 0.35, gainT);
++		float lscGain = clamp(mix(1.0, lscRaw, lscAtten), 1.0, lscParams.z);
++		rgb *= lscGain;
++	}
++
+ 	/* Apply AWB gains, and saturate each channel at sensor range */
+ 	rgb = clamp(rgb * awb, vec3(0.0), vec3(1.0));
+ 
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index 3badd8b..c533e49 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -121,6 +121,8 @@ int DebayerEGL::getShaderVariableLocations(void)
+ 	blackLevelUniformDataIn_ = glGetUniformLocation(programId_, "blacklevel");
+ 	gammaUniformDataIn_ = glGetUniformLocation(programId_, "gamma");
+ 	contrastExpUniformDataIn_ = glGetUniformLocation(programId_, "contrastExp");
++	againUniformDataIn_ = glGetUniformLocation(programId_, "again");
++	lscParamsUniformDataIn_ = glGetUniformLocation(programId_, "lscParams");
+ 
+ 	textureUniformStep_ = glGetUniformLocation(programId_, "tex_step");
+ 	textureUniformSize_ = glGetUniformLocation(programId_, "tex_size");
+@@ -502,6 +504,8 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 	 * Contrast
+ 	 */
+ 	glUniform1f(contrastExpUniformDataIn_, params.contrastExp);
++	glUniform1f(againUniformDataIn_, params.analogueGain);
++	glUniform3f(lscParamsUniformDataIn_, params.lscK1, params.lscK2, params.lscMaxGain);
+ 	LOG(Debayer, Debug) << " contrastExpUniformDataIn_ " << contrastExpUniformDataIn_ << " data " << params.contrastExp;
+ 
+ 	return;
+diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+index d6223f3..540aadd 100644
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -111,6 +111,10 @@ private:
+ 	/* Contrast */
+ 	GLint contrastExpUniformDataIn_;
+ 
++	/* Analogue gain & radial LSC parameters */
++	GLint againUniformDataIn_;
++	GLint lscParamsUniformDataIn_;
++
+ 	Size nativeOutputSize_;
+ 	Rectangle window_;
+ 	std::unique_ptr<SwStatsCpu> stats_;
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+index 496a2a3..f62d387 100644
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -176,6 +176,8 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+ 	uint64_t yVal, yNorm;             \
+ 	uint64_t prevY = 0, prevPrevY = 0; \
+ 	uint64_t focusBlockY = 0;         \
++	int64_t gDiff = 0;                \
++	int64_t focusBlockV = 0;          \
+ 	unsigned int focusBlocks = 0;    \
+ 	unsigned int lineSamples = 0;     \
+                                           \
+@@ -194,8 +196,9 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+ 	sumG += g;                         \
+ 	sumB += b;                         \
+                                            \
+-	/* Exclude near-saturated samples from the AWB sums. */ \
+-	if (r < 250 * (div) && g < 250 * (div) && b < 250 * (div)) { \
++	/* Exclude near-saturated highlights and pure dark-floor noise from AWB. */ \
++	if (r < 250 * (div) && g < 250 * (div) && b < 250 * (div) && \
++	    (r > 12 * (div) || g > 12 * (div) || b > 12 * (div))) { \
+ 		unclippedR += r;           \
+ 		unclippedG += g;           \
+ 		unclippedB += b;           \
+@@ -208,17 +211,20 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+ 	yNorm = yVal / (256 * (div));      \
+ 	luminance += yNorm;                \
+ 	focusBlockY += yNorm;              \
+-	/* Average four samples before measuring curvature: sensor noise must \
++	focusBlockV += gDiff;              \
++	/* Average four samples before measuring 2D gradient: sensor noise must \
+ 	 * not dominate focus in dark scenes. Colour/AE stats stay unchanged. */ \
+ 	if ((lineSamples & 3) == 3) {      \
+ 		uint64_t blockY = focusBlockY / 4; \
+ 		if (focusBlocks >= 2)           \
+ 			focus += std::abs(static_cast<int64_t>(prevPrevY) - \
+ 					 2 * static_cast<int64_t>(prevY) + \
+-					 static_cast<int64_t>(blockY)); \
++					 static_cast<int64_t>(blockY)) + \
++				 std::abs(focusBlockV / 4); \
+ 		prevPrevY = prevY;              \
+ 		prevY = blockY;                \
+ 		focusBlockY = 0;               \
++		focusBlockV = 0;               \
+ 		focusBlocks++;                 \
+ 	}                                 \
+ 	lineSamples++;                     \
+@@ -331,6 +337,7 @@ void SwStatsCpu::statsBGGR10PLine0(const uint8_t *src[], SwIspStats &stats)
+ 		g = src0[x + 1];
+ 		g2 = src1[x];
+ 		r = src1[x + 1];
++		gDiff = static_cast<int64_t>(g) - static_cast<int64_t>(g2);
+ 		g = (g + g2) / 2;
+ 		/* Data is already 8 bits, divide by 1 */
+ 		SWSTATS_ACCUMULATE_LINE_STATS(1)
+@@ -357,6 +364,7 @@ void SwStatsCpu::statsGBRG10PLine0(const uint8_t *src[], SwIspStats &stats)
+ 		b = src0[x + 1];
+ 		r = src1[x];
+ 		g2 = src1[x + 1];
++		gDiff = static_cast<int64_t>(g) - static_cast<int64_t>(g2);
+ 		g = (g + g2) / 2;
+ 		/* Data is already 8 bits, divide by 1 */
+ 		SWSTATS_ACCUMULATE_LINE_STATS(1)
