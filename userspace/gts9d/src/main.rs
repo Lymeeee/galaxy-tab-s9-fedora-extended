@@ -25,7 +25,7 @@ fn main() {
         "gts9wifi-power" => system::power::run_cli(&root, &args[1..]),
         "gts9wifi-spen-button" => system::spen_button::run_cli(&root, &args[1..]),
         "gts9wifi-rtc-time" => system::rtc::run_cli(&root, &args[1..]),
-        "gts9wifi-cover-boot-guard" => system::cover_boot_guard::run_cover_boot_guard(&root),
+        "gts9wifi-charger" => system::charger::run_charger(&root, &args[1..]),
         "gts9wifi-suspend-charge-guard" => system::suspend_guard::run_suspend_charge_guard(&root),
         "gts9wifi-charge-resume" => {
             let phase = args.get(1).map(|s| s.as_str()).unwrap_or("");
@@ -48,7 +48,7 @@ fn main() {
 fn dispatch_subcommand(root: &SysRoot, args: &[String]) -> i32 {
     let Some(cmd) = args.first().map(|s| s.as_str()) else {
         eprintln!(
-            "usage: gts9d <daemon|session [--restore]|device-control|power|spen-button|rtc-time|cover-boot-guard|suspend-charge-guard|charge-resume|privileged>"
+            "usage: gts9d <daemon|session [--restore]|device-control|power|spen-button|rtc-time|charger [--preview]|suspend-charge-guard|charge-resume|privileged>"
         );
         return 2;
     };
@@ -75,7 +75,7 @@ fn dispatch_subcommand(root: &SysRoot, args: &[String]) -> i32 {
         "power" => system::power::run_cli(root, &args[1..]),
         "spen-button" => system::spen_button::run_cli(root, &args[1..]),
         "rtc-time" => system::rtc::run_cli(root, &args[1..]),
-        "cover-boot-guard" => system::cover_boot_guard::run_cover_boot_guard(root),
+        "charger" => system::charger::run_charger(root, &args[1..]),
         "suspend-charge-guard" => system::suspend_guard::run_suspend_charge_guard(root),
         "charge-resume" => {
             let phase = args.get(1).map(|s| s.as_str()).unwrap_or("");

@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: MIT
-# Allow render-group users to access the Hexagon HTP NPU (FastRPC CDSP +
-# system DMA-BUF heap) and video-group desktop users to control the rear LED
-# flash / torch.
-SUBSYSTEM=="misc", KERNEL=="fastrpc-cdsp", OWNER="root", GROUP="render", MODE="0660"
-SUBSYSTEM=="dma_heap", KERNEL=="system", OWNER="root", GROUP="render", MODE="0660"
+# Allow video-group / active desktop users to access the Hexagon HTP NPU
+# (FastRPC CDSP + system DMA-BUF heap) and control the rear LED flash / torch.
+SUBSYSTEM=="misc", KERNEL=="fastrpc-cdsp", OWNER="root", GROUP="video", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="dma_heap", KERNEL=="system", OWNER="root", GROUP="video", MODE="0660", TAG+="uaccess"
 ACTION=="add", SUBSYSTEM=="leds", KERNEL=="white:flash", \
 	RUN+="/bin/sh -c 'for a in brightness flash_strobe flash_timeout; do f=%S%p/$$a; [ -e $$f ] && chgrp video $$f && chmod 0664 $$f; done; true'"

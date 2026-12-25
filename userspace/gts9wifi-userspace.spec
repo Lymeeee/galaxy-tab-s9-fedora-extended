@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.12
+Version:        0.18.13
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -87,7 +87,6 @@ ln -sf gts9d %{buildroot}%{_libexecdir}/gts9wifi-device-control
 ln -sf gts9d %{buildroot}%{_libexecdir}/gts9wifi-privileged
 ln -sf gts9d %{buildroot}%{_libexecdir}/gts9wifi-spen-button
 ln -sf gts9d %{buildroot}%{_libexecdir}/gts9wifi-rtc-time
-ln -sf gts9d %{buildroot}%{_libexecdir}/gts9wifi-cover-boot-guard
 ln -sf gts9d %{buildroot}%{_libexecdir}/gts9wifi-suspend-charge-guard
 ln -sf /usr/libexec/gts9d %{buildroot}%{_prefix}/lib/systemd/system-sleep/gts9wifi-charge-resume
 install -d %{buildroot}%{_libdir}/gts9wifi
@@ -167,7 +166,8 @@ for old_unit in \
     gts9wifi-rtc-anchor.timer \
     gts9wifi-rtc-anchor.service \
     gts9wifi-spen-remote.service \
-    gts9wifi-power.service; do
+    gts9wifi-power.service \
+    gts9wifi-cover-boot-guard.service; do
     systemctl disable --now "$old_unit" >/dev/null 2>&1 || :
 done
 systemctl --global disable gts9wifi-charge-mode.service gts9wifi-power-key.service \
@@ -188,13 +188,13 @@ systemctl --global enable gts9d-session.service >/dev/null 2>&1 || :
 systemctl enable gts9wifi-bt-provision.service >/dev/null 2>&1 || :
 systemctl enable gts9wifi-device-control.service >/dev/null 2>&1 || :
 systemctl enable gts9wifi-speaker-protection.service >/dev/null 2>&1 || :
-systemctl enable --now gts9wifi-cdsp-firmware.service >/dev/null 2>&1 || :
+systemctl enable gts9wifi-cdsp-firmware.service >/dev/null 2>&1 || :
+systemctl restart gts9wifi-cdsp-firmware.service >/dev/null 2>&1 || :
 systemctl enable gts9wifi-keyboard-fw.service >/dev/null 2>&1 || :
 systemctl enable gts9wifi-nologs.service >/dev/null 2>&1 || :
 systemctl enable --now gts9wifi-mem-sleep-deep.service >/dev/null 2>&1 || :
 systemctl enable --now gts9wifi-device-name.service >/dev/null 2>&1 || :
 systemctl enable gts9wifi-rtc-time.service >/dev/null 2>&1 || :
-systemctl enable gts9wifi-cover-boot-guard.service >/dev/null 2>&1 || :
 systemctl enable --now irqbalance.service >/dev/null 2>&1 || :
 # Wire GNOME's native power-profile switcher (tuned-ppd) to the GTS9
 # SM8550-AC profiles and retire the standalone boot-time power service.
@@ -279,7 +279,6 @@ if [ "$1" = 0 ]; then
     systemctl disable --now gts9wifi-mem-sleep-deep.service >/dev/null 2>&1 || :
     systemctl disable --now gts9wifi-device-name.service >/dev/null 2>&1 || :
     systemctl disable --now gts9wifi-rtc-time.service >/dev/null 2>&1 || :
-    systemctl disable gts9wifi-cover-boot-guard.service >/dev/null 2>&1 || :
 fi
 if [ "$1" = 0 ] && command -v plymouth-set-default-theme >/dev/null 2>&1; then
     plymouth-set-default-theme spinner >/dev/null 2>&1 || :
@@ -328,7 +327,6 @@ fi
 %{_libexecdir}/gts9wifi-device-name
 %{_libexecdir}/gts9wifi-android-mounts
 %{_libexecdir}/gts9wifi-rtc-time
-%{_libexecdir}/gts9wifi-cover-boot-guard
 %{_libexecdir}/gts9wifi-keyboard-fw
 %{_libexecdir}/gts9wifi-wifi-bdf
 %{_libexecdir}/gts9wifi-privileged
@@ -363,7 +361,9 @@ fi
 %{_unitdir}/gts9wifi-speaker-protection.service
 %{_unitdir}/gts9wifi-cdsp-firmware.service
 %{_unitdir}/gts9wifi-sd-uuid-fix@.service
-%{_unitdir}/gts9wifi-cover-boot-guard.service
+%{_unitdir}/gts9wifi-charger.target
+%{_unitdir}/gts9wifi-charger.service
+%attr(0755, root, root) %{_prefix}/lib/systemd/system-generators/gts9wifi-lpcharge-generator
 %{_unitdir}/gts9wifi-keyboard-fw.service
 %{_unitdir}/gts9wifi-nologs.service
 %{_unitdir}/gts9wifi-mem-sleep-deep.service
@@ -440,6 +440,21 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Fri Dec 25 2026 Lymeeee <mr_xunyu@163.com> - 0.18.13-1
+- Add Fedora/GNOME Adwaita offline charging mode (`gts9d charger`,
+  `gts9wifi-charger.target`, `gts9wifi-lpcharge-generator`) with baked
+  Adwaita Sans Bold typography, real-time wattage display, Fedora Blue
+  target-reached state, and Plymouth-aligned Fedora lockup to intercept
+  charger-triggered cold boots (`*.lpcharge=1` / `androidboot.mode=charger`)
+  without launching the desktop stack.
+- Retire `gts9wifi-cover-boot-guard`, superseded by offline charging mode.
+- gts9wifi-cdsp-firmware.service: load `system_heap` and start the `cdsp`
+  remoteproc after `gts9wifi-adsp-boot.service` (now that DTS opts out of
+  early auto-boot), and grant `video` + `uaccess` permissions to
+  `/dev/fastrpc-cdsp` and `/dev/dma_heap/system`.
+- gts9wifi-ime / gts9wifi-settings: switch Wanxiang Pinyin install to the full
+  edition including the `wanxiang-lts-zh-hans.gram` grammar model.
+
 * Fri Dec 25 2026 Lymeeee <mr_xunyu@163.com> - 0.18.12-1
 - Add gts9wifi-cdsp-firmware.service to stage stock CDSP (NPU) firmware
   from /vendor/firmware_mnt/image/ into /lib/firmware/qcom/sm8550/.
