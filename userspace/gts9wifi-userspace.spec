@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.14
+Version:        0.18.15
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -193,6 +193,11 @@ systemctl --global enable gts9d-session.service >/dev/null 2>&1 || :
 systemctl enable gts9wifi-bt-provision.service >/dev/null 2>&1 || :
 systemctl enable gts9wifi-device-control.service >/dev/null 2>&1 || :
 systemctl enable gts9wifi-speaker-protection.service >/dev/null 2>&1 || :
+# Stop idle CDSP if 0.18.13/14 booted it without a QNN sleep-vote keeper.
+for rp in /sys/class/remoteproc/remoteproc*; do
+    [ -r "$rp/name" ] && [ "$(cat "$rp/name" 2>/dev/null)" = "cdsp" ] || continue
+    [ "$(cat "$rp/state" 2>/dev/null)" = "running" ] && echo stop > "$rp/state" 2>/dev/null || :
+done
 systemctl enable gts9wifi-cdsp-firmware.service >/dev/null 2>&1 || :
 systemctl restart gts9wifi-cdsp-firmware.service >/dev/null 2>&1 || :
 systemctl enable gts9wifi-keyboard-fw.service >/dev/null 2>&1 || :
@@ -445,6 +450,12 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Fri Dec 25 2026 Lymeeee <mr_xunyu@163.com> - 0.18.15-1
+- gts9wifi-cdsp-firmware.service: stop auto-starting `cdsp` at boot; keep it
+  on-demand (`offline`) while still staging stock CDSP firmware and loading
+  `system_heap`. Stock Samsung SM8550 CDSP firmware hits `sleep_statsi.c:532`
+  every ~10 s when left idle without an active QNN sleep-disable vote keeper.
+
 * Fri Dec 25 2026 Lymeeee <mr_xunyu@163.com> - 0.18.14-1
 - Disable and remove legacy unowned `gts9wifi-mem-reclaim.service` /
   `/usr/libexec/gts9wifi-mem-reclaim` on upgrade so it cannot strip CDSP NPU
