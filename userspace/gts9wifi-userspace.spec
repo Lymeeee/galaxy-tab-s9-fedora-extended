@@ -1,8 +1,8 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.13
-Release:        2%{?dist}
+Version:        0.18.14
+Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
 URL:            https://github.com/Lymeeee/galaxy-tab-s9-fedora-extended
@@ -167,9 +167,14 @@ for old_unit in \
     gts9wifi-rtc-anchor.service \
     gts9wifi-spen-remote.service \
     gts9wifi-power.service \
-    gts9wifi-cover-boot-guard.service; do
+    gts9wifi-cover-boot-guard.service \
+    gts9wifi-mem-reclaim.service; do
     systemctl disable --now "$old_unit" >/dev/null 2>&1 || :
 done
+# Remove obsolete unowned rootfs DTB reclaim files (superseded by kernel patch
+# 0008; its hardcoded list stripped the CDSP NPU memory-region carveouts).
+rm -f /usr/lib/systemd/system/gts9wifi-mem-reclaim.service \
+      /usr/libexec/gts9wifi-mem-reclaim
 systemctl --global disable gts9wifi-charge-mode.service gts9wifi-power-key.service \
     >/dev/null 2>&1 || :
 dbus-send --system --type=method_call --dest=org.freedesktop.DBus \
@@ -440,6 +445,11 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Fri Dec 25 2026 Lymeeee <mr_xunyu@163.com> - 0.18.14-1
+- Disable and remove legacy unowned `gts9wifi-mem-reclaim.service` /
+  `/usr/libexec/gts9wifi-mem-reclaim` on upgrade so it cannot strip CDSP NPU
+  reserved-memory carveouts out of boot/vendor_boot DTBs.
+
 * Fri Dec 25 2026 Lymeeee <mr_xunyu@163.com> - 0.18.13-2
 - Drop stray __pycache__ bytecode file from userspace tree.
 
