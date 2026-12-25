@@ -57,6 +57,31 @@ sudo gts9wifi-update rollback        # 恢复最近一次自动保留的 boot/in
 
 ---
 
+## 排障与调试：免 Recovery 读取 `/proc/last_kmsg`
+
+默认日用为了省电和减少闪存写入会关闭持久化磁盘日志（`Storage=volatile`）；如果遇到**内核早期卡死（挂载根分区前黑屏）**，或者清掉 `dtbo` / `vendor_boot` 后无法进入 TWRP，传统 `journalctl` 和 Recovery 都拿不到现场。
+
+内核对此做了一套**零额外功耗、无需 Recovery** 的持久内存日志机制（`0052-soc-qcom-sec-log-expose-proc-last-kmsg.patch`）：
+
+- 利用三星 Bootloader 保留的 2 MiB 持久内存环形区 `sec_log_buf`（以 `MEMREMAP_WC` + `wmb()` 映射，确保强制按键重启前最后的 `printk` 也能落入 DRAM 而不滞留在 CPU 缓存）。
+- 每次开机在覆写新日志之前，内核自动将**上一次开机的内核日志**一次性快照到内存，直接暴露为只读节点 **`/proc/last_kmsg`**（无后台轮询、无额外唤醒、零运行时功耗）。
+- 遇到冷启黑屏或内核挂死后，直接强制重启进 Fedora 即可读取上次断电前的内核输出：
+
+```sh
+cat /proc/last_kmsg                  # 读取上一次开机的完整内核日志（覆盖挂载根分区前的早期阶段）
+tail -n 100 /proc/last_kmsg          # 快速查看强制重启前最后 100 行
+dmesg | grep sec-kernel-log          # 查看本次快照保留的字节数与 boot_count
+```
+
+如需排查进系统之后的用户态/桌面问题，可按需临时开关持久化 `journald`：
+
+```sh
+sudo /usr/libexec/gts9wifi-logging on   # 临时开启磁盘日志（重启后可用 journalctl -b -1 查看）
+sudo /usr/libexec/gts9wifi-logging off  # 抓完现场后切回纯内存日志
+```
+
+---
+
 ## 自己构建
 
 Fork下来然后每个Action CI都触发一遍即可。
