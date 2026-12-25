@@ -3,12 +3,25 @@ Subject: [PATCH] soc: qcom: samsung-gts9wifi-sec-log: expose previous boot log a
 Snapshot the previous boot's sec_log_buf ring in gts9wifi_sec_log_probe()
 before resetting index and registering the console, and expose it directly
 as /proc/last_kmsg so early-boot hangs can be inspected from Fedora without
-requiring TWRP/recovery.  Also map sec_log_buf with MEMREMAP_WC + wmb() so
-final printk lines survive sudden key-forced resets without sitting in CPU
-write-back caches.
+requiring TWRP/recovery.  Mark sec-log@880200000 no-map in the board DTS
+and pick MEMREMAP_WC when no-map is present (falling back to MEMREMAP_WB
+otherwise) so ARM64 memremap() never fails with -ENXIO while still flushing
+final printk lines straight to DRAM on key-forced resets.
 
+diff --git a/arch/arm64/boot/dts/qcom/sm8550-samsung-gts9wifi.dts b/arch/arm64/boot/dts/qcom/sm8550-samsung-gts9wifi.dts
+index 9949ab1..777155d 100644
+--- a/arch/arm64/boot/dts/qcom/sm8550-samsung-gts9wifi.dts
++++ b/arch/arm64/boot/dts/qcom/sm8550-samsung-gts9wifi.dts
+@@ -116,6 +116,7 @@
+ 		/* Shared with Samsung bootloader and recovery for /proc/last_kmsg. */
+ 		sec_log_buf_mem: sec-log@880200000 {
+ 			reg = <0x8 0x80200000 0x0 0x200000>;
++			no-map;
+ 		};
+ 
+ 		sec_debug_bl_mem: sec-debug-bl@880400000 {
 diff --git a/drivers/soc/qcom/samsung-gts9wifi-sec-log.c b/drivers/soc/qcom/samsung-gts9wifi-sec-log.c
-index 836740c..c9bfe5b 100644
+index 836740c..f581974 100644
 --- a/drivers/soc/qcom/samsung-gts9wifi-sec-log.c
 +++ b/drivers/soc/qcom/samsung-gts9wifi-sec-log.c
 @@ -9,11 +9,14 @@
@@ -118,16 +131,33 @@ index 836740c..c9bfe5b 100644
  }
  
  static int gts9wifi_sec_log_probe(struct platform_device *pdev)
-@@ -91,7 +168,7 @@ static int gts9wifi_sec_log_probe(struct platform_device *pdev)
+@@ -73,6 +150,7 @@ static int gts9wifi_sec_log_probe(struct platform_device *pdev)
+ 	struct device_node *memory_node;
+ 	struct reserved_mem *reserved;
+ 	struct gts9wifi_sec_log *log;
++	unsigned long remap_flags;
+ 	void *memory;
+ 
+ 	memory_node = of_parse_phandle(pdev->dev.of_node, "memory-region", 0);
+@@ -80,6 +158,8 @@ static int gts9wifi_sec_log_probe(struct platform_device *pdev)
+ 		return dev_err_probe(&pdev->dev, -EINVAL,
+ 				     "missing memory-region\n");
+ 
++	remap_flags = of_property_read_bool(memory_node, "no-map") ?
++		      MEMREMAP_WC : MEMREMAP_WB;
+ 	reserved = of_reserved_mem_lookup(memory_node);
+ 	of_node_put(memory_node);
+ 	if (!reserved || reserved->size <= sizeof(struct sec_log_header))
+@@ -91,7 +171,7 @@ static int gts9wifi_sec_log_probe(struct platform_device *pdev)
  		return -ENOMEM;
  
  	memory = devm_memremap(&pdev->dev, reserved->base, reserved->size,
 -			       MEMREMAP_WB);
-+			       MEMREMAP_WC);
++			       remap_flags);
  	if (IS_ERR(memory))
  		return dev_err_probe(&pdev->dev, PTR_ERR(memory),
  				     "cannot map sec_log_buf\n");
-@@ -99,6 +176,8 @@ static int gts9wifi_sec_log_probe(struct platform_device *pdev)
+@@ -99,6 +179,8 @@ static int gts9wifi_sec_log_probe(struct platform_device *pdev)
  	log->header = memory;
  	log->data_size = reserved->size - sizeof(*log->header);
  
@@ -136,7 +166,7 @@ index 836740c..c9bfe5b 100644
  	if (READ_ONCE(log->header->magic) != SEC_LOG_MAGIC) {
  		WRITE_ONCE(log->header->boot_count, 0);
  		WRITE_ONCE(log->header->magic, SEC_LOG_MAGIC);
-@@ -108,6 +187,7 @@ static int gts9wifi_sec_log_probe(struct platform_device *pdev)
+@@ -108,6 +190,7 @@ static int gts9wifi_sec_log_probe(struct platform_device *pdev)
  	WRITE_ONCE(log->header->previous_index,
  		   READ_ONCE(log->header->index));
  	WRITE_ONCE(log->header->index, 0);
@@ -144,7 +174,7 @@ index 836740c..c9bfe5b 100644
  
  	strscpy(log->console.name, "sec_log", sizeof(log->console.name));
  	log->console.write = gts9wifi_sec_log_write;
-@@ -129,6 +209,8 @@ static void gts9wifi_sec_log_remove(struct platform_device *pdev)
+@@ -129,6 +212,8 @@ static void gts9wifi_sec_log_remove(struct platform_device *pdev)
  
  	unregister_console(&log->console);
  	sec_log = NULL;
