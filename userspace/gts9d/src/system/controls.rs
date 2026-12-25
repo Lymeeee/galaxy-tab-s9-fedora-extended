@@ -1,4 +1,7 @@
 use crate::sys::fs::SysRoot;
+use crate::system::wifi_regdom::{
+    apply_regdom_if_needed, get_saved_regdom, normalize_regdom, set_regdom,
+};
 use std::io;
 use std::thread;
 use std::time::Duration;
@@ -120,6 +123,9 @@ pub fn apply_saved_controls(root: &SysRoot) -> io::Result<()> {
             let _ = root.write_line(SPEN_TIMEOUT_NODE, &clamped.to_string());
         }
     }
+
+    // Best-effort restore of persisted Wi-Fi regulatory domain (gts9d also guards late phy0/resume).
+    let _ = apply_regdom_if_needed(root, false);
     Ok(())
 }
 
@@ -150,6 +156,9 @@ pub fn run_cli(root: &SysRoot, args: &[String]) -> i32 {
             if name == "charge-limit" {
                 println!("{}", live_charge_limit(root));
                 0
+            } else if name == "wifi-regdom" {
+                println!("{}", get_saved_regdom(root));
+                0
             } else {
                 eprintln!("unknown control: {name}");
                 2
@@ -160,6 +169,19 @@ pub fn run_cli(root: &SysRoot, args: &[String]) -> i32 {
                 eprintln!("usage: gts9wifi-device-control set NAME VALUE");
                 return 2;
             };
+            if name == "wifi-regdom" {
+                if normalize_regdom(val).is_none() {
+                    eprintln!("invalid value for wifi-regdom: {val}");
+                    return 2;
+                }
+                return match set_regdom(root, val) {
+                    Ok(_) => 0,
+                    Err(e) => {
+                        eprintln!("failed to set wifi-regdom: {e}");
+                        1
+                    }
+                };
+            }
             if name != "charge-limit" {
                 eprintln!("unknown control: {name}");
                 return 2;

@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.17
+Version:        0.18.18
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -451,6 +451,15 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Sat Dec 26 2026 Lymeeee <mr_xunyu@163.com> - 0.18.18-1
+- gts9d: add event-driven Wi-Fi regulatory domain guard (persists ISO alpha-2
+  code in /var/lib/gts9wifi/wifi-regdom, applies at boot/ieee80211 uevent and
+  re-applies after logind PrepareForSleep resume with zero polling).
+- gts9d/D-Bus/CLI: expose GetWifiRegdom/SetWifiRegdom and `wifi-regdom`
+  get/set in gts9wifi-device-control.
+- gts9wifi-settings: add Wi-Fi 区域码 ComboRow + custom alpha-2 EntryRow on
+  the Advanced page with live phy#0 country display.
+
 * Fri Dec 25 2026 Lymeeee <mr_xunyu@163.com> - 0.18.17-1
 - gts9wifi-adsp-boot.service.d: add 30-gts9wifi-fastrpc-owner.conf to wait
   until udev assigns /dev/fastrpc-adsp to user `fastrpc`, preventing the boot

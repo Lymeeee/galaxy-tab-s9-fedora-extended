@@ -7,6 +7,7 @@ use crate::system::dbus_api::{Gts9wifiService, BUS_NAME, OBJECT_PATH};
 use crate::system::hbm_guard::{is_screen_dark, HbmGuardState, HBM_NITS_NODE};
 use crate::system::rtc;
 use crate::system::spen_remote::run_spen_remote;
+use crate::system::wifi_regdom::run_wifi_regdom_guard;
 use std::time::Duration;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::broadcast;
@@ -18,9 +19,11 @@ pub async fn run_daemon(root: SysRoot) -> i32 {
     evaluate_charge_guard(&root);
 
     let (uevent_tx, _) = broadcast::channel::<String>(32);
+    let (wifi_tx, _) = broadcast::channel::<()>(16);
 
-    // Netlink uevent listener (shared by charge_guard and hbm_guard).
+    // Netlink uevent listener (shared by charge_guard, hbm_guard, and wifi_regdom_guard).
     let tx_nl = uevent_tx.clone();
+    let tx_wifi = wifi_tx.clone();
     tokio::spawn(async move {
         let Ok(sock) = NetlinkSocket::open() else {
             return;
@@ -30,6 +33,12 @@ pub async fn run_daemon(root: SysRoot) -> i32 {
                 Ok(ev) => {
                     if ev.subsystem == "power_supply" && ev.devname.starts_with("sm5714") {
                         let _ = tx_nl.send(ev.devname);
+                    } else if ev.subsystem == "ieee80211"
+                        || (ev.subsystem == "net"
+                            && ev.action == "add"
+                            && ev.devname.starts_with("wl"))
+                    {
+                        let _ = tx_wifi.send(());
                     }
                 }
                 Err(_) => {
@@ -139,6 +148,13 @@ pub async fn run_daemon(root: SysRoot) -> i32 {
     let spen_root = root.clone();
     tokio::spawn(async move {
         run_spen_remote(spen_conn, spen_root).await;
+    });
+
+    let reg_conn = conn.clone();
+    let reg_root = root.clone();
+    let reg_rx = wifi_tx.subscribe();
+    tokio::spawn(async move {
+        run_wifi_regdom_guard(reg_conn, reg_root, reg_rx).await;
     });
 
     // Wait for SIGTERM / SIGINT.

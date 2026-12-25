@@ -39,6 +39,18 @@ VIBRATOR_OFF_CONF = '/etc/modprobe.d/90-gts9wifi-vibrator-off.conf'
 FLASH_LED_DIR = '/sys/class/leds/white:flash'
 SPEN_SUPPRESSION_NODE = '/sys/module/wacom_wez01/parameters/touch_suppression'
 SPEN_TIMEOUT_NODE = '/sys/module/wacom_wez01/parameters/proximity_timeout_ms'
+WIFI_REGDOM_CONF = '/var/lib/gts9wifi/wifi-regdom'
+WIFI_REGDOM_PRESETS = [
+    ('auto', '自动（跟随路由器 802.11d）'),
+    ('US', 'US（美国 — 5 GHz 全信道）'),
+    ('TW', 'TW（台湾）'),
+    ('JP', 'JP（日本）'),
+    ('GB', 'GB（英国）'),
+    ('DE', 'DE（德国）'),
+    ('KR', 'KR（韩国）'),
+    ('CN', 'CN（中国大陆）'),
+    (None, '自定义二字码…'),
+]
 CAMERA_AWB_SPECS = [
     ('front', '前置相机白平衡', '/usr/share/libcamera/ipa/simple/hi1337-gts9u-front.yaml', (1.06, 0.86, 2.2)),
     ('rear', '后置相机白平衡', '/usr/share/libcamera/ipa/simple/hi1337-gts9u-rear.yaml', (1.00, 1.00, 4.0)),
@@ -655,6 +667,127 @@ class Settings(Adw.Application):
         group.add(vib_row)
         page.add(group)
 
+    def _query_wifi_regdom(self):
+        res = daemon_call('GetWifiRegdom', None, 3000)
+        if res is not None and len(res) >= 2:
+            saved, live = str(res[0] or 'auto'), str(res[1] or '')
+            return saved, live
+        saved = read(WIFI_REGDOM_CONF) or 'auto'
+        live = ''
+        out = run(['iw', 'reg', 'get'], timeout=5)
+        if out is not None and out.returncode == 0:
+            in_phy0 = False
+            for raw in out.stdout.splitlines():
+                line = raw.strip()
+                if not line:
+                    continue
+                if not raw[0].isspace():
+                    if line == 'phy#0' or line.startswith('phy#0 '):
+                        in_phy0 = True
+                        continue
+                    if line.startswith('phy#') or line == 'global':
+                        in_phy0 = False
+                        continue
+                if in_phy0 and line.startswith('country '):
+                    live = line.split()[1].rstrip(':').upper()
+                    break
+        return saved, live
+
+    def add_wifi_regdom_group(self, page):
+        group = Adw.PreferencesGroup(
+            title='Wi-Fi 区域码',
+            description='通过 gts9d 持久化国家/地区二字码并在开机与休眠唤醒后自动重设；'
+                        '需配合开启用户地区码提示的内核使 phy#0 生效。')
+        saved, live = self._query_wifi_regdom()
+        values = [code for code, _label in WIFI_REGDOM_PRESETS]
+        labels = Gtk.StringList.new([label for _code, label in WIFI_REGDOM_PRESETS])
+        custom_index = len(values) - 1
+        if saved in values:
+            selected = values.index(saved)
+        else:
+            selected = custom_index
+
+        def format_subtitle(live_code):
+            return f'当前 phy#0：{live_code}' if live_code else '当前 phy#0：未知'
+
+        row = Adw.ComboRow(
+            title='地区二字码',
+            subtitle=format_subtitle(live),
+            model=labels,
+            selected=selected)
+        custom = Adw.EntryRow(title='自定义 ISO 二字码（如 SG、AU、CA）')
+        custom.set_text(saved if selected == custom_index else '')
+        custom.set_show_apply_button(True)
+        custom.set_visible(selected == custom_index)
+        group.add(row)
+        group.add(custom)
+        page.add(group)
+
+        guard = {'busy': False}
+        state = {'index': selected, 'saved': saved}
+
+        def refresh_live():
+            _s, cur_live = self._query_wifi_regdom()
+            row.set_subtitle(format_subtitle(cur_live))
+            return False
+
+        def apply_code(code, prev_index, prev_saved):
+            guard['busy'] = True
+            row.set_sensitive(False)
+            custom.set_sensitive(False)
+
+            def worker():
+                res = daemon_call('SetWifiRegdom', GLib.Variant('(s)', (code,)), 10000)
+                ok = res is not None
+                if not ok:
+                    r = run(['pkexec', DEVICE_CONTROL, 'set', 'wifi-regdom', code], timeout=30)
+                    ok = r is not None and r.returncode == 0
+                GLib.idle_add(finish, ok, code)
+
+            def finish(ok, applied):
+                row.set_sensitive(True)
+                custom.set_sensitive(True)
+                if ok:
+                    state['index'] = row.get_selected()
+                    state['saved'] = applied
+                    GLib.timeout_add(350, refresh_live)
+                else:
+                    row.set_selected(prev_index)
+                    custom.set_visible(prev_index == custom_index)
+                    custom.set_text(prev_saved if prev_index == custom_index else '')
+                    self.alert('无法设置 Wi-Fi 区域码',
+                               '需要 root 授权，或输入的二字码无效。')
+                guard['busy'] = False
+                return False
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def on_combo_changed(combo, _pspec):
+            if guard['busy']:
+                return
+            idx = combo.get_selected()
+            if idx < 0 or idx >= len(values):
+                return
+            if idx == custom_index:
+                custom.set_visible(True)
+                return
+            custom.set_visible(False)
+            code = values[idx]
+            apply_code(code, state['index'], state['saved'])
+
+        def on_custom_apply(entry):
+            if guard['busy']:
+                return
+            code = entry.get_text().strip().upper()
+            if not re.fullmatch(r'[A-Z]{2}', code):
+                self.alert('无效的区域码', '请输入两位英文字母的 ISO 国家/地区码（例如 US、JP、SG）。')
+                return
+            entry.set_text(code)
+            apply_code(code, state['index'], state['saved'])
+
+        row.connect('notify::selected', on_combo_changed)
+        custom.connect('apply', on_custom_apply)
+
     def add_logging_group(self, page):
         logs = Adw.PreferencesGroup(
             title='日志',
@@ -1092,6 +1225,7 @@ class Settings(Adw.Application):
         page.add(kernel)
 
         self.add_hardware_switches_group(page)
+        self.add_wifi_regdom_group(page)
 
         protection = Adw.PreferencesGroup(title='保护')
         self.protect_row = Adw.SwitchRow(

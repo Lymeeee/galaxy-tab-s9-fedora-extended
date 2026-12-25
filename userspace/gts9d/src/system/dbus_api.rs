@@ -5,6 +5,7 @@ use crate::system::controls::{
 use crate::system::power::{apply_profile, get_saved_profile, PowerProfile};
 use crate::system::spen_button::{get_button_raw, set_button_raw};
 use crate::system::suspend_guard::CHARGE_HOLD_NODE;
+use crate::system::wifi_regdom::{get_saved_regdom, live_phy0_country, set_regdom};
 use std::collections::HashMap;
 use zbus::message::Header;
 use zbus::object_server::SignalEmitter;
@@ -169,6 +170,25 @@ impl Gts9wifiService {
         get_saved_profile(&self.root)
     }
 
+    async fn get_wifi_regdom(&self) -> (String, String) {
+        let saved = get_saved_regdom(&self.root);
+        let live = live_phy0_country().unwrap_or_default();
+        (saved, live)
+    }
+
+    async fn set_wifi_regdom(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+        code: &str,
+    ) -> fdo::Result<String> {
+        self.authorize(&hdr, ACTION_CONTROL).await?;
+        let canon = set_regdom(&self.root, code)
+            .map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
+        let _ = Self::wifi_regdom_changed(&emitter, &canon).await;
+        Ok(canon)
+    }
+
     async fn set_power_profile(
         &self,
         #[zbus(header)] hdr: Header<'_>,
@@ -185,4 +205,7 @@ impl Gts9wifiService {
 
     #[zbus(signal)]
     async fn spen_button_changed(emitter: &SignalEmitter<'_>, mapping: &str) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn wifi_regdom_changed(emitter: &SignalEmitter<'_>, code: &str) -> zbus::Result<()>;
 }
