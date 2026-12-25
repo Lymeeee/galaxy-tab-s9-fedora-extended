@@ -7,18 +7,19 @@ only the end-of-file context changes.
 
 --- a/arch/arm64/boot/dts/qcom/sm8550-samsung-gts9wifi.dts
 +++ b/arch/arm64/boot/dts/qcom/sm8550-samsung-gts9wifi.dts
-@@ -1896,4 +1896,68 @@
+@@ -1896,4 +1896,62 @@
          pinctrl-0 = <&pogo_control>, <&pogo_irqs>;
          wakeup-source;
      };
 +};
 +
 +/*
-+ * Reclaim the downstream carveouts nothing on this port uses (~812 MiB),
++ * Reclaim the downstream carveouts nothing on this port uses (~780 MiB),
 + * at build time instead of rewriting the boot DTBs on every boot as the
 + * Fedora port's gts9wifi-mem-reclaim did.  Only regions whose consumer
 + * would be Linux go; firmware-owned ones (TZ/QTEE, hyp, uH/RKP, the SPU's
-+ * spu-tz-shared region used by the fingerprint stack) stay.
++ * spu-tz-shared region used by the fingerprint stack) and CDSP's
++ * cdsp-region + q6-cdsp-dtb-region (32.5 MiB) stay.
 + */
 +/ {
 +	reserved-memory {
@@ -39,10 +40,8 @@ only the end-of-file context changes.
 +		/delete-node/ sec-reset-info@8801ff000;
 +		/delete-node/ google-debug-kinfo@880b00000;
 +		/delete-node/ hdm@880b01000;
-+		/* CDSP: remoteproc@32300000 is disabled */
++		/* CDSP: only drop secure heap (70 MiB); keep cdsp-region & dtb for NPU */
 +		/delete-node/ cdsp-secure-heap-region@82800000;
-+		/delete-node/ cdsp-region@9c900000;
-+		/delete-node/ q6-cdsp-dtb-region@9e900000;
 +		/*
 +		 * Splash framebuffer and multimedia regions with no consumer
 +		 * (camera runs on mainline CAMSS; video-region and the GPU
@@ -66,10 +65,6 @@ only the end-of-file context changes.
 +
 +/* Their only users, all disabled, lose every phandle in the property. */
 +&{/soc@0/remoteproc@4080000} {
-+	/delete-property/ memory-region;
-+};
-+
-+&{/soc@0/remoteproc@32300000} {
 +	/delete-property/ memory-region;
 +};
 +

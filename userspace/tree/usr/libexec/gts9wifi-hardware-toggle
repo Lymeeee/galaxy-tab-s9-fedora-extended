@@ -1,0 +1,49 @@
+#!/usr/bin/sh
+# SPDX-License-Identifier: MIT
+# Enable or physically disable (blacklist + unload) the rear flash LED or
+# coin vibration motor so no application can trigger them unintentionally.
+
+set -eu
+
+[ "$(id -u)" -eq 0 ] || { echo "gts9wifi-hardware-toggle: run as root" >&2; exit 1; }
+
+target="${1:-}"
+action="${2:-}"
+
+case "$target" in
+	flashlight)
+		mod="leds_qcom_flash"
+		conf="/etc/modprobe.d/90-gts9wifi-flashlight-off.conf"
+		;;
+	vibrator)
+		mod="gpio_vibra"
+		conf="/etc/modprobe.d/90-gts9wifi-vibrator-off.conf"
+		;;
+	*)
+		echo "usage: gts9wifi-hardware-toggle <flashlight|vibrator> <on|off>" >&2
+		exit 2
+		;;
+esac
+
+case "$action" in
+	off)
+		if [ "$target" = "flashlight" ] && [ -w /sys/class/leds/white:flash/brightness ]; then
+			printf '0\n' > /sys/class/leds/white:flash/brightness 2>/dev/null || true
+		fi
+		mkdir -p /etc/modprobe.d
+		cat > "$conf" <<EOF
+# Managed by gts9wifi-hardware-toggle
+blacklist $mod
+install $mod /bin/false
+EOF
+		modprobe -r "$mod" 2>/dev/null || true
+		;;
+	on)
+		rm -f "$conf"
+		modprobe "$mod" 2>/dev/null || true
+		;;
+	*)
+		echo "usage: gts9wifi-hardware-toggle <flashlight|vibrator> <on|off>" >&2
+		exit 2
+		;;
+esac

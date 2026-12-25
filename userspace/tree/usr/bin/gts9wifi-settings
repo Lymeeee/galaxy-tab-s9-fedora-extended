@@ -32,6 +32,10 @@ SPEN_BUTTON = '/usr/libexec/gts9wifi-spen-button'
 SPEN_BUTTON_CONF = '/etc/gts9wifi/spen-button'
 LOGGING = '/usr/libexec/gts9wifi-logging'
 LOGGING_FLAG = '/etc/gts9wifi/logging-off'
+HW_TOGGLE = '/usr/libexec/gts9wifi-hardware-toggle'
+FLASH_OFF_CONF = '/etc/modprobe.d/90-gts9wifi-flashlight-off.conf'
+VIBRATOR_OFF_CONF = '/etc/modprobe.d/90-gts9wifi-vibrator-off.conf'
+FLASH_LED_DIR = '/sys/class/leds/white:flash'
 SPEN_BUTTON_DEFAULT = 'KEY_PAGEDOWN'
 CHARGE_LIMIT_PRESETS = [
     ('off', '关闭 完全充满'),
@@ -445,6 +449,125 @@ class Settings(Adw.Application):
         page.add(group)
         return page
 
+    def add_hardware_switches_group(self, page):
+        group = Adw.PreferencesGroup(
+            title='手电筒与震动',
+            description='关闭总开关后会卸载并黑名单对应内核驱动，彻底防止任何应用在公共场合误触发。')
+
+        flash_enabled = not os.path.exists(FLASH_OFF_CONF)
+        flash_row = Adw.SwitchRow(
+            title='启用后置闪光灯 / 手电筒',
+            subtitle='支持多档电流亮度调节；关闭后彻底禁用驱动。',
+            active=flash_enabled)
+
+        torch_row = Adw.ActionRow(
+            title='手电筒亮度',
+            subtitle='拖动滑块即时开关并调节后置补光灯亮度（0 为关闭）。')
+        torch_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        torch_scale.set_size_request(180, -1)
+        torch_scale.set_valign(Gtk.Align.CENTER)
+        torch_scale.set_draw_value(False)
+        torch_row.add_suffix(torch_scale)
+        torch_guard = {'busy': False, 'max_bl': 0}
+
+        def sync_torch_scale():
+            max_str = read(f'{FLASH_LED_DIR}/max_brightness')
+            cur_str = read(f'{FLASH_LED_DIR}/brightness')
+            max_bl = int(max_str) if max_str and max_str.isdigit() else 0
+            cur_bl = int(cur_str) if cur_str and cur_str.isdigit() else 0
+            torch_guard['max_bl'] = max_bl
+            avail = (not os.path.exists(FLASH_OFF_CONF)) and max_bl > 0
+            torch_row.set_sensitive(avail)
+            torch_guard['busy'] = True
+            if avail:
+                torch_scale.set_range(0, max_bl)
+                torch_scale.set_value(min(cur_bl, max_bl))
+                torch_row.set_subtitle(
+                    '拖动滑块即时开关并调节后置补光灯亮度（0 为关闭）。')
+            else:
+                torch_scale.set_range(0, 100)
+                torch_scale.set_value(0)
+                torch_row.set_subtitle(
+                    '已禁用或当前内核未启用闪光灯驱动。')
+            torch_guard['busy'] = False
+
+        def on_torch_changed(scale):
+            if torch_guard['busy'] or torch_guard['max_bl'] <= 0:
+                return
+            val = int(round(scale.get_value()))
+            try:
+                with open(f'{FLASH_LED_DIR}/brightness', 'w', encoding='utf-8') as f:
+                    f.write(f'{val}\n')
+            except OSError:
+                pass
+
+        torch_scale.connect('value-changed', on_torch_changed)
+        sync_torch_scale()
+
+        flash_guard = {'busy': False}
+
+        def on_flash_toggled(row, _pspec):
+            if flash_guard['busy']:
+                return
+            action = 'on' if row.get_active() else 'off'
+            flash_guard['busy'] = True
+            row.set_sensitive(False)
+            torch_row.set_sensitive(False)
+
+            def worker():
+                result = run(['pkexec', HW_TOGGLE, 'flashlight', action], timeout=30)
+                GLib.idle_add(finish, result)
+
+            def finish(result):
+                flash_guard['busy'] = False
+                row.set_sensitive(True)
+                if result is None or result.returncode != 0:
+                    flash_guard['busy'] = True
+                    row.set_active(not os.path.exists(FLASH_OFF_CONF))
+                    flash_guard['busy'] = False
+                sync_torch_scale()
+                if action == 'on' and torch_guard['max_bl'] <= 0:
+                    GLib.timeout_add(300, lambda: (sync_torch_scale(), False)[1])
+                return False
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        flash_row.connect('notify::active', on_flash_toggled)
+        group.add(flash_row)
+        group.add(torch_row)
+
+        vib_row = Adw.SwitchRow(
+            title='启用震动马达',
+            subtitle='仅限力反馈/游戏触发；关闭后卸载并黑名单 gpio-vibra 驱动。',
+            active=not os.path.exists(VIBRATOR_OFF_CONF))
+        vib_guard = {'busy': False}
+
+        def on_vib_toggled(row, _pspec):
+            if vib_guard['busy']:
+                return
+            action = 'on' if row.get_active() else 'off'
+            vib_guard['busy'] = True
+            row.set_sensitive(False)
+
+            def worker():
+                result = run(['pkexec', HW_TOGGLE, 'vibrator', action], timeout=30)
+                GLib.idle_add(finish, result)
+
+            def finish(result):
+                vib_guard['busy'] = False
+                row.set_sensitive(True)
+                if result is None or result.returncode != 0:
+                    vib_guard['busy'] = True
+                    row.set_active(not os.path.exists(VIBRATOR_OFF_CONF))
+                    vib_guard['busy'] = False
+                return False
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        vib_row.connect('notify::active', on_vib_toggled)
+        group.add(vib_row)
+        page.add(group)
+
     def add_logging_group(self, page):
         logs = Adw.PreferencesGroup(
             title='日志',
@@ -760,6 +883,8 @@ class Settings(Adw.Application):
             '恢复最近一次系统分区及内核备份。',
             '回滚', self.rollback_boot, destructive=True)
         page.add(kernel)
+
+        self.add_hardware_switches_group(page)
 
         protection = Adw.PreferencesGroup(title='保护')
         self.protect_row = Adw.SwitchRow(

@@ -15,6 +15,7 @@
 #include <dt-bindings/iio/qcom,spmi-vadc.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/leds/common.h>
 #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
 #include <dt-bindings/usb/pd.h>
@@ -352,6 +353,12 @@
 				remote-endpoint = <&sm5714_sbu_out>;
 			};
 		};
+	};
+
+	/* Stock dc_vibrator (board-id 04 retail): coin motor driven from TLMM GPIO18. */
+	vibrator {
+		compatible = "gpio-vibrator";
+		enable-gpios = <&tlmm 18 GPIO_ACTIVE_HIGH>;
 	};
 
 	gpio-keys {
@@ -2019,6 +2026,45 @@
 	 */
 	/delete-property/ interconnects;
 	status = "okay";
+};
+
+/*
+ * Compute DSP / Hexagon HTP v73 NPU (remoteproc@32300000).
+ * Opt-in boot (qcom,no-auto-boot) so normal startup and deep suspend are
+ * unaffected until userspace explicitly starts CDSP; early-glink, handover
+ * grace and early-tx-intent work around Samsung's downstream CDSP firmware
+ * entering its first power collapse before FastRPC finishes probing.
+ */
+&remoteproc_cdsp {
+	firmware-name = "qcom/sm8550/cdsp.mdt",
+			"qcom/sm8550/cdsp_dtb.mdt";
+	qcom,early-glink;
+	qcom,no-auto-boot;
+	qcom,handover-delay-ms = <1000>;
+	status = "okay";
+
+	glink-edge {
+		fastrpc {
+			qcom,early-tx-intent = <40>;
+		};
+	};
+};
+
+/*
+ * Rear dual-channel LED flash / torch wired to PM8550 flash controller
+ * channels 0 and 1 (1-indexed led-sources <1>, <2>, ganged with symmetry).
+ */
+&pm8550_flash {
+	status = "okay";
+
+	led-0 {
+		function = LED_FUNCTION_FLASH;
+		color = <LED_COLOR_ID_WHITE>;
+		led-sources = <1>, <2>;
+		led-max-microamp = <300000>;
+		flash-max-microamp = <1000000>;
+		flash-max-timeout-us = <500000>;
+	};
 };
 
 /*

@@ -12,21 +12,22 @@
 | 硬件/功能 | 状态 |
 |---|---|
 | CPU | 正常 |
-| GPU | 正常（视频硬解所有软件都能调用；需要在杂项设置里手动安装满血版ffmpeg） |
-| WLAN | 正常 |
-| 蓝牙 | 正常 |
+| GPU | 正常（视频硬解全生态可用；可在杂项设置里开启 RPM Fusion 安装满血版 ffmpeg） |
+| WLAN | 正常（Wi-Fi 6E，自动注入原厂 EFS MAC） |
+| 蓝牙 | 正常（自动注入原厂 EFS MAC） |
 | 休眠 | 正常（Deep Suspend，实测休眠耗电比安卓少一丢丢） |
-| 扬声器 | 正常（有内置调音，有扬声器保护） |
-| 震动 | 正常（但好像也没什么用处） |
-| 相机和闪光灯 | 正常（闪光灯不想修） |
-| 充电 | 最高可以握手45W PPS（可开启满电自动直供电） |
-| 屏幕 | 正常（HDR也实现了） |
+| 扬声器 | 正常（4.0 独立 TDM + 原厂校准保护 + 内置调音 EQ） |
+| 震动 | 正常（`gpio-vibrator`，杂项设置提供物理级总开关防误触发） |
+| 相机和闪光灯 | 正常（前后摄 + 连续自动对焦 + 原厂 CCM；后置闪光灯/手电筒支持多档亮度调节，杂项设置提供总开关与亮度滑块） |
+| 充电 | 最高可以握手45W PPS（可开启 90%/80%/50% 电池保护及满电自动旁路直供电） |
+| 屏幕 | 正常（120Hz DSC + 900 nit HDR/EDR + 内核 DRM Atomic 同步 HBM 切换） |
 | 官方皮套键盘 | 正常（合盖休眠开盖唤醒也正常） |
-| USBC接口 | USB3.2 10G（DP Alt视频输出正常） |
-| 传感器 | 正常 |
-| 指纹 | 仅限于能用（适配非常感人） |
-| NPU | 确定这玩意有用么?暂时不想修 |
-| SE linux | 正常 |
+| USBC接口 | USB3.2 10G（DP Alt 视频 + DP 音频输出正常） |
+| 传感器 | 正常（加速度计 / 陀螺仪 / 环境光） |
+| 指纹 | 仅限于能用（光学指纹录入/验证可用，适配手感仍弱于原厂） |
+| NPU | 已打通内核 CDSP / FastRPC（Hexagon HTP v73，按需启动零休眠开销，固件自动从原厂分区提取） |
+| GPS | 未启用（高通将 GNSS 放在 MPSS 基带子系统内，开启会常驻吃掉 300+ MiB 内存且极易影响深度休眠） |
+| SELinux | 正常（Enforcing） |
 | S Pen | 正常（写写画画/悬停/4096压感/倾斜/充电与拔出弹窗/蓝牙电量/蓝牙按键） |
 
   注意：关机充电我没做，插入充电器直接开机属于正常，如果黑屏的话是触发烧屏保护了，按一下电源键解除即可
@@ -35,20 +36,18 @@
 
 ## 镜像与更新
 
-所有预构建产物都在 [Releases](https://github.com/Lymeeee/galaxy-tab-s9-fedora-extended/releases) 中发布：
+所有用户态 RPM 包（`gts9wifi-userspace`、`gts9wifi-dynpart`、`gts9wifi-fingerprint`、`libfprint`、`libcamera`、`qcom-va-driver`、`mutter`、`librepods`）均通过自建 GitHub Pages DNF 源分发（`/etc/yum.repos.d/gts9wifi.repo`，`priority=10`，只保留最新 1 版）；内核镜像与快照在 [Releases](https://github.com/Lymeeee/galaxy-tab-s9-fedora-extended/releases) 中发布：
 
-- **`latest`** — 滚动更新频道，`gts9wifi-update` 默认从这里拉取：包含最新的 `gts9wifi-userspace`、`gts9wifi-dynpart`、`libcamera`、`qcom-va-driver`（VA-API 视频硬解）、`mutter`（内置屏 HDR/EDR）以及当前内核配对包（RPM + TWRP 刷机包），旧版本会自动清理。
-- **`kernel-7.3.6-<YYYYMMDD>.<run>`** — 不可变内核快照（包含内核 RPM、TWRP 刷机包 `gts9wifi-fedora-7.3.6-<build>.zip`、`BUILD-METADATA.txt` 和校验文件），可用于通过 `gts9wifi-update kernel --tag ...` 固定或回滚到指定内核版本。
-- **`rootfs-…`** — 开箱即用的 Fedora 44 GNOME 根文件系统压缩包（约 1.8 GB），内置 GNOME 桌面、设备用户态组件、固件和对应内核模块。
-- **`gts9wifi-fingerprint-…`** — 光学指纹安全运行环境与 `libfprint` 驱动包，由更新工具按需拉取。
+- **`latest`** — 滚动内核频道，`gts9wifi-update` 默认从这里拉取当前最新的内核 RPM 与 TWRP 刷机包。
+- **`kernel-7.4.0-<YYYYMMDD>.<run>`** — 不可变内核快照（包含内核 RPM、TWRP 刷机包 `gts9wifi-fedora-7.4.0-<build>.zip`、`BUILD-METADATA.txt` 和校验文件），可用于通过 `gts9wifi-update kernel --tag ...` 固定或回滚到指定内核版本。
+- **`rootfs-…`** — 开箱即用的 Fedora 45 GNOME 根文件系统压缩包，内置 GNOME 桌面、设备用户态组件、固件和对应内核模块。
 
 完整安装步骤见 [安装指南 (INSTALL.md)](INSTALL.md)。系统装好后的日常更新命令：
 
 ```sh
-gts9wifi-update check-all            # 检查所有组件的本地/远端版本
-sudo gts9wifi-update all             # 更新 userspace / mutter / vaapi / libcamera / 指纹等（不含内核）
-sudo gts9wifi-update ffmpeg          # 从 RPM Fusion 安装满血版 ffmpeg（H.264/HEVC/HDR10）
-sudo gts9wifi-update kernel --flash  # 更新并刷入新内核（boot/init_boot/vendor_boot/dtbo + 内核 RPM）
+sudo dnf upgrade --refresh           # 一步到位：更新全部系统/设备用户态 RPM，并自动检查/刷写新版内核（电量不足或已是最新会自动跳过）
+sudo gts9wifi-update check           # 查看本机内核/启动分区与远端版本状态
+sudo gts9wifi-update rollback        # 恢复最近一次自动保留的 boot/init_boot/vendor_boot/dtbo 分区与内核备份
 ```
 
 更多技术细节和说明文档见 `docs/`：
