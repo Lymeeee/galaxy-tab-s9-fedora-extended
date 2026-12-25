@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.8
+Version:        0.18.9
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -434,6 +434,12 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Fri Dec 25 2026 Lymeeee <mr_xunyu@163.com> - 0.18.9-1
+- gts9d: send value and trailing newline in a single write() syscall in
+  SysRoot::write_line so sysfs store callbacks do not fail with -EINVAL.
+- gts9wifi-speaker-protection: coalesce rapid resume requests via a
+  flock-guarded pending flag instead of colliding on systemd-run.
+
 * Wed Dec 23 2026 Lymeeee <mr_xunyu@163.com> - 0.18.8-1
 - Narrow gts9wifi-protect kernel excludes so kernel-headers,
   kernel-srpm-macros, kernel-tools, and kernel-tools-libs can update.

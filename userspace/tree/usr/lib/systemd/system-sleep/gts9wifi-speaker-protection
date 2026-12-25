@@ -7,8 +7,32 @@
 
 set -u
 
+UNIT=gts9wifi-speaker-protection-resume.service
+PENDING=/run/gts9wifi-speaker-protection-resume.pending
+RUNNING=/run/gts9wifi-speaker-protection-resume.running
+LOCK=/run/gts9wifi-speaker-protection-resume.lock
+
 case "${1:-}" in
 post)
+	i=0
+	while [ "$i" -lt 10 ]; do
+		if (
+			flock -x 9
+			: > "$PENDING"
+			[ -e "$RUNNING" ] && systemctl is-active --quiet "$UNIT"
+		) 9>"$LOCK" 2>/dev/null; then
+			exit 0
+		fi
+		systemctl is-active --quiet "$UNIT" || break
+		sleep 0.05
+		i=$((i + 1))
+	done
+	if (
+		flock -x 9
+		[ -e "$RUNNING" ] && systemctl is-active --quiet "$UNIT"
+	) 9>"$LOCK" 2>/dev/null; then
+		exit 0
+	fi
 	systemctl reset-failed gts9wifi-speaker-protection-resume >/dev/null 2>&1 || true
 	/usr/bin/systemd-run --unit=gts9wifi-speaker-protection-resume --collect \
 		--no-block /usr/libexec/gts9wifi-speaker-protection --resume || true

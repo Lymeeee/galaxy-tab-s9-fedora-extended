@@ -82,28 +82,44 @@ find_card() {
 	return 1
 }
 
-cache_cal_from_secefs
+PENDING_FILE="/run/gts9wifi-speaker-protection-resume.pending"
+RUNNING_FILE="/run/gts9wifi-speaker-protection-resume.running"
+RESUME_LOCK="/run/gts9wifi-speaker-protection-resume.lock"
 
-CARD=""
-MAX_WAIT=180
-if [ "$RESUME_MODE" -eq 1 ]; then
-	MAX_WAIT=30
-fi
-i=0
-while [ "$i" -lt "$MAX_WAIT" ]; do
-	if CARD=$(find_card) && amixer -c "$CARD" cget name="Front Left DSP1 Preload Switch" >/dev/null 2>&1; then
-		break
-	fi
+cleanup_running() {
+	(
+		flock -x 9
+		[ "$(cat "$RUNNING_FILE" 2>/dev/null)" = "$$" ] && rm -f "$RUNNING_FILE"
+	) 9>"$RESUME_LOCK" 2>/dev/null || true
+}
+
+run_pass() {
 	CARD=""
-	sleep 0.5
-	i=$((i + 1))
-done
-if [ -z "$CARD" ]; then
-	echo "gts9wifi-speaker-protection: timed out waiting for CS35L45 controls" >&2
-	exit 0
-fi
+	MAX_WAIT=180
+	if [ "$RESUME_MODE" -eq 1 ]; then
+		MAX_WAIT=30
+	fi
+	i=0
+	while [ "$i" -lt "$MAX_WAIT" ]; do
+		if CARD=$(find_card) && amixer -c "$CARD" cget name="Front Left DSP1 Preload Switch" >/dev/null 2>&1; then
+			break
+		fi
+		CARD=""
+		sleep 0.5
+		i=$((i + 1))
+	done
+	if [ -z "$CARD" ]; then
+		echo "gts9wifi-speaker-protection: timed out waiting for CS35L45 controls" >&2
+		return 0
+	fi
 
-TEMP=$(read_u24 "$CAL_DIR/temp_cal" 2>/dev/null || true)
+	TEMP=$(read_u24 "$CAL_DIR/temp_cal" 2>/dev/null || true)
+
+	apply_amp "Front Left"  ASP_RX1 ""
+	apply_amp "Front Right" ASP_RX2 "_r"
+	apply_amp "Rear Left"   ASP_RX1 "_b"
+	apply_amp "Rear Right"  ASP_RX2 "_br"
+}
 
 apply_amp() {
 	amp="$1"
@@ -148,7 +164,32 @@ apply_amp() {
 	fi
 }
 
-apply_amp "Front Left"  ASP_RX1 ""
-apply_amp "Front Right" ASP_RX2 "_r"
-apply_amp "Rear Left"   ASP_RX1 "_b"
-apply_amp "Rear Right"  ASP_RX2 "_br"
+if [ "$RESUME_MODE" -eq 1 ]; then
+	(
+		flock -x 9
+		printf '%s\n' "$$" > "$RUNNING_FILE"
+	) 9>"$RESUME_LOCK" 2>/dev/null || true
+	trap cleanup_running EXIT
+	cache_cal_from_secefs
+	while :; do
+		(
+			flock -x 9
+			rm -f "$PENDING_FILE"
+		) 9>"$RESUME_LOCK" 2>/dev/null || rm -f "$PENDING_FILE"
+		run_pass
+		if (
+			flock -x 9
+			if [ -e "$PENDING_FILE" ]; then
+				exit 0
+			fi
+			[ "$(cat "$RUNNING_FILE" 2>/dev/null)" = "$$" ] && rm -f "$RUNNING_FILE"
+			exit 1
+		) 9>"$RESUME_LOCK" 2>/dev/null; then
+			continue
+		fi
+		break
+	done
+else
+	cache_cal_from_secefs
+	run_pass
+fi
