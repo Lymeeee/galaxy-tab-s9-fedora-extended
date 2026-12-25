@@ -20,7 +20,7 @@ on:
       keep_versions:
         description: "Maximum number of versions to keep per package name"
         required: false
-        default: 2
+        default: 1
         type: number
 
 permissions:

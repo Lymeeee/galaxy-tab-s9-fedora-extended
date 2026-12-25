@@ -19,7 +19,7 @@ cp "$patch" /root/rpmbuild/SOURCES/
 spec=/root/rpmbuild/SPECS/mutter.spec
 sed -i '/^Source0:/a Patch99:       gts9wifi-mutter-edr.patch' "$spec"
 grep -q '^Patch99:' "$spec" || { echo "Failed to inject Patch99 into mutter.spec" >&2; exit 1; }
-sed -i 's/^Release:.*/Release:       2%{?dist}.gts9wifi6/' "$spec"
+sed -i 's/^Release:.*/Release:       2%{?dist}.gts9wifi7/' "$spec"
 
 rpmbuild -bb --nocheck "$spec"
 

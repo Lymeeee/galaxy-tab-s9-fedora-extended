@@ -135,4 +135,4 @@ jobs:
       artifact_name: gts9wifi-userspace-rpms
       channel: f45
       arch: aarch64
-      keep_versions: 2
+      keep_versions: 1

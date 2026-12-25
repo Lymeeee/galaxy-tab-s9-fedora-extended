@@ -1,0 +1,34 @@
+#!/usr/bin/sh
+# SPDX-License-Identifier: MIT
+#
+# Wrapper around /usr/bin/dnf: when running `sudo dnf upgrade --refresh` on the
+# real device, check for a newer gts9wifi kernel bundle right after DNF exits
+# (so rpmdb locks are already released) and flash it if battery is sufficient.
+
+/usr/bin/dnf "$@"
+rc=$?
+
+[ "$rc" -eq 0 ] || exit "$rc"
+[ "$(id -u)" -eq 0 ] || exit 0
+[ -z "${GTS9WIFI_IN_DNF_HOOK:-}" ] || exit 0
+[ -b /dev/disk/by-partlabel/boot ] || exit 0
+[ -x /usr/bin/gts9wifi-update ] || exit 0
+
+has_upgrade=0
+has_refresh=0
+skip=0
+for arg in "$@"; do
+	case "$arg" in
+		upgrade|up) has_upgrade=1 ;;
+		--refresh) has_refresh=1 ;;
+		-h|--help|--downloadonly|--assumeno|--check-update|check-upgrade) skip=1 ;;
+	esac
+done
+
+if [ "$has_upgrade" -eq 1 ] && [ "$has_refresh" -eq 1 ] && [ "$skip" -eq 0 ]; then
+	echo ""
+	echo ">>> gts9wifi: checking kernel update..."
+	GTS9WIFI_IN_DNF_HOOK=1 /usr/bin/gts9wifi-update kernel --flash --if-newer || true
+fi
+
+exit "$rc"

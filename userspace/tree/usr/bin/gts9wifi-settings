@@ -51,7 +51,6 @@ SPEN_BUTTON_PRESETS = [
     ('无操作', 'none'),
     ('自定义…', None),
 ]
-DEFAULT_KERNEL_TAG = 'latest'
 MIRROR_IDS = ['ustc', 'tuna']
 MIRROR_HOSTS = {
     'ustc': 'mirrors.ustc.edu.cn',
@@ -756,13 +755,7 @@ class Settings(Adw.Application):
 
         kernel = Adw.PreferencesGroup(
             title='内核与启动',
-            description='点击确认后才会写入 boot 分区；工具会自动校验并保留备份。')
-        self.kernel_tag = Adw.EntryRow(title='内核 release 标签')
-        self.kernel_tag.set_text(DEFAULT_KERNEL_TAG)
-        kernel.add(self.kernel_tag)
-        self.action_row(kernel, '更新内核+启动包',
-            '下载并校验，备份并写入新的四大分区，然后安装内核RPM。',
-            '刷写', self.flash_kernel, destructive=True)
+            description='内核随 sudo dnf upgrade --refresh 自动检查并刷写；此处保留启动分区回滚入口。')
         self.action_row(kernel, '回滚',
             '恢复最近一次系统分区及内核备份。',
             '回滚', self.rollback_boot, destructive=True)
@@ -843,18 +836,6 @@ class Settings(Adw.Application):
 
         dialog.connect('response', response)
         dialog.present(self.window)
-
-    def flash_kernel(self):
-        tag = self.kernel_tag.get_text().strip()
-        if not tag or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-' for c in tag):
-            self.alert('标签无效', '请使用 latest 或形如 kernel-7.2.0-20261109.67 的日期标签。')
-            return
-        self.confirm_destructive(
-            '刷写内核和系统分区？',
-            '这会写入boot、init_boot、vendor_boot和dtbo，然后安装匹配的内核RPM。'
-            '工具会校验下载并保留备份。标签：%s' % tag,
-            '刷写内核',
-            lambda: self.open_terminal(['pkexec', UPDATE, 'kernel', '--tag', tag, '--flash']))
 
     def rollback_boot(self):
         self.confirm_destructive(

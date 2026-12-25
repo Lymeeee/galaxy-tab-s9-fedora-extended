@@ -48,8 +48,8 @@ const DIM_ALPHA_HDR = 0;
 const TICK_IDLE_MS = 50;
 const TICK_ACTIVE_MS = 16;
 const HBM_EXIT_MAX_WAIT_MS = 120;
-const HBM_EXIT_SETTLE_MS = 35;
-const HBM_EXIT_FADE_MS = 180;
+const HBM_EXIT_SETTLE_MS = 16;
+const HBM_EXIT_FADE_MS = 35;
 // GNOME 50 removed the X11-only input-region chrome option; non-reactive
 // actors stay input-transparent without it.
 function topChromeOptions(trackFullscreen) {
@@ -97,10 +97,16 @@ function fodNitsFromDbv(dbv) {
 function computeHbmDimAlpha(hdrActive) {
     if (hdrActive || readInt(`${BACKLIGHT_DIR}/hbm_nits`, 0) > 0)
         return DIM_ALPHA_HDR;
-    const raw = readInt(`${BACKLIGHT_DIR}/brightness`, 1024);
-    const maxRaw = Math.max(1, readInt(`${BACKLIGHT_DIR}/max_brightness`, 2047));
-    const frac = Math.max(0, Math.min(1, raw / maxRaw));
-    const userNits = Math.max(2, NORMAL_MAX_NITS * Math.pow(frac, 1.7));
+    const kernelNits = readInt(`${BACKLIGHT_DIR}/current_nits`, -1);
+    let userNits;
+    if (kernelNits > 0) {
+        userNits = Math.max(2, Math.min(NORMAL_MAX_NITS, kernelNits));
+    } else {
+        const raw = readInt(`${BACKLIGHT_DIR}/brightness`, 1024);
+        const maxRaw = Math.max(1, readInt(`${BACKLIGHT_DIR}/max_brightness`, 2047));
+        const frac = Math.max(0, Math.min(1, raw / maxRaw));
+        userNits = Math.max(2, NORMAL_MAX_NITS * Math.pow(frac, 1.7));
+    }
     const fodNits = fodNitsFromDbv(readInt(`${BACKLIGHT_DIR}/fod_brightness`, 1808));
     const targetNits = Math.min(userNits, DIM_TARGET_MAX_NITS);
     const linearRatio = Math.max(0.004, Math.min(0.60, targetNits / fodNits));

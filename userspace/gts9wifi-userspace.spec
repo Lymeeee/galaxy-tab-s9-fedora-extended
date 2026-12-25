@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.9
+Version:        0.18.10
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -289,6 +289,7 @@ fi
 %{_bindir}/gts9ctl
 %{_bindir}/gts9wifi-power
 %{_prefix}/local/bin/gnome-control-center
+%attr(0755, root, root) %{_prefix}/local/bin/dnf
 %{_libdir}/gts9wifi/libgts9-cpuinfo.so
 %{_datadir}/applications/gts9wifi-settings.desktop
 %{_datadir}/icons/hicolor/scalable/apps/gts9wifi-settings.svg
@@ -434,6 +435,15 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Fri Dec 25 2026 Lymeeee <mr_xunyu@163.com> - 0.18.10-1
+- fingerprintOverlay: read exact SDR luminance from kernel current_nits
+  sysfs and shorten HBM exit fade to match DD=0 single-frame panel handoff.
+- gts9wifi-update: add --if-newer mode (skip when up-to-date or low battery)
+  and read sm5714-battery capacity directly in battery_ok().
+- Add /usr/local/bin/dnf wrapper so `sudo dnf upgrade --refresh` automatically
+  checks and flashes newer gts9wifi kernel bundles after DNF exits.
+- gts9wifi-settings: remove manual kernel tag/flash controls, keeping rollback.
+
 * Fri Dec 25 2026 Lymeeee <mr_xunyu@163.com> - 0.18.9-1
 - gts9d: send value and trailing newline in a single write() syscall in
   SysRoot::write_line so sysfs store callbacks do not fail with -EINVAL.

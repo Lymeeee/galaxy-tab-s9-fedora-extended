@@ -33,6 +33,7 @@ calib_dir=""
 calib_from_device=0
 dry=0
 flash=0
+if_newer=0
 reboot_after=0
 backup_arg=""
 
@@ -57,6 +58,7 @@ Options:
   --calib-from-device   import this unit's calibration from sec_efs (ro)
   --dry-run             print the plan without writing
   --flash               allow kernel boot-partition writes (kernel command only)
+  --if-newer            skip flashing if the newest kernel release is already installed
   --reboot              reboot after a successful kernel update/rollback
   --backup DIR          backup directory for rollback
 EOF
@@ -73,6 +75,7 @@ while [ $# -gt 0 ]; do
         --calib-from-device) calib_from_device=1; shift ;;
         --dry-run) dry=1; shift ;;
         --flash) flash=1; shift ;;
+        --if-newer) if_newer=1; shift ;;
         --reboot) reboot_after=1; shift ;;
         --backup) backup_arg=${2:?missing value}; shift 2 ;;
         -h|--help) usage; exit 0 ;;
@@ -202,11 +205,21 @@ download_asset() {
 
 battery_ok() {
     local cap ac
-    cap=$(cat /sys/class/power_supply/*/capacity 2>/dev/null | sort -n | head -1 || true)
+    if [ -r /sys/class/power_supply/sm5714-battery/capacity ]; then
+        cap=$(cat /sys/class/power_supply/sm5714-battery/capacity 2>/dev/null || true)
+    else
+        cap=$(cat /sys/class/power_supply/*/capacity 2>/dev/null | sort -n | head -1 || true)
+    fi
     ac=$(cat /sys/class/power_supply/*/online 2>/dev/null | grep -qx 1 && echo 1 || true)
     [ -n "$cap" ] || { echo "warning: battery capacity not found; cannot check charge" >&2; return 0; }
     echo "battery: ${cap}%${ac:+ (AC online)}"
-    [ "$cap" -ge 25 ] || [ -n "$ac" ] || die "battery below 25%; charge before flashing"
+    if [ "$cap" -lt 25 ] && [ -z "$ac" ]; then
+        if [ "$if_newer" -eq 1 ]; then
+            echo "gts9wifi-update: battery below 25%; skipping kernel update" >&2
+            return 2
+        fi
+        die "battery below 25%; charge before flashing"
+    fi
 }
 
 part_dev() {
@@ -317,6 +330,18 @@ cmd_kernel() {
         die "no TWRP boot bundle in release $tag"
     IFS=$'\t' read -r kzip_name kzip_url <<<"$line"
 
+    if [ "$if_newer" -eq 1 ]; then
+        local installed_rpm boot_kernel
+        installed_rpm=$(rpm -q --qf '%{NEVRA}.rpm\n' linux-gts9wifi 2>/dev/null || true)
+        boot_kernel=$(sed -n 's/^kernel=//p' "$STATE/boot-version" 2>/dev/null | head -1 || true)
+        if [ "$installed_rpm" = "$krpm_name" ] &&
+            { [ -z "$boot_kernel" ] || [ "$boot_kernel" = "$krpm_name" ]; }; then
+            echo "gts9wifi-update: kernel already up to date ($krpm_name)"
+            return 0
+        fi
+        echo "gts9wifi-update: newer kernel available: $krpm_name (installed: ${installed_rpm:-none})"
+    fi
+
     if [ "$dry" -eq 1 ]; then
         echo "would download $krpm_name and $kzip_name from $tag"
         check_part_sizes || true
@@ -328,7 +353,10 @@ cmd_kernel() {
     need_root
     need_cmd unzip
     need_cmd blockdev
-    battery_ok
+    battery_ok || {
+        [ "$if_newer" -eq 1 ] && return 0
+        exit 1
+    }
     check_part_sizes
     running=$(uname -r)
     dir="$STATE/cache/$tag"
