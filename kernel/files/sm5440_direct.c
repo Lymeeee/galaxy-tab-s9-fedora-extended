@@ -85,9 +85,16 @@
  * TCPM answers -EAGAIN while its state machine is not in SNK_READY, or while the
  * source has not signalled SinkTxOK yet.  That is a "try again" condition, not
  * a failure, so the PD properties are retried briefly before giving up.
+ *
+ * Also pace consecutive PPS Requests during initial negotiation: firing
+ * ONLINE=2 -> CURRENT_NOW -> VOLTAGE_NOW back-to-back at 0 ms right after
+ * PS_RDY races the adapter's post-transition window / SinkTxNG update and
+ * triggers Soft Resets (silent fallback to fixed 9 V/3 A) or Hard Resets
+ * (VBUS drop and adapters dropping PPS APDO until a CC detach).
  */
 #define SM5440_PD_RETRY_MS		200
 #define SM5440_PD_RETRIES		5
+#define SM5440_PD_PACE_MS		200
 
 #define SM5440_INITIAL_IBUS_MA		1800
 #define SM5440_VBATREG_MV		4400
@@ -423,6 +430,11 @@ static int sm5440_negotiate_pps(struct sm5440_direct *sm, int vbat_uv,
 		WRITE_ONCE(sm->negotiating, false);
 		return ret;
 	}
+	if (sm5440_psy_get(sm->tcpm, POWER_SUPPLY_PROP_ONLINE) != 2) {
+		ret = -EAGAIN;
+		goto fixed;
+	}
+	msleep(SM5440_PD_PACE_MS);
 
 	/*
 	 * Coarse 250 mA walk down from max_ma to locate the adapter's APDO
@@ -437,6 +449,11 @@ static int sm5440_negotiate_pps(struct sm5440_direct *sm, int vbat_uv,
 	}
 	if (ret)
 		goto fixed;
+	if (sm5440_psy_get(sm->tcpm, POWER_SUPPLY_PROP_ONLINE) != 2) {
+		ret = -EAGAIN;
+		goto fixed;
+	}
+	msleep(SM5440_PD_PACE_MS);
 
 	/*
 	 * Fine 50 mA probe above the coarse match so adapters with non-250 mA
@@ -455,6 +472,12 @@ static int sm5440_negotiate_pps(struct sm5440_direct *sm, int vbat_uv,
 
 			if (!fine_ret) {
 				ma = fine;
+				if (sm5440_psy_get(sm->tcpm,
+						   POWER_SUPPLY_PROP_ONLINE) != 2) {
+					ret = -EAGAIN;
+					goto fixed;
+				}
+				msleep(SM5440_PD_PACE_MS);
 				break;
 			}
 			if (fine_ret != -EINVAL) {
@@ -470,6 +493,12 @@ static int sm5440_negotiate_pps(struct sm5440_direct *sm, int vbat_uv,
 			       *target_mv * 1000);
 	if (ret)
 		goto fixed;
+	if (sm5440_psy_get(sm->tcpm, POWER_SUPPLY_PROP_ONLINE) != 2) {
+		dev_warn(sm->dev,
+			 "PPS contract dropped to fixed PD during negotiation\n");
+		ret = -EAGAIN;
+		goto fixed;
+	}
 
 	WRITE_ONCE(sm->negotiating, false);
 	dev_info(sm->dev, "PPS contract requested: %d mV/%d mA\n",
@@ -477,7 +506,10 @@ static int sm5440_negotiate_pps(struct sm5440_direct *sm, int vbat_uv,
 	return 0;
 
 fixed:
-	sm5440_psy_retry(sm, POWER_SUPPLY_PROP_ONLINE, 1);
+	if (sm5440_psy_get(sm->tcpm, POWER_SUPPLY_PROP_ONLINE) == 2) {
+		msleep(SM5440_PD_PACE_MS);
+		sm5440_psy_retry(sm, POWER_SUPPLY_PROP_ONLINE, 1);
+	}
 	WRITE_ONCE(sm->negotiating, false);
 	return ret;
 }
@@ -572,6 +604,8 @@ static int sm5440_refresh_pps(struct sm5440_direct *sm, int desired_mv,
 	}
 
 	if (abs(target_mv - sm->target_mv) >= SM5440_PPS_V_STEP_MV) {
+		if (curr_dirty)
+			msleep(SM5440_PD_PACE_MS);
 		ret = sm5440_psy_retry(sm, POWER_SUPPLY_PROP_VOLTAGE_NOW,
 				       target_mv * 1000);
 		if (ret)
@@ -979,7 +1013,13 @@ static int sm5440_start(struct sm5440_direct *sm)
 	if (ret)
 		goto restore;
 
-	if (sm5440_psy_get(sm->tcpm, POWER_SUPPLY_PROP_USB_TYPE) !=
+	/*
+	 * Verify that PPS is actually active (ONLINE == 2), not merely
+	 * advertised in USB_TYPE: TCPM keeps USB_TYPE == PD_PPS even after a
+	 * Soft Reset silently reverts the contract to fixed 9 V/3 A.
+	 */
+	if (sm5440_psy_get(sm->tcpm, POWER_SUPPLY_PROP_ONLINE) != 2 ||
+	    sm5440_psy_get(sm->tcpm, POWER_SUPPLY_PROP_USB_TYPE) !=
 	    POWER_SUPPLY_USB_TYPE_PD_PPS) {
 		dev_warn(sm->dev,
 			 "PPS contract lost before pump start; aborting\n");
