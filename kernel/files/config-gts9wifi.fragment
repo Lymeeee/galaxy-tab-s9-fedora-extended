@@ -138,6 +138,7 @@ CONFIG_TOUCHSCREEN_WACOM_WEZ01=y
 # using mainline pstore/ramoops at 0x880900000 (XBL/ABL overwrites 0x880200000
 # from the UFS DEBUG partition on every boot, so disable sec_log).
 # CONFIG_SAMSUNG_GTS9WIFI_SEC_LOG is not set
+# CONFIG_LOGO is not set
 CONFIG_PSTORE=y
 CONFIG_PSTORE_RAM=y
 CONFIG_PSTORE_CONSOLE=y
