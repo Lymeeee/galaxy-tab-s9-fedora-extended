@@ -1242,14 +1242,19 @@ static void sm5440_work(struct work_struct *work)
 			dev_warn(sm->dev, "direct-charge start failed: %d\n", ret);
 			if (ret == -EOPNOTSUPP &&
 			    (sm->resume_cc_reset_pending ||
-			     (sm->last_pps_jiffies &&
+			     ((sm->last_pps_jiffies ||
+			       sm5440_psy_get(sm->tcpm,
+					      POWER_SUPPLY_PROP_USB_TYPE) ==
+			       POWER_SUPPLY_USB_TYPE_PD_PPS) &&
 			      !sm->runtime_cc_reset_done))) {
 				bool from_resume;
 
 				/*
 				 * TCPM can transiently answer -EOPNOTSUPP right
-				 * after SNK_READY/VDM discovery or resume; retry
-				 * before issuing a disruptive CC source reset.
+				 * after SNK_READY/VDM discovery, resume, or a
+				 * cold boot where ABL left the adapter's PD
+				 * state machine wedged; retry before issuing
+				 * one CC source reset.
 				 */
 				if (++sm->pps_notsupp_fails < 3) {
 					delay = msecs_to_jiffies(2000);
@@ -1266,7 +1271,9 @@ static void sm5440_work(struct work_struct *work)
 						 "PPS unsupported %s; triggered CC reset to re-negotiate PD\n",
 						 from_resume ?
 						 "after resume" :
-						 "after active PPS session");
+						 (sm->last_pps_jiffies ?
+						  "after active PPS session" :
+						  "on initial PPS attach"));
 					sm->cc_reset_until =
 						jiffies + msecs_to_jiffies(6000);
 					sm->resume_until =
