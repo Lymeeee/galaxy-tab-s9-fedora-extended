@@ -34,3 +34,7 @@ gts9wifi-fedora-*.zip
 # macOS metadata
 *:Zone.Identifier
 .DS_Store
+
+# Python bytecode
+__pycache__/
+*.pyc
