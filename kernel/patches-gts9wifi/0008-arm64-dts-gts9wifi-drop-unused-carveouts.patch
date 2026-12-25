@@ -7,7 +7,7 @@ only the end-of-file context changes.
 
 --- a/arch/arm64/boot/dts/qcom/sm8550-samsung-gts9wifi.dts
 +++ b/arch/arm64/boot/dts/qcom/sm8550-samsung-gts9wifi.dts
-@@ -1896,4 +1896,62 @@
+@@ -1896,4 +1896,63 @@
          pinctrl-0 = <&pogo_control>, <&pogo_irqs>;
          wakeup-source;
      };
