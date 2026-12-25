@@ -32,7 +32,7 @@ index 807bdf3..82315f2 100644
  	Benchmark bench_;
  };
 diff --git a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
-index 03838aa..2dbb2dd 100644
+index 03838aa..fffec51 100644
 --- a/src/ipa/simple/algorithms/agc.cpp
 +++ b/src/ipa/simple/algorithms/agc.cpp
 @@ -22,79 +22,81 @@ LOG_DEFINE_CATEGORY(IPASoftExposure)
@@ -45,7 +45,7 @@ index 03838aa..2dbb2dd 100644
 + * (~195/255 sRGB), which blew out highlights once LSC and AWB were applied.
   */
 -static constexpr unsigned int kExposureBinsCount = 5;
-+static constexpr float kDefaultTargetSrgb = 0.43f;
++static constexpr float kDefaultTargetSrgb = 0.49f;
 +static constexpr float kSrgbDeadband = 0.025f;
 +static constexpr float kSrgbConvergedTol = 0.07f;
  
@@ -362,10 +362,10 @@ index 03838aa..2dbb2dd 100644
 +	const double range = std::max(255.0 - bl, 1.0);
 +	const double binWidth = 256.0 / SwIspStats::kYHistogramSize;
 +
-+	/* Account for mild average LSC/AWB luminance uplift in the GPU shader. */
++	/* Account mildly for post-AWB luminance uplift without underexposing indoor scenes. */
 +	const auto &awb = context.activeState.awb.gains;
-+	const double awbLuma = std::clamp(
-+		0.299 * awb.r() + 0.587 * awb.g() + 0.114 * awb.b(), 1.0, 1.6);
++	const double rawAwbLuma = 0.299 * awb.r() + 0.587 * awb.g() + 0.114 * awb.b();
++	const double awbLuma = std::clamp(1.0 + (rawAwbLuma - 1.0) * 0.45, 1.0, 1.25);
 +
 +	uint64_t total = 0;
 +	uint64_t highCount = 0;
@@ -418,7 +418,7 @@ index 03838aa..2dbb2dd 100644
 +		double excess = std::clamp((satFrac - 0.012) / 0.06, 0.0, 1.0);
 +		targetSrgb -= excess * 0.12;
 +	}
-+	targetSrgb = std::max(targetSrgb, 0.27);
++	targetSrgb = std::max(targetSrgb, 0.34);
  
 -	updateExposure(context, frameContext, exposureMSV);
 +	updateExposure(context, frameContext, meanSrgb, targetSrgb);
@@ -454,11 +454,101 @@ index 2e0bcd1..69042cc 100644
  };
  
  } /* namespace ipa::soft::algorithms */
+diff --git a/src/ipa/simple/algorithms/awb.cpp b/src/ipa/simple/algorithms/awb.cpp
+index 621a02c..50a40ba 100644
+--- a/src/ipa/simple/algorithms/awb.cpp
++++ b/src/ipa/simple/algorithms/awb.cpp
+@@ -8,6 +8,7 @@
+ #include "awb.h"
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <numeric>
+ #include <stdint.h>
+ 
+@@ -40,6 +41,10 @@ int Awb::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
+ 		tuningData["lscK2"].get<double>().value_or(0.0));
+ 	lscMaxGain_ = static_cast<float>(
+ 		tuningData["lscMaxGain"].get<double>().value_or(1.0));
++	minRbProduct_ = static_cast<float>(
++		tuningData["minRbProduct"].get<double>().value_or(2.75));
++	minRedGain_ = static_cast<float>(
++		tuningData["minRedGain"].get<double>().value_or(1.15));
+ 
+ 	return 0;
+ }
+@@ -119,8 +124,23 @@ void Awb::process(IPAContext &context,
+ 	 */
+ 	const float rawR = sum.r() <= sum.g() / 4 ? 4.0f : static_cast<float>(sum.g()) / sum.r();
+ 	const float rawB = sum.b() <= sum.g() / 4 ? 4.0f : static_cast<float>(sum.g()) / sum.b();
+-	const float targetR = std::clamp(rawR * rGainScale_, 0.5f, 4.0f);
+-	const float targetB = std::clamp(rawB * bGainScale_, 0.5f, maxBlueGain_);
++	float targetR = std::clamp(rawR * rGainScale_, minRedGain_, 4.0f);
++	float targetB = std::clamp(rawB * bGainScale_, 0.8f, maxBlueGain_);
++
++	/*
++	 * Planckian green-tint guard: natural light sources trade red against
++	 * blue along a roughly constant rGain*bGain locus. When a large warm
++	 * yellow/orange object dominates grey-world while blue is capped,
++	 * rGain*bGain collapses and leaves a strong green cast on neutral greys.
++	 * Gently lift both R and B (suppressing excess green) back toward the
++	 * Planckian locus, weighting R slightly more to restore natural warmth.
++	 */
++	if (minRbProduct_ > 0.0f && targetR * targetB < minRbProduct_) {
++		float deficit = minRbProduct_ / std::max(targetR * targetB, 0.25f);
++		float boost = std::min(std::sqrt(deficit), 1.35f);
++		targetR = std::clamp(targetR * boost * 1.04f, minRedGain_, 4.0f);
++		targetB = std::clamp(targetB * boost * 0.96f, 0.8f, maxBlueGain_);
++	}
+ 	auto &gains = context.activeState.awb.gains;
+ 	if (!initialized_) {
+ 		gains = { { targetR, 1.0f, targetB } };
+diff --git a/src/ipa/simple/algorithms/awb.h b/src/ipa/simple/algorithms/awb.h
+index 1a1aa45..a9418d5 100644
+--- a/src/ipa/simple/algorithms/awb.h
++++ b/src/ipa/simple/algorithms/awb.h
+@@ -40,6 +40,8 @@ private:
+ 	float lscK1_ = 0.0f;
+ 	float lscK2_ = 0.0f;
+ 	float lscMaxGain_ = 1.0f;
++	float minRbProduct_ = 2.75f;
++	float minRedGain_ = 1.15f;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+diff --git a/src/ipa/simple/algorithms/ccm.cpp b/src/ipa/simple/algorithms/ccm.cpp
+index ef9aa61..59cf876 100644
+--- a/src/ipa/simple/algorithms/ccm.cpp
++++ b/src/ipa/simple/algorithms/ccm.cpp
+@@ -64,10 +64,10 @@ void Ccm::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 	 */
+ 	Matrix<float, 3, 3> ccm = currentCcm_.value();
+ 	const double again = context.activeState.agc.again;
+-	if (again > 2.0) {
++	if (again > 4.0) {
+ 		const float t = static_cast<float>(
+-			(std::log2(again) - 1.0) / (std::log2(12.0) - 1.0));
+-		const float strength = 1.0f - 0.45f * std::clamp(t, 0.0f, 1.0f);
++			(std::log2(again) - 2.0) / (std::log2(14.0) - 2.0));
++		const float strength = 1.0f - 0.22f * std::clamp(t, 0.0f, 1.0f);
+ 		for (unsigned int r = 0; r < 3; r++) {
+ 			for (unsigned int c = 0; c < 3; c++) {
+ 				const float id = (r == c) ? 1.0f : 0.0f;
 diff --git a/src/ipa/simple/data/hi1337-gts9u-front.yaml b/src/ipa/simple/data/hi1337-gts9u-front.yaml
-index cd8d5a1..f31ae22 100644
+index cd8d5a1..f520711 100644
 --- a/src/ipa/simple/data/hi1337-gts9u-front.yaml
 +++ b/src/ipa/simple/data/hi1337-gts9u-front.yaml
-@@ -13,8 +13,8 @@ algorithms:
+@@ -7,14 +7,16 @@ algorithms:
+   - Awb:
+       algorithm: grey
+       # Counter grey-world blue cast on warm skin tones and front optics.
+-      rGainScale: 1.06
+-      bGainScale: 0.86
++      rGainScale: 1.08
++      bGainScale: 0.88
+       maxBlueGain: 2.2
++      minRbProduct: 2.80
++      minRedGain: 1.22
        awbEmaAlpha: 0.22
        # 4:3 radial LSC fit extracted from OEM com.samsung.tuned.hynix_hi1337_front.bin.
        lscK1: 0.0
@@ -469,21 +559,27 @@ index cd8d5a1..f31ae22 100644
    - Ccm:
        # Front module. Matrices extracted from the OEM
        # Chromatix tuning; every row sums to one so neutral scenes stay
-@@ -47,4 +47,7 @@ algorithms:
+@@ -47,4 +49,7 @@ algorithms:
            offsets: [ 0, 0, 0 ]
    - Adjust:
    - Agc:
-+      targetSrgb: 0.45
-+      highlightGuardRatio: 0.05
++      targetSrgb: 0.51
++      highlightGuardRatio: 0.06
 +      antiBandingHz: 50
  ...
 diff --git a/src/ipa/simple/data/hi1337-gts9u-rear.yaml b/src/ipa/simple/data/hi1337-gts9u-rear.yaml
-index 7fb1734..74972a1 100644
+index 7fb1734..ac210f0 100644
 --- a/src/ipa/simple/data/hi1337-gts9u-rear.yaml
 +++ b/src/ipa/simple/data/hi1337-gts9u-rear.yaml
-@@ -8,9 +8,9 @@ algorithms:
+@@ -7,10 +7,15 @@ algorithms:
+   - Awb:
        algorithm: grey
        awbEmaAlpha: 0.22
++      rGainScale: 1.08
++      bGainScale: 0.92
++      maxBlueGain: 2.3
++      minRbProduct: 2.85
++      minRedGain: 1.25
        # 4:3 radial LSC fit extracted from OEM com.samsung.tuned.hynix_hi1337.bin.
 -      lscK1: 1.08
 -      lscK2: 0.33
@@ -494,12 +590,12 @@ index 7fb1734..74972a1 100644
    - Ccm:
        # Rear module. Matrices extracted from the OEM
        # Chromatix tuning; every row sums to one so neutral scenes stay
-@@ -43,4 +43,7 @@ algorithms:
+@@ -43,4 +48,7 @@ algorithms:
            offsets: [ 0, 0, 0 ]
    - Adjust:
    - Agc:
-+      targetSrgb: 0.43
-+      highlightGuardRatio: 0.04
++      targetSrgb: 0.49
++      highlightGuardRatio: 0.05
 +      antiBandingHz: 50
  ...
 diff --git a/src/ipa/simple/ipa_context.h b/src/ipa/simple/ipa_context.h
@@ -1052,7 +1148,7 @@ index 2804315..669d6bd 100644
  			.unitCellSize = { 1120, 1120 },
  			.testPatternModes = {
 diff --git a/src/libcamera/shaders/bayer_1x_packed.frag b/src/libcamera/shaders/bayer_1x_packed.frag
-index dba2a6a..03d32aa 100644
+index dba2a6a..c0f5346 100644
 --- a/src/libcamera/shaders/bayer_1x_packed.frag
 +++ b/src/libcamera/shaders/bayer_1x_packed.frag
 @@ -95,6 +95,35 @@ float bilateral5(float c, vec4 n, float invSigma2)
@@ -1091,7 +1187,7 @@ index dba2a6a..03d32aa 100644
  void main(void)
  {
  	vec3 rgb;
-@@ -243,42 +272,53 @@ void main(void)
+@@ -243,42 +272,60 @@ void main(void)
  	 * - On G (EO/OE) sites, lightly smooth C against the 4 already-fetched
  	 *   diagonal G neighbors with a tighter edge threshold to keep luma sharp.
  	 */
@@ -1159,40 +1255,52 @@ index dba2a6a..03d32aa 100644
 -		(even_row ?
 -			vec3(patterns.y, c_denoised, patterns.x) :
 -			vec3(patterns.wz, c_denoised));
--
++	/* Black level normalisation */
++	rgb = max((rgb - blacklevel) / (1.0 - blacklevel), vec3(0.0));
+ 
 -	/*
 -	 * \todo: Black level normalising, AWB and digital gain could be
 -	 * reworked into a single multiplication.
 -	 */
 -	rgb = (rgb - blacklevel) / (1.0 - blacklevel);
-+	/* Black level normalisation */
-+	rgb = max((rgb - blacklevel) / (1.0 - blacklevel), vec3(0.0));
++	/* Measure raw sensor saturation BEFORE LSC/AWB: once any channel hits
++	 * ADC full-well (~0.85..1.0), multiplying by unequal AWB gains (R>1,
++	 * G=1, B>1) fabricates magenta/pink highlights. Smoothly desaturate
++	 * clipped highlights toward pure neutral white. */
++	float rawMax = max(rgb.r, max(rgb.g, rgb.b));
++	float rawClip = smoothstep(0.76, 0.96, rawMax);
  
  	/* Radial 4:3 lens shading correction (attenuated at high ISO to avoid
  	 * lifting corner shadow noise). */
-@@ -291,23 +331,36 @@ void main(void)
+@@ -291,23 +338,46 @@ void main(void)
  		rgb *= lscGain;
  	}
  
 -	/* Apply AWB gains, and saturate each channel at sensor range */
 -	rgb = clamp(rgb * awb, vec3(0.0), vec3(1.0));
-+	/* Apply AWB gains without hard-clipping before CCM so highlights stay
-+	 * colour-accurate instead of shifting magenta/cyan. */
-+	rgb = rgb * awb;
++	/* Smoothly collapse AWB gains toward neutral mean on sensor-clipped pixels
++	 * so clipped sunlight/lamps never turn pink/magenta. */
++	float awbMean = dot(awb, vec3(0.299, 0.587, 0.114));
++	vec3 effAwb = mix(awb, vec3(awbMean), rawClip);
++	rgb = rgb * effAwb;
  
  	/* Colour Correction Matrix */
 -	rgb = ccm * rgb;
 +	rgb = max(ccm * rgb, vec3(0.0));
 +
-+	/* C1-continuous filmic highlight roll-off (blend luminance-preserving and
-+	 * per-channel compression for natural skies and clean white speculars). */
++	/* Also desaturate post-CCM super-bright speculars above 0.95 into clean white. */
++	float postMax = max(rgb.r, max(rgb.g, rgb.b));
++	float postClip = max(rawClip, smoothstep(0.95, 1.45, postMax));
++	rgb = mix(rgb, vec3(postMax), postClip);
++
++	/* C1-continuous filmic highlight roll-off */
 +	float lum = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
 +	float lumScale = filmic_shoulder(lum) / max(lum, 1e-5);
 +	vec3 lumRgb = rgb * lumScale;
 +	vec3 chRgb = vec3(filmic_shoulder(rgb.r),
 +			  filmic_shoulder(rgb.g),
 +			  filmic_shoulder(rgb.b));
-+	rgb = clamp(mix(lumRgb, chRgb, 0.65), 0.0, 1.0);
++	rgb = clamp(mix(lumRgb, chRgb, 0.75), 0.0, 1.0);
  
  	/*
  	 * Contrast
@@ -1210,11 +1318,15 @@ index dba2a6a..03d32aa 100644
 +	if (abs(gammaRel - 1.0) > 0.01)
 +		rgb = pow(max(rgb, vec3(0.0)), vec3(gammaRel));
 +	rgb = linear_to_srgb(rgb);
++
++	/* Subtle display-referred S-curve for crisp, clean modern tones (no muddy grey haze). */
++	vec3 sCurve = rgb * rgb * (3.0 - 2.0 * rgb);
++	rgb = mix(rgb, sCurve, 0.18);
  
  #if defined (SWAP_BLUE)
  	gl_FragColor = vec4(rgb.bgr, 1.0);
 diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
-index f62d387..1b5df51 100644
+index f62d387..4603bec 100644
 --- a/src/libcamera/software_isp/swstats_cpu.cpp
 +++ b/src/libcamera/software_isp/swstats_cpu.cpp
 @@ -11,6 +11,8 @@
@@ -1257,7 +1369,7 @@ index f62d387..1b5df51 100644
                                            \
  	uint64_t sumR = 0;                \
  	uint64_t sumG = 0;                \
-@@ -189,7 +201,11 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+@@ -189,16 +201,20 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
  	uint64_t unclippedB = 0;          \
  	uint64_t unclippedSamples = 0;    \
  	uint64_t focus = 0;               \
@@ -1270,6 +1382,18 @@ index f62d387..1b5df51 100644
  
  #define SWSTATS_ACCUMULATE_LINE_STATS(div) \
  	sumR += r;                         \
+ 	sumG += g;                         \
+ 	sumB += b;                         \
+                                            \
+-	/* Exclude near-saturated highlights and pure dark-floor noise from AWB. */ \
+-	if (r < 250 * (div) && g < 250 * (div) && b < 250 * (div) && \
+-	    (r > 12 * (div) || g > 12 * (div) || b > 12 * (div))) { \
++	/* Exclude near-saturated highlights (>225) and dark-floor noise from AWB. */ \
++	if (r < 225 * (div) && g < 225 * (div) && b < 225 * (div) && \
++	    (r > 18 * (div) || g > 18 * (div) || b > 18 * (div))) { \
+ 		unclippedR += r;           \
+ 		unclippedG += g;           \
+ 		unclippedB += b;           \
 @@ -210,23 +226,48 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
  	yVal += b * kBlueYMul;             \
  	yNorm = yVal / (256 * (div));      \
