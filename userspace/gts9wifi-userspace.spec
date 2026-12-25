@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.10
+Version:        0.18.11
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -435,6 +435,10 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Fri Dec 25 2026 Lymeeee <mr_xunyu@163.com> - 0.18.11-1
+- gts9wifi-update: switch DEFAULT_TAG from legacy f45-testing to latest
+  to match kernel.yml main branch releases.
+
 * Fri Dec 25 2026 Lymeeee <mr_xunyu@163.com> - 0.18.10-1
 - fingerprintOverlay: read exact SDR luminance from kernel current_nits
   sysfs and shorten HBM exit fade to match DD=0 single-frame panel handoff.
