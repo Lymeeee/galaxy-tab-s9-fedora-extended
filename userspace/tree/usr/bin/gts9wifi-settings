@@ -668,7 +668,7 @@ class Settings(Adw.Application):
             '安装zh_CN语言包，设置系统语言和 GNOME 区域，并重装缺少中文'
             '翻译的软件包（之后需要注销再登录）。', '设为简体中文', self.enable_chinese)
         self.action_row(locale, '中文输入法（ibus-rime+万象拼音）',
-            ' Base；不安装语法模型，关闭行内预编辑并设为默认输入源。',
+            '完整版 Base + 万象语法模型，关闭行内预编辑并设为默认输入源。',
             '安装', self.install_rime)
         page.add(locale)
 
@@ -855,8 +855,8 @@ class Settings(Adw.Application):
     def install_rime(self):
         self.confirm_simple(
             '安装中文输入法？',
-            '卸载ibus-libpinyin，安装ibus-rime与万象拼音，'
-            '删除语法模型、关闭行内预编辑，并把 Rime 设为默认输入源。'
+            '卸载ibus-libpinyin，安装ibus-rime与万象拼音完整版（含 ~366 MB 语法模型），'
+            '关闭行内预编辑，并把 Rime 设为默认输入源。'
             '会先备份现有 Rime 配置。',
             lambda: self.open_terminal([IME]))
 

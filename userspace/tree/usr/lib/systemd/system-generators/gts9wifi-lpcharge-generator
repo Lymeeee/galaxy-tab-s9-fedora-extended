@@ -1,0 +1,43 @@
+#!/usr/bin/sh
+# SPDX-License-Identifier: MIT
+# Redirect boot to gts9wifi-charger.target when Samsung ABL boots the tablet
+# solely because a charger was connected while powered off (lpcharge=1).
+
+set -u
+
+normal_dir="${1:-}"
+[ -n "$normal_dir" ] || exit 0
+[ -f /etc/gts9wifi/no-offline-charger ] && exit 0
+[ -r /proc/cmdline ] || exit 0
+[ -f /usr/lib/systemd/system/gts9wifi-charger.target ] || exit 0
+
+# Track the LAST value per key (static cmdline.txt sets lpcharge=0; ABL
+# appends the live boot flag at the end of /proc/cmdline).
+v_lpcharge=0
+v_sec_pon=0
+v_pdic=0
+v_nfc=0
+v_flicker=0
+v_sec_bat=0
+v_mode=""
+
+# shellcheck disable=SC2013
+for tok in $(cat /proc/cmdline 2>/dev/null); do
+	case "$tok" in
+		lpcharge=*) v_lpcharge="${tok#*=}" ;;
+		sec_pon_alarm.lpcharge=*) v_sec_pon="${tok#*=}" ;;
+		pdic_notifier_module.pdic_param_lpcharge=*) v_pdic="${tok#*=}" ;;
+		nfc_sec.nfc_param_lpcharge=*) v_nfc="${tok#*=}" ;;
+		flicker_sensor.flicker_param_lpcharge=*) v_flicker="${tok#*=}" ;;
+		sec-battery.lpcharge=*) v_sec_bat="${tok#*=}" ;;
+		androidboot.mode=*) v_mode="${tok#*=}" ;;
+	esac
+done
+
+if [ "$v_lpcharge" = "1" ] || [ "$v_sec_pon" = "1" ] || [ "$v_pdic" = "1" ] || \
+   [ "$v_nfc" = "1" ] || [ "$v_flicker" = "1" ] || [ "$v_sec_bat" = "1" ] || \
+   [ "$v_mode" = "charger" ]; then
+	ln -sf /usr/lib/systemd/system/gts9wifi-charger.target "$normal_dir/default.target"
+fi
+
+exit 0

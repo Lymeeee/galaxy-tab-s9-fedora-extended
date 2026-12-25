@@ -251,7 +251,7 @@ impl Drop for UinputKeyboard {
     }
 }
 
-/// Helper for synchronous input fd opening (used by cover-boot-guard).
+/// Helper for synchronous input fd opening (used by offline charger UI).
 pub fn open_readonly_nonblock(path: &PathBuf) -> Option<fs::File> {
     let c = CString::new(path.as_os_str().as_bytes()).ok()?;
     let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC) };

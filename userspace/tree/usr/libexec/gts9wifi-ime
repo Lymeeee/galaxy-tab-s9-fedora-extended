@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Install IBus Rime with the Wanxiang (万象) base dictionary, drop the
-# libpinyin baggage and turn off inline preedit for this user.
+# Install IBus Rime with the full Wanxiang (万象) base dictionary and
+# LTS grammar model, drop libpinyin, and turn off inline preedit.
 set -eu
 
 [ "$(id -u)" -ne 0 ] || { echo "run as your desktop user, not root" >&2; exit 1; }
@@ -44,6 +44,8 @@ fi
 
 url=${WANXIANG_URL:-https://cnb.cool/amzxyz/rime-wanxiang/-/releases/download/v18.1.11/rime-wanxiang-base.zip}
 sum=${WANXIANG_SHA256-e38f11208d89caccc61d4e7a4c626eebdd30d68ef53298bc8e88ccaf2bcdd4d7}
+gram_url=${WANXIANG_GRAM_URL:-https://github.com/amzxyz/rime-wanxiang-data/releases/download/LTS/wanxiang-lts-zh-hans.gram}
+gram_sum=${WANXIANG_GRAM_SHA256:-}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
@@ -53,17 +55,21 @@ if [ -n "$sum" ]; then
     echo "$sum  $tmp/base.zip" | sha256sum -c -
 fi
 
+echo "downloading $gram_url"
+curl -fL --retry 3 -o "$tmp/wanxiang-lts-zh-hans.gram" "$gram_url"
+if [ -n "$gram_sum" ]; then
+    echo "$gram_sum  $tmp/wanxiang-lts-zh-hans.gram" | sha256sum -c -
+fi
+
 rime=$HOME/.config/ibus/rime
 mkdir -p "$rime"
 if [ -n "$(find "$rime" -mindepth 1 -print -quit 2>/dev/null)" ]; then
     backup=$HOME/rime-backup-$(date +%Y%m%d-%H%M%S).tar.gz
-    tar czf "$backup" -C "$HOME/.config/ibus" --exclude='rime/build' rime
+    tar czf "$backup" -C "$HOME/.config/ibus" --exclude='rime/build' --exclude='rime/*.gram' rime
     echo "existing Rime data backed up to $backup"
 fi
 unzip -q -o "$tmp/base.zip" -d "$rime"
-
-# The 418 MB grammar model is optional and caused stalls; never keep one.
-find "$rime" -maxdepth 1 -name '*.gram' -delete
+mv -f "$tmp/wanxiang-lts-zh-hans.gram" "$rime/wanxiang-lts-zh-hans.gram"
 
 # The hollow box and underline are IBus inline preedit.  A user-level copy of
 # ibus_rime.yaml wins over the shared one; ibus_rime.custom.yaml patches are

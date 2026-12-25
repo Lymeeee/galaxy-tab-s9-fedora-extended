@@ -1,12 +1,26 @@
 [Unit]
-Description=Stage stock CDSP (Hexagon NPU) firmware into /lib/firmware/qcom/sm8550
-After=local-fs.target vendor-firmware_mnt.mount
-ConditionPathExists=!/lib/firmware/qcom/sm8550/cdsp.mdt
-ConditionPathExists=/vendor/firmware_mnt/image/cdsp.mdt
+Description=Stage stock CDSP firmware and boot Hexagon NPU remoteproc
+After=local-fs.target gts9wifi-android-parts.service gts9wifi-panel-coldboot-recover.service gts9wifi-adsp-boot.service
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'install -d -m 0755 /lib/firmware/qcom/sm8550 && for f in /vendor/firmware_mnt/image/cdsp*; do [ -f "$f" ] && install -m 0644 "$f" /lib/firmware/qcom/sm8550/; done'
+RemainAfterExit=yes
+TimeoutStartSec=45
+ExecStart=/bin/sh -c '\
+  if [ ! -f /lib/firmware/qcom/sm8550/cdsp.mdt ] && [ -f /vendor/firmware_mnt/image/cdsp.mdt ]; then \
+    install -d -m 0755 /lib/firmware/qcom/sm8550 && \
+    for f in /vendor/firmware_mnt/image/cdsp*; do \
+      [ -f "$f" ] && install -m 0644 "$f" /lib/firmware/qcom/sm8550/; \
+    done; \
+  fi; \
+  modprobe system_heap 2>/dev/null || true; \
+  for rp in /sys/class/remoteproc/remoteproc*; do \
+    [ -r "$rp/name" ] && [ "$(cat "$rp/name" 2>/dev/null)" = "cdsp" ] || continue; \
+    [ "$(cat "$rp/state" 2>/dev/null)" = "running" ] || echo start > "$rp/state"; \
+    break; \
+  done; \
+  i=0; while [ $i -lt 15 ] && [ ! -e /dev/fastrpc-cdsp ]; do sleep 1; i=$((i+1)); done; \
+  true'
 
 [Install]
 WantedBy=multi-user.target

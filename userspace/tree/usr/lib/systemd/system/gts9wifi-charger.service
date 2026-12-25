@@ -1,0 +1,13 @@
+[Unit]
+Description=Galaxy Tab S9 Offline Charging UI
+After=sysinit.target gts9wifi-panel-coldboot-recover.service gts9wifi-device-control.service
+Conflicts=graphical.target multi-user.target
+
+[Service]
+Type=simple
+ExecStartPre=-/usr/bin/plymouth quit --wait
+ExecStart=/usr/libexec/gts9d charger
+Restart=no
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
