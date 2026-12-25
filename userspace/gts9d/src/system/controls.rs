@@ -12,6 +12,10 @@ pub const START_THR_NODE: &str =
 pub const FAST_CHARGE_NODE: &str = "/sys/bus/i2c/devices/6-0049/fast_charge";
 pub const CHARGE_BYPASS_NODE: &str = "/sys/bus/i2c/devices/6-0049/charge_bypass";
 pub const FAST_POLL_NODE: &str = "/sys/bus/i2c/devices/6-0049/fast_poll";
+pub const SPEN_SUPPRESSION_FILE: &str = "/var/lib/gts9wifi/spen-touch-suppression";
+pub const SPEN_TIMEOUT_FILE: &str = "/var/lib/gts9wifi/spen-proximity-timeout-ms";
+pub const SPEN_SUPPRESSION_NODE: &str = "/sys/module/wacom_wez01/parameters/touch_suppression";
+pub const SPEN_TIMEOUT_NODE: &str = "/sys/module/wacom_wez01/parameters/proximity_timeout_ms";
 
 pub const CONTROL_GROUP: &str = "电源";
 pub const CONTROL_LABEL: &str = "电池保护";
@@ -96,6 +100,26 @@ pub fn apply_saved_controls(root: &SysRoot) -> io::Result<()> {
         .unwrap_or_else(|| "off".to_string());
     let (canon, _, _) = normalize_charge_limit(&saved).unwrap_or(("off", 100, 85));
     write_charge_limit_nodes(root, canon)?;
+
+    // Restore persisted S Pen palm-rejection parameters (wacom_wez01 is built-in).
+    if let Some(sup) = root.read_trimmed(SPEN_SUPPRESSION_FILE) {
+        if root.exists(SPEN_SUPPRESSION_NODE) {
+            let val = match sup.as_str() {
+                "0" | "N" | "n" | "false" => Some("0"),
+                "1" | "Y" | "y" | "true" => Some("1"),
+                _ => None,
+            };
+            if let Some(v) = val {
+                let _ = root.write_line(SPEN_SUPPRESSION_NODE, v);
+            }
+        }
+    }
+    if let Some(ms) = root.read_i64(SPEN_TIMEOUT_FILE) {
+        if root.exists(SPEN_TIMEOUT_NODE) {
+            let clamped = ms.clamp(20, 2000);
+            let _ = root.write_line(SPEN_TIMEOUT_NODE, &clamped.to_string());
+        }
+    }
     Ok(())
 }
 

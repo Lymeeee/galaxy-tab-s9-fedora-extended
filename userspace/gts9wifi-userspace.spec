@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.15
+Version:        0.18.16
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -450,6 +450,12 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Fri Dec 25 2026 Lymeeee <mr_xunyu@163.com> - 0.18.16-1
+- gts9wifi-settings: add S Pen palm-rejection controls (`touch_suppression`
+  and `proximity_timeout_ms`, persisted across boots via `gts9d device-control`)
+  and front/rear camera AWB red/blue gain bias tuning (`rGainScale`,
+  `bGainScale`, `maxBlueGain`) backed by `gts9wifi-hardware-toggle`.
+
 * Fri Dec 25 2026 Lymeeee <mr_xunyu@163.com> - 0.18.15-1
 - gts9wifi-cdsp-firmware.service: stop auto-starting `cdsp` at boot; keep it
   on-demand (`offline`) while still staging stock CDSP firmware and loading

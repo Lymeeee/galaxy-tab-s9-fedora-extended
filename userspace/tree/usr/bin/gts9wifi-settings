@@ -4,6 +4,7 @@
 
 import glob
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -36,6 +37,12 @@ HW_TOGGLE = '/usr/libexec/gts9wifi-hardware-toggle'
 FLASH_OFF_CONF = '/etc/modprobe.d/90-gts9wifi-flashlight-off.conf'
 VIBRATOR_OFF_CONF = '/etc/modprobe.d/90-gts9wifi-vibrator-off.conf'
 FLASH_LED_DIR = '/sys/class/leds/white:flash'
+SPEN_SUPPRESSION_NODE = '/sys/module/wacom_wez01/parameters/touch_suppression'
+SPEN_TIMEOUT_NODE = '/sys/module/wacom_wez01/parameters/proximity_timeout_ms'
+CAMERA_AWB_SPECS = [
+    ('front', '前置相机白平衡', '/usr/share/libcamera/ipa/simple/hi1337-gts9u-front.yaml', (1.06, 0.86, 2.2)),
+    ('rear', '后置相机白平衡', '/usr/share/libcamera/ipa/simple/hi1337-gts9u-rear.yaml', (1.00, 1.00, 4.0)),
+]
 SPEN_BUTTON_DEFAULT = 'KEY_PAGEDOWN'
 CHARGE_LIMIT_PRESETS = [
     ('off', '关闭 完全充满'),
@@ -327,7 +334,87 @@ class Settings(Adw.Application):
 
         row.connect('notify::selected', changed)
         custom.connect('apply', applied)
+
+        self.add_spen_palm_group(page)
         return page
+
+    def add_spen_palm_group(self, page):
+        palm = Adw.PreferencesGroup(
+            title='手写防误触',
+            description='控制 Wacom WEZ01 数位板在笔尖靠近屏幕时对触控的屏蔽行为，'
+                        '保存后立即生效并跨重启保留。')
+        sup_raw = (read(SPEN_SUPPRESSION_NODE) or 'Y').strip()
+        sup_active = sup_raw not in ('0', 'N', 'n', 'false')
+        try:
+            ms_val = int((read(SPEN_TIMEOUT_NODE) or '250').strip())
+        except ValueError:
+            ms_val = 250
+        ms_val = max(20, min(1000, ms_val))
+
+        sup_row = Adw.SwitchRow(
+            title='启用手写防误触',
+            subtitle='笔尖悬停或书写时屏蔽手指触控。',
+            active=sup_active)
+        ms_row = Adw.SpinRow.new_with_range(20, 1000, 10)
+        ms_row.set_title('抬笔恢复触控延迟（毫秒）')
+        ms_row.set_subtitle('调大可减少连笔误触，调小可抬笔更快滑动（默认 250 ms）。')
+        ms_row.set_value(ms_val)
+        ms_row.set_sensitive(sup_active)
+        sup_row.connect('notify::active', lambda r, _p: ms_row.set_sensitive(r.get_active()))
+
+        action_row = Adw.ActionRow(
+            title='保存防误触参数',
+            subtitle='写入内核参数并持久化到 /var/lib/gts9wifi。')
+        btn_box = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER)
+        reset_btn = Gtk.Button(label='恢复默认')
+        apply_btn = Gtk.Button(label='应用')
+        apply_btn.add_css_class('suggested-action')
+        btn_box.append(reset_btn)
+        btn_box.append(apply_btn)
+        action_row.add_suffix(btn_box)
+
+        palm_guard = {'busy': False}
+
+        def save_palm(sup_bool, timeout_ms):
+            if palm_guard['busy']:
+                return
+            palm_guard['busy'] = True
+            for w in (sup_row, ms_row, reset_btn, apply_btn):
+                w.set_sensitive(False)
+
+            def worker():
+                result = run(
+                    ['pkexec', HW_TOGGLE, 'spen-palm',
+                     '1' if sup_bool else '0', str(int(timeout_ms))],
+                    timeout=30)
+                GLib.idle_add(finish, result)
+
+            def finish(result):
+                palm_guard['busy'] = False
+                sup_row.set_sensitive(True)
+                reset_btn.set_sensitive(True)
+                apply_btn.set_sensitive(True)
+                cur_sup = (read(SPEN_SUPPRESSION_NODE) or ('1' if sup_bool else '0')).strip()
+                is_on = cur_sup not in ('0', 'N', 'n', 'false')
+                sup_row.set_active(is_on)
+                ms_row.set_sensitive(is_on)
+                try:
+                    ms_row.set_value(int((read(SPEN_TIMEOUT_NODE) or str(int(timeout_ms))).strip()))
+                except ValueError:
+                    pass
+                if result is None or result.returncode != 0:
+                    self.alert('无法保存防误触设置', '需要 root 授权，请重试。')
+                return False
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        apply_btn.connect('clicked', lambda _b: save_palm(sup_row.get_active(), ms_row.get_value()))
+        reset_btn.connect('clicked', lambda _b: save_palm(True, 250))
+
+        palm.add(sup_row)
+        palm.add(ms_row)
+        palm.add(action_row)
+        page.add(palm)
 
     def controls(self):
         res = daemon_call('ListControls')
@@ -656,6 +743,7 @@ class Settings(Adw.Application):
                 '会先备份现有文件；重新打开相机后生效。',
                 lambda: self.open_terminal(['pkexec', CAMERA_CALIB])))
         page.add(calibration)
+        self.add_camera_awb_group(page)
 
         repositories = Adw.PreferencesGroup(title='软件仓库')
         self.action_row(repositories, 'RPM Fusion',
@@ -687,6 +775,125 @@ class Settings(Adw.Application):
             '恢复首次切换前的仓库备份', '恢复', self.restore_mirrors)
         page.add(mirrors)
         return page
+
+    def read_camera_awb(self, yaml_path, defaults):
+        r_def, b_def, mb_def = defaults
+        text = read(yaml_path)
+        if not text:
+            return r_def, b_def, mb_def
+        in_awb = False
+        r_val, b_val, mb_val = r_def, b_def, mb_def
+        for line in text.splitlines():
+            stripped = line.lstrip(' ')
+            if re.match(r'^-\s*Awb\s*:', stripped):
+                in_awb = True
+                continue
+            if in_awb:
+                if stripped.startswith('-'):
+                    break
+                m = re.match(r'^(rGainScale|bGainScale|maxBlueGain)\s*:\s*([0-9.]+)', stripped)
+                if m:
+                    key, val = m.group(1), float(m.group(2))
+                    if key == 'rGainScale':
+                        r_val = val
+                    elif key == 'bGainScale':
+                        b_val = val
+                    elif key == 'maxBlueGain':
+                        mb_val = val
+        return r_val, b_val, mb_val
+
+    def add_camera_awb_group(self, page):
+        group = Adw.PreferencesGroup(
+            title='相机白平衡',
+            description='微调 libcamera 软件 ISP 的红/蓝白平衡增益偏移（仅修改 Awb 参数，'
+                        '保留原厂 CCM 与镜头暗角校准；重新打开相机生效）。')
+        for sensor, title, yaml_path, defaults in CAMERA_AWB_SPECS:
+            r_cur, b_cur, mb_cur = self.read_camera_awb(yaml_path, defaults)
+            exists = os.path.isfile(yaml_path)
+
+            exp = Adw.ExpanderRow(title=title)
+            exp.set_subtitle(
+                f'红 {r_cur:.2f} · 蓝 {b_cur:.2f} · 蓝上限 {mb_cur:.1f}'
+                if exists else '未检测到 libcamera 调校文件')
+            exp.set_sensitive(exists)
+
+            r_row = Adw.SpinRow.new_with_range(0.70, 1.40, 0.02)
+            r_row.set_digits(2)
+            r_row.set_title('红增益系数（rGainScale）')
+            r_row.set_subtitle('调大偏暖红，调小偏冷青')
+            r_row.set_value(r_cur)
+
+            b_row = Adw.SpinRow.new_with_range(0.60, 1.40, 0.02)
+            b_row.set_digits(2)
+            b_row.set_title('蓝增益系数（bGainScale）')
+            b_row.set_subtitle('调小去发蓝偏冷，调大偏冷蓝')
+            b_row.set_value(b_cur)
+
+            mb_row = Adw.SpinRow.new_with_range(1.2, 4.0, 0.1)
+            mb_row.set_digits(1)
+            mb_row.set_title('蓝增益上限（maxBlueGain）')
+            mb_row.set_subtitle('限制暗光下自动白平衡过度拉蓝')
+            mb_row.set_value(mb_cur)
+
+            act = Adw.ActionRow(title='保存白平衡参数')
+            btns = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER)
+            reset_btn = Gtk.Button(label='恢复默认')
+            apply_btn = Gtk.Button(label='应用')
+            apply_btn.add_css_class('suggested-action')
+            btns.append(reset_btn)
+            btns.append(apply_btn)
+            act.add_suffix(btns)
+
+            awb_guard = {'busy': False}
+
+            def make_saver(s_id, y_path, defs, e_row, rr, br, mbr, rb, ab, gd):
+                def save(rv, bv, mbv):
+                    if gd['busy']:
+                        return
+                    gd['busy'] = True
+                    for w in (rr, br, mbr, rb, ab):
+                        w.set_sensitive(False)
+
+                    def worker():
+                        res = run(
+                            ['pkexec', HW_TOGGLE, 'camera-awb', s_id,
+                             f'{rv:.2f}', f'{bv:.2f}', f'{mbv:.1f}'],
+                            timeout=30)
+                        GLib.idle_add(finish, res)
+
+                    def finish(res):
+                        gd['busy'] = False
+                        for w in (rr, br, mbr, rb, ab):
+                            w.set_sensitive(True)
+                        nr, nb, nmb = self.read_camera_awb(y_path, defs)
+                        rr.set_value(nr)
+                        br.set_value(nb)
+                        mbr.set_value(nmb)
+                        e_row.set_subtitle(f'红 {nr:.2f} · 蓝 {nb:.2f} · 蓝上限 {nmb:.1f}')
+                        if res is None or res.returncode != 0:
+                            self.alert('无法保存相机白平衡', '需要 root 授权，请确认已安装相机组件。')
+                        return False
+
+                    threading.Thread(target=worker, daemon=True).start()
+                return save
+
+            saver = make_saver(
+                sensor, yaml_path, defaults, exp,
+                r_row, b_row, mb_row, reset_btn, apply_btn, awb_guard)
+            apply_btn.connect(
+                'clicked',
+                lambda _b, sv=saver, rr=r_row, br=b_row, mbr=mb_row:
+                    sv(rr.get_value(), br.get_value(), mbr.get_value()))
+            reset_btn.connect(
+                'clicked',
+                lambda _b, sv=saver, d=defaults: sv(d[0], d[1], d[2]))
+
+            exp.add_row(r_row)
+            exp.add_row(b_row)
+            exp.add_row(mb_row)
+            exp.add_row(act)
+            group.add(exp)
+        page.add(group)
 
     def mirror_host(self):
         return MIRROR_HOSTS[MIRROR_IDS[self.mirror_row.get_selected()]]

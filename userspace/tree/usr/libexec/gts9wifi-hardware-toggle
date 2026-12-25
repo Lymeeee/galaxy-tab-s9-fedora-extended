@@ -1,49 +1,180 @@
 #!/usr/bin/sh
 # SPDX-License-Identifier: MIT
-# Enable or physically disable (blacklist + unload) the rear flash LED or
-# coin vibration motor so no application can trigger them unintentionally.
+# Privileged helper for Tab9 hardware toggles & tuning:
+#   flashlight <on|off>
+#   vibrator <on|off>
+#   spen-palm <0|1> <timeout_ms>
+#   camera-awb <front|rear> <rGainScale> <bGainScale> <maxBlueGain>
 
 set -eu
 
 [ "$(id -u)" -eq 0 ] || { echo "gts9wifi-hardware-toggle: run as root" >&2; exit 1; }
 
 target="${1:-}"
-action="${2:-}"
+shift || true
 
 case "$target" in
-	flashlight)
-		mod="leds_qcom_flash"
-		conf="/etc/modprobe.d/90-gts9wifi-flashlight-off.conf"
-		;;
-	vibrator)
-		mod="gpio_vibra"
-		conf="/etc/modprobe.d/90-gts9wifi-vibrator-off.conf"
-		;;
-	*)
-		echo "usage: gts9wifi-hardware-toggle <flashlight|vibrator> <on|off>" >&2
-		exit 2
-		;;
-esac
-
-case "$action" in
-	off)
-		if [ "$target" = "flashlight" ] && [ -w /sys/class/leds/white:flash/brightness ]; then
-			printf '0\n' > /sys/class/leds/white:flash/brightness 2>/dev/null || true
+	flashlight|vibrator)
+		action="${1:-}"
+		if [ "$target" = "flashlight" ]; then
+			mod="leds_qcom_flash"
+			conf="/etc/modprobe.d/90-gts9wifi-flashlight-off.conf"
+		else
+			mod="gpio_vibra"
+			conf="/etc/modprobe.d/90-gts9wifi-vibrator-off.conf"
 		fi
-		mkdir -p /etc/modprobe.d
-		cat > "$conf" <<EOF
+		case "$action" in
+			off)
+				if [ "$target" = "flashlight" ] && [ -w /sys/class/leds/white:flash/brightness ]; then
+					printf '0\n' > /sys/class/leds/white:flash/brightness 2>/dev/null || true
+				fi
+				mkdir -p /etc/modprobe.d
+				cat > "$conf" <<EOF
 # Managed by gts9wifi-hardware-toggle
 blacklist $mod
 install $mod /bin/false
 EOF
-		modprobe -r "$mod" 2>/dev/null || true
+				modprobe -r "$mod" 2>/dev/null || true
+				;;
+			on)
+				rm -f "$conf"
+				modprobe "$mod" 2>/dev/null || true
+				;;
+			*)
+				echo "usage: gts9wifi-hardware-toggle $target <on|off>" >&2
+				exit 2
+				;;
+		esac
 		;;
-	on)
-		rm -f "$conf"
-		modprobe "$mod" 2>/dev/null || true
+
+	spen-palm)
+		sup="${1:-}"
+		ms="${2:-}"
+		case "$sup" in
+			0|1) ;;
+			*) echo "spen-palm: suppression must be 0 or 1" >&2; exit 2 ;;
+		esac
+		case "$ms" in
+			''|*[!0-9]*) echo "spen-palm: timeout must be integer ms" >&2; exit 2 ;;
+		esac
+		if [ "$ms" -lt 20 ] || [ "$ms" -gt 2000 ]; then
+			echo "spen-palm: timeout must be in 20..2000 ms" >&2
+			exit 2
+		fi
+		if [ -w /sys/module/wacom_wez01/parameters/touch_suppression ]; then
+			printf '%s\n' "$sup" > /sys/module/wacom_wez01/parameters/touch_suppression
+		fi
+		if [ -w /sys/module/wacom_wez01/parameters/proximity_timeout_ms ]; then
+			printf '%s\n' "$ms" > /sys/module/wacom_wez01/parameters/proximity_timeout_ms
+		fi
+		install -d -m 0775 -g video /var/lib/gts9wifi 2>/dev/null || mkdir -p /var/lib/gts9wifi
+		printf '%s\n' "$sup" > /var/lib/gts9wifi/spen-touch-suppression
+		printf '%s\n' "$ms" > /var/lib/gts9wifi/spen-proximity-timeout-ms
+		chgrp video /var/lib/gts9wifi/spen-touch-suppression /var/lib/gts9wifi/spen-proximity-timeout-ms 2>/dev/null || true
+		chmod 0664 /var/lib/gts9wifi/spen-touch-suppression /var/lib/gts9wifi/spen-proximity-timeout-ms 2>/dev/null || true
 		;;
+
+	camera-awb)
+		cam="${1:-}"
+		rgain="${2:-}"
+		bgain="${3:-}"
+		maxb="${4:-}"
+		exec python3 - "$cam" "$rgain" "$bgain" "$maxb" <<'PY'
+import os, re, sys, tempfile
+
+if len(sys.argv) != 5:
+    sys.exit("usage: camera-awb <front|rear> <rGainScale> <bGainScale> <maxBlueGain>")
+
+cam = sys.argv[1]
+try:
+    rg = float(sys.argv[2])
+    bg = float(sys.argv[3])
+    mb = float(sys.argv[4])
+except ValueError:
+    sys.exit("camera-awb: numeric arguments required")
+
+if not (0.50 <= rg <= 2.00 and 0.50 <= bg <= 2.00 and 1.00 <= mb <= 4.00):
+    sys.exit("camera-awb: values out of safe range")
+
+targets = {
+    "front": ["/usr/share/libcamera/ipa/simple/hi1337-gts9u-front.yaml"],
+    "rear": [
+        "/usr/share/libcamera/ipa/simple/hi1337-gts9u-rear.yaml",
+        "/usr/share/libcamera/ipa/simple/hi1337-gts9u.yaml",
+    ],
+}.get(cam)
+if not targets:
+    sys.exit("camera-awb: sensor must be front or rear")
+
+updated = 0
+for path in targets:
+    if not os.path.isfile(path):
+        continue
+    with open(path, "r", encoding="utf-8") as f:
+        lines = f.readlines()
+
+    out = []
+    in_awb = False
+    awb_indent = 6
+    inserted = False
+
+    def emit_tuning(buf, indent):
+        pad = " " * indent
+        buf.append(f"{pad}rGainScale: {rg:.2f}\n")
+        buf.append(f"{pad}bGainScale: {bg:.2f}\n")
+        buf.append(f"{pad}maxBlueGain: {mb:.1f}\n")
+
+    for line in lines:
+        stripped = line.lstrip(" ")
+        indent = len(line) - len(stripped)
+        if re.match(r"^-\s*Awb\s*:", stripped):
+            in_awb = True
+            awb_indent = indent + 4
+            out.append(line)
+            continue
+        if in_awb:
+            if stripped.startswith("-") and indent <= awb_indent - 2:
+                if not inserted:
+                    emit_tuning(out, awb_indent)
+                    inserted = True
+                in_awb = False
+                out.append(line)
+                continue
+            if re.match(r"^(rGainScale|bGainScale|maxBlueGain)\s*:", stripped):
+                continue
+            out.append(line)
+            if re.match(r"^algorithm\s*:", stripped) and not inserted:
+                awb_indent = indent
+                emit_tuning(out, awb_indent)
+                inserted = True
+            continue
+        out.append(line)
+
+    if in_awb and not inserted:
+        emit_tuning(out, awb_indent)
+
+    d = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".awb.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.writelines(out)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    updated += 1
+
+if updated == 0:
+    sys.exit("camera-awb: no tuning yaml found (install libcamera first)")
+PY
+		;;
+
 	*)
-		echo "usage: gts9wifi-hardware-toggle <flashlight|vibrator> <on|off>" >&2
+		echo "usage: gts9wifi-hardware-toggle <flashlight|vibrator|spen-palm|camera-awb> ..." >&2
 		exit 2
 		;;
 esac
