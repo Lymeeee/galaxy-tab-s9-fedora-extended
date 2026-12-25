@@ -1,0 +1,1421 @@
+diff --git a/include/libcamera/internal/software_isp/swisp_stats.h b/include/libcamera/internal/software_isp/swisp_stats.h
+index de7f833..606bdf9 100644
+--- a/include/libcamera/internal/software_isp/swisp_stats.h
++++ b/include/libcamera/internal/software_isp/swisp_stats.h
+@@ -55,6 +55,13 @@ struct SwIspStats {
+ 	 * \brief Number of luminance samples contributing to the focus metric
+ 	 */
+ 	uint64_t focusSamples;
++	/**
++	 * \brief Center-ROI colour sums and sample count for AF scene-change detection
++	 */
++	uint64_t centerSumR;
++	uint64_t centerSumG;
++	uint64_t centerSumB;
++	uint64_t centerSamples;
+ 	/**
+ 	 * \brief Number of bins in the yHistogram
+ 	 */
+diff --git a/include/libcamera/internal/software_isp/swstats_cpu.h b/include/libcamera/internal/software_isp/swstats_cpu.h
+index 807bdf3..82315f2 100644
+--- a/include/libcamera/internal/software_isp/swstats_cpu.h
++++ b/include/libcamera/internal/software_isp/swstats_cpu.h
+@@ -121,6 +121,10 @@ private:
+ 	unsigned int sumShift_;
+ 
+ 	std::vector<SwIspStats> stats_;
++	std::vector<uint16_t> prevFocusRow_;
++	bool hasPrevFocusRow_ = false;
++	unsigned int currentFocusRow_ = 0;
++	unsigned int totalFocusRows_ = 0;
+ 	SharedMemObject<SwIspStats> sharedStats_;
+ 	Benchmark bench_;
+ };
+diff --git a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
+index 03838aa..2dbb2dd 100644
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -22,79 +22,81 @@ LOG_DEFINE_CATEGORY(IPASoftExposure)
+ namespace ipa::soft::algorithms {
+ 
+ /*
+- * The number of bins to use for the optimal exposure calculations.
++ * Target perceptual sRGB luminance (~18% linear middle grey -> ~0.43 sRGB,
++ * i.e. ~110/255). Upstream's linear 5-bin MSV=2.5 targeted ~0.45 linear
++ * (~195/255 sRGB), which blew out highlights once LSC and AWB were applied.
+  */
+-static constexpr unsigned int kExposureBinsCount = 5;
++static constexpr float kDefaultTargetSrgb = 0.43f;
++static constexpr float kSrgbDeadband = 0.025f;
++static constexpr float kSrgbConvergedTol = 0.07f;
+ 
+ /*
+- * The exposure is optimal when the mean sample value of the histogram is
+- * in the middle of the range.
++ * Wait two frames between AGC updates to match the HI1337 2-frame shutter/gain
++ * pipeline latency without oscillating.
+  */
+-static constexpr float kExposureOptimal = kExposureBinsCount / 2.0;
+-
+-/*
+- * This implements the hysteresis for the exposure adjustment.
+- * It is small enough to have the exposure close to the optimal, and is big
+- * enough to prevent the exposure from wobbling around the optimal value.
+- */
+-static constexpr float kExposureSatisfactory = 0.2;
+-
+-/*
+- * Proportional gain for exposure/gain adjustment. Maps the MSV error to a
+- * multiplicative correction factor:
+- *
+- *   factor = 1.0 + kExpProportionalGain * error
+- *
+- * With kExpProportionalGain = 0.06:
+- *   - max error ~2.5 -> factor 1.15 (~15% step)
+- *   - error 1.0      -> factor 1.06 (~6% step)
+- *   - error 0.3      -> factor 1.018 (~1.8% step)
+- *
+- * This replaces the fixed 10% bang-bang step with a proportional correction
+- * that converges smoothly and avoids overshooting near the target.
+- */
+-static constexpr float kExpProportionalGain = 0.06;
++static constexpr uint32_t kExposureUpdateInterval = 2;
+ 
+-/*
+- * Maximum multiplicative step per frame, to bound the correction when the
+- * scene changes dramatically.
+- */
+-static constexpr float kExpMaxStep = 0.15;
++static inline double linearToSrgb(double x)
++{
++	if (x <= 0.0)
++		return 0.0;
++	if (x >= 1.0)
++		return 1.0;
++	return (x <= 0.0031308) ? (12.92 * x)
++				: (1.055 * std::pow(x, 1.0 / 2.4) - 0.055);
++}
+ 
+-/*
+- * The simple pipeline delays exposure and gain by up to two frames. Run
+- * statistics on every frame for the other algorithms, but only apply an AGC
+- * correction after the previous one has had time to reach the sensor.
+- * Reacting to every frame would amplify one error into a burst of stale
+- * corrections.
+- */
+-static constexpr uint32_t kExposureUpdateInterval = 2;
++static inline double srgbToLinear(double y)
++{
++	if (y <= 0.0)
++		return 0.0;
++	if (y >= 1.0)
++		return 1.0;
++	return (y <= 0.04045) ? (y / 12.92)
++			      : std::pow((y + 0.055) / 1.055, 2.4);
++}
+ 
+ Agc::Agc()
+ {
+ }
+ 
+-int Agc::configure([[maybe_unused]] IPAContext &context,
++int Agc::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
++{
++	targetSrgb_ = std::clamp(static_cast<float>(
++		tuningData["targetSrgb"].get<double>().value_or(kDefaultTargetSrgb)),
++		0.25f, 0.58f);
++	highlightGuardRatio_ = std::clamp(static_cast<float>(
++		tuningData["highlightGuardRatio"].get<double>().value_or(0.04)),
++		0.005f, 0.30f);
++	antiBandingHz_ = tuningData["antiBandingHz"].get<uint32_t>().value_or(50);
++
++	return 0;
++}
++
++int Agc::configure(IPAContext &context,
+ 		   [[maybe_unused]] const IPAConfigInfo &configInfo)
+ {
+ 	lastUpdateFrame_ = 0;
+ 	hasUpdated_ = false;
++	context.activeState.agc.converged = false;
++
++	flickerPeriodLines_ = 0;
++	if (antiBandingHz_ == 50 || antiBandingHz_ == 60) {
++		double lineUs = context.configuration.agc.lineDuration.get<std::micro>();
++		double halfPeriodUs = 500000.0 / antiBandingHz_;
++		if (lineUs > 0.5)
++			flickerPeriodLines_ = static_cast<int32_t>(std::lround(halfPeriodUs / lineUs));
++	}
+ 
+ 	return 0;
+ }
+ 
+-void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, double exposureMSV)
++void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext,
++			 double meanSrgb, double targetSrgb)
+ {
+ 	int32_t exposure;
+ 	double again;
+ 
+-	/*
+-	 * Continue from the last requested value rather than the value the
+-	 * sensor reports for the current frame. The pipeline applies exposure
+-	 * two frames late, so starting from the sensor value would repeat the
+-	 * same correction until the control catches up, turning an exponential
+-	 * ramp into a crawl.
+-	 */
+ 	if (context.activeState.agc.valid) {
+ 		exposure = context.activeState.agc.exposure;
+ 		again = context.activeState.agc.again;
+@@ -103,50 +105,89 @@ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, dou
+ 		again = frameContext.sensor.gain;
+ 	}
+ 
+-	double error = kExposureOptimal - exposureMSV;
++	double error = targetSrgb - meanSrgb;
++	context.activeState.agc.converged = (std::abs(error) <= kSrgbConvergedTol);
+ 
+-	if (std::abs(error) <= kExposureSatisfactory)
++	if (std::abs(error) <= kSrgbDeadband) {
++		frameContext.sensor.exposure = exposure;
++		frameContext.sensor.gain = again;
+ 		return;
++	}
+ 
+ 	/*
+-	 * Compute a proportional correction factor. The sign of the error
+-	 * determines the direction: positive error means too dark (increase),
+-	 * negative means too bright (decrease).
++	 * Ratio-based damped exposure step in linear light space: converges in
++	 * ~5 updates from severe overexposure or darkness without overshooting.
+ 	 */
+-	float step = std::clamp(static_cast<float>(error) * kExpProportionalGain,
+-				-kExpMaxStep, kExpMaxStep);
+-	float factor = 1.0f + step;
+-
+-	if (factor > 1.0f) {
+-		/* Scene too dark: increase exposure first, then gain. */
+-		if (exposure < context.configuration.agc.exposureMax) {
+-			int32_t next = static_cast<int32_t>(exposure * factor);
+-			exposure = std::max(next, exposure + 1);
++	double targetLin = srgbToLinear(targetSrgb);
++	double measLin = std::max(srgbToLinear(meanSrgb), 0.004);
++	double rawRatio = targetLin / measLin;
++	double damping = (std::abs(error) > 0.14) ? 0.65 : 0.50;
++	double factor = std::clamp(std::pow(rawRatio, damping), 0.58, 1.42);
++
++	const int32_t expMin = context.configuration.agc.exposureMin;
++	const int32_t expMax = context.configuration.agc.exposureMax;
++	const double again10 = context.configuration.agc.again10;
++	const double againMin = context.configuration.agc.againMin;
++	const double againMax = context.configuration.agc.againMax;
++	const double minStep = context.configuration.agc.againMinStep;
++
++	double desiredTotal = std::max(1.0, static_cast<double>(exposure) * again * factor);
++	double maxTotal = static_cast<double>(expMax) * againMax;
++	double minTotal = static_cast<double>(expMin) * againMin;
++	desiredTotal = std::clamp(desiredTotal, minTotal, maxTotal);
++
++	if (flickerPeriodLines_ > 0 &&
++	    desiredTotal >= static_cast<double>(flickerPeriodLines_) * again10) {
++		/*
++		 * Mains anti-banding: lock shutter to an integer multiple of
++		 * 10 ms (50Hz) / 8.33 ms (60Hz) and absorb the remainder smoothly
++		 * in analogue gain. Only exceed the highest flicker multiple if
++		 * gain has already reached againMax (extreme low light).
++		 */
++		int32_t maxMult = expMax / flickerPeriodLines_;
++		if (maxMult >= 1) {
++			int32_t mult = std::clamp(
++				static_cast<int32_t>(desiredTotal / (again10 * flickerPeriodLines_)),
++				1, maxMult);
++			int32_t qExp = mult * flickerPeriodLines_;
++			double qGain = desiredTotal / static_cast<double>(qExp);
++			if (qGain > againMax && qExp < expMax) {
++				exposure = std::clamp(
++					static_cast<int32_t>(std::lround(desiredTotal / againMax)),
++					qExp, expMax);
++				again = againMax;
++			} else {
++				exposure = qExp;
++				again = std::clamp(qGain, againMin, againMax);
++			}
+ 		} else {
+-			double next = again * factor;
+-			if (next - again < context.configuration.agc.againMinStep)
+-				again += context.configuration.agc.againMinStep;
+-			else
+-				again = next;
++			exposure = std::clamp(static_cast<int32_t>(std::lround(desiredTotal / again10)),
++					      expMin, expMax);
++			again = std::clamp(desiredTotal / exposure, againMin, againMax);
+ 		}
++	} else if (desiredTotal <= static_cast<double>(expMax) * again10) {
++		/* Bright scene: keep gain at 1.0x and adjust shutter cleanly. */
++		again = again10;
++		int32_t nextExp = static_cast<int32_t>(std::lround(desiredTotal / again));
++		if (nextExp == exposure)
++			nextExp += (factor > 1.0) ? 1 : -1;
++		exposure = std::clamp(nextExp, expMin, expMax);
+ 	} else {
+-		/* Scene too bright: decrease gain first, then exposure. */
+-		if (again > context.configuration.agc.again10) {
+-			double next = again * factor;
+-			if (again - next < context.configuration.agc.againMinStep)
+-				again -= context.configuration.agc.againMinStep;
+-			else
+-				again = next;
+-		} else {
+-			int32_t next = static_cast<int32_t>(exposure * factor);
+-			exposure = std::min(next, exposure - 1);
+-		}
++		/* Dim scene: keep shutter at expMax and adjust analogue gain. */
++		exposure = expMax;
++		double nextGain = desiredTotal / exposure;
++		if (std::abs(nextGain - again) < minStep)
++			nextGain = again + ((factor > 1.0) ? minStep : -minStep);
++		again = std::clamp(nextGain, againMin, againMax);
+ 	}
+ 
+-	exposure = std::clamp(exposure, context.configuration.agc.exposureMin,
+-			      context.configuration.agc.exposureMax);
+-	again = std::clamp(again, context.configuration.agc.againMin,
+-			   context.configuration.agc.againMax);
++	exposure = std::clamp(exposure, expMin, expMax);
++	again = std::clamp(again, againMin, againMax);
++
++	/* Re-check convergence if we are already pinned at hardware limits. */
++	if ((exposure == expMax && again >= againMax - minStep && error > 0) ||
++	    (exposure == expMin && again <= againMin + minStep && error < 0))
++		context.activeState.agc.converged = true;
+ 
+ 	frameContext.sensor.exposure = exposure;
+ 	frameContext.sensor.gain = again;
+@@ -154,7 +195,7 @@ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, dou
+ 	context.activeState.agc.again = again;
+ 
+ 	LOG(IPASoftExposure, Debug)
+-		<< "exposureMSV " << exposureMSV
++		<< "meanSrgb " << meanSrgb << " target " << targetSrgb
+ 		<< " error " << error << " factor " << factor
+ 		<< " exp " << exposure << " again " << again;
+ }
+@@ -171,64 +212,88 @@ void Agc::process(IPAContext &context,
+ 	metadata.set(controls::AnalogueGain, frameContext.sensor.gain);
+ 
+ 	if (!context.activeState.agc.valid) {
+-		/*
+-		 * Init active-state from sensor values in case updateExposure()
+-		 * does not run for the first frame.
+-		 */
+ 		context.activeState.agc.exposure = frameContext.sensor.exposure;
+ 		context.activeState.agc.again = frameContext.sensor.gain;
+ 		context.activeState.agc.valid = true;
+ 	}
+ 
+ 	if (!stats->valid) {
+-		/*
+-		 * Use the new exposure and gain values calculated the last time
+-		 * there were valid stats.
+-		 */
+ 		frameContext.sensor.exposure = context.activeState.agc.exposure;
+ 		frameContext.sensor.gain = context.activeState.agc.again;
+ 		return;
+ 	}
+ 
+ 	/*
+-	 * Calculate Mean Sample Value (MSV) according to formula from:
+-	 * https://www.araa.asn.au/acra/acra2007/papers/paper84final.pdf
++	 * Preserve previously requested exposure/gain on skipped frames so the
++	 * 2-frame delayed sensor report never overwrites our pending update.
+ 	 */
+-	const auto &histogram = stats->yHistogram;
+-	const unsigned int blackLevelHistIdx =
+-		context.activeState.blc.level / (256 / SwIspStats::kYHistogramSize);
+-	const unsigned int histogramSize =
+-		SwIspStats::kYHistogramSize - blackLevelHistIdx;
+-	const unsigned int yHistValsPerBin = histogramSize / kExposureBinsCount;
+-	const unsigned int yHistValsPerBinMod =
+-		histogramSize / (histogramSize % kExposureBinsCount + 1);
+-	int exposureBins[kExposureBinsCount] = {};
+-	unsigned int denom = 0;
+-	unsigned int num = 0;
+-
+-	if (yHistValsPerBin == 0) {
+-		LOG(IPASoftExposure, Debug)
+-			<< "Not adjusting exposure due to insufficient histogram data";
++	if (hasUpdated_ && frame - lastUpdateFrame_ < kExposureUpdateInterval) {
++		frameContext.sensor.exposure = context.activeState.agc.exposure;
++		frameContext.sensor.gain = context.activeState.agc.again;
+ 		return;
+ 	}
+ 
+-	for (unsigned int i = 0; i < histogramSize; i++) {
+-		unsigned int idx = (i - (i / yHistValsPerBinMod)) / yHistValsPerBin;
+-		exposureBins[idx] += histogram[blackLevelHistIdx + i];
++	/*
++	 * Compute perceptual sRGB mean and highlight clipping fractions across
++	 * all 64 linear histogram bins after black-level subtraction.
++	 */
++	const auto &histogram = stats->yHistogram;
++	const double bl = static_cast<double>(context.activeState.blc.level);
++	const double range = std::max(255.0 - bl, 1.0);
++	const double binWidth = 256.0 / SwIspStats::kYHistogramSize;
++
++	/* Account for mild average LSC/AWB luminance uplift in the GPU shader. */
++	const auto &awb = context.activeState.awb.gains;
++	const double awbLuma = std::clamp(
++		0.299 * awb.r() + 0.587 * awb.g() + 0.114 * awb.b(), 1.0, 1.6);
++
++	uint64_t total = 0;
++	uint64_t highCount = 0;
++	uint64_t satCount = 0;
++	double sumSrgb = 0.0;
++
++	for (unsigned int i = 0; i < SwIspStats::kYHistogramSize; i++) {
++		uint32_t c = histogram[i];
++		if (!c)
++			continue;
++		double binCenter = (static_cast<double>(i) + 0.5) * binWidth;
++		double yLin = std::clamp((binCenter - bl) / range, 0.0, 1.0);
++		double yEff = std::min(yLin * awbLuma, 1.0);
++		sumSrgb += static_cast<double>(c) * linearToSrgb(yEff);
++		total += c;
++		if (yLin >= 0.72)
++			highCount += c;
++		if (yLin >= 0.88)
++			satCount += c;
+ 	}
+ 
+-	for (unsigned int i = 0; i < kExposureBinsCount; i++) {
+-		LOG(IPASoftExposure, Debug) << i << ": " << exposureBins[i];
+-		denom += exposureBins[i];
+-		num += exposureBins[i] * (i + 1);
++	if (total == 0) {
++		frameContext.sensor.exposure = context.activeState.agc.exposure;
++		frameContext.sensor.gain = context.activeState.agc.again;
++		return;
+ 	}
+ 
+-	float exposureMSV = (denom == 0 ? 0 : static_cast<float>(num) / denom);
++	double meanSrgb = sumSrgb / static_cast<double>(total);
++	double highFrac = static_cast<double>(highCount) / static_cast<double>(total);
++	double satFrac = static_cast<double>(satCount) / static_cast<double>(total);
+ 
+-	if (hasUpdated_ && frame - lastUpdateFrame_ < kExposureUpdateInterval)
+-		return;
++	/*
++	 * Multi-tier highlight guard: pull target luminance down when bright
++	 * skies, paper, or lamps approach saturation so highlights roll off
++	 * cleanly in the shader's filmic shoulder instead of clipping white.
++	 */
++	double targetSrgb = targetSrgb_;
++	if (highFrac > highlightGuardRatio_) {
++		double excess = std::clamp((highFrac - highlightGuardRatio_) / 0.16, 0.0, 1.0);
++		targetSrgb -= excess * 0.11;
++	}
++	if (satFrac > 0.012) {
++		double excess = std::clamp((satFrac - 0.012) / 0.06, 0.0, 1.0);
++		targetSrgb -= excess * 0.12;
++	}
++	targetSrgb = std::max(targetSrgb, 0.27);
+ 
+-	updateExposure(context, frameContext, exposureMSV);
++	updateExposure(context, frameContext, meanSrgb, targetSrgb);
+ 	lastUpdateFrame_ = frame;
+ 	hasUpdated_ = true;
+ }
+diff --git a/src/ipa/simple/algorithms/agc.h b/src/ipa/simple/algorithms/agc.h
+index 2e0bcd1..69042cc 100644
+--- a/src/ipa/simple/algorithms/agc.h
++++ b/src/ipa/simple/algorithms/agc.h
+@@ -19,6 +19,7 @@ public:
+ 	Agc();
+ 	~Agc() = default;
+ 
++	int init(IPAContext &context, const ValueNode &tuningData) override;
+ 	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
+ 	void process(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext,
+@@ -26,10 +27,15 @@ public:
+ 		     ControlList &metadata) override;
+ 
+ private:
+-	void updateExposure(IPAContext &context, IPAFrameContext &frameContext, double exposureMSV);
++	void updateExposure(IPAContext &context, IPAFrameContext &frameContext,
++			    double meanSrgb, double targetSrgb);
+ 
+ 	uint32_t lastUpdateFrame_ = 0;
+ 	bool hasUpdated_ = false;
++	float targetSrgb_ = 0.43f;
++	float highlightGuardRatio_ = 0.04f;
++	unsigned int antiBandingHz_ = 50;
++	int32_t flickerPeriodLines_ = 0;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+diff --git a/src/ipa/simple/data/hi1337-gts9u-front.yaml b/src/ipa/simple/data/hi1337-gts9u-front.yaml
+index cd8d5a1..f31ae22 100644
+--- a/src/ipa/simple/data/hi1337-gts9u-front.yaml
++++ b/src/ipa/simple/data/hi1337-gts9u-front.yaml
+@@ -13,8 +13,8 @@ algorithms:
+       awbEmaAlpha: 0.22
+       # 4:3 radial LSC fit extracted from OEM com.samsung.tuned.hynix_hi1337_front.bin.
+       lscK1: 0.0
+-      lscK2: 0.80
+-      lscMaxGain: 1.55
++      lscK2: 0.60
++      lscMaxGain: 1.38
+   - Ccm:
+       # Front module. Matrices extracted from the OEM
+       # Chromatix tuning; every row sums to one so neutral scenes stay
+@@ -47,4 +47,7 @@ algorithms:
+           offsets: [ 0, 0, 0 ]
+   - Adjust:
+   - Agc:
++      targetSrgb: 0.45
++      highlightGuardRatio: 0.05
++      antiBandingHz: 50
+ ...
+diff --git a/src/ipa/simple/data/hi1337-gts9u-rear.yaml b/src/ipa/simple/data/hi1337-gts9u-rear.yaml
+index 7fb1734..74972a1 100644
+--- a/src/ipa/simple/data/hi1337-gts9u-rear.yaml
++++ b/src/ipa/simple/data/hi1337-gts9u-rear.yaml
+@@ -8,9 +8,9 @@ algorithms:
+       algorithm: grey
+       awbEmaAlpha: 0.22
+       # 4:3 radial LSC fit extracted from OEM com.samsung.tuned.hynix_hi1337.bin.
+-      lscK1: 1.08
+-      lscK2: 0.33
+-      lscMaxGain: 1.65
++      lscK1: 0.85
++      lscK2: 0.25
++      lscMaxGain: 1.45
+   - Ccm:
+       # Rear module. Matrices extracted from the OEM
+       # Chromatix tuning; every row sums to one so neutral scenes stay
+@@ -43,4 +43,7 @@ algorithms:
+           offsets: [ 0, 0, 0 ]
+   - Adjust:
+   - Agc:
++      targetSrgb: 0.43
++      highlightGuardRatio: 0.04
++      antiBandingHz: 50
+ ...
+diff --git a/src/ipa/simple/ipa_context.h b/src/ipa/simple/ipa_context.h
+index 8ccfacb..f2d5d62 100644
+--- a/src/ipa/simple/ipa_context.h
++++ b/src/ipa/simple/ipa_context.h
+@@ -40,6 +40,7 @@ struct IPAActiveState {
+ 		int32_t exposure;
+ 		double again;
+ 		bool valid;
++		bool converged;
+ 	} agc;
+ 
+ 	struct {
+diff --git a/src/ipa/simple/soft_simple.cpp b/src/ipa/simple/soft_simple.cpp
+index df982ed..52f9dd8 100644
+--- a/src/ipa/simple/soft_simple.cpp
++++ b/src/ipa/simple/soft_simple.cpp
+@@ -8,6 +8,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <chrono>
++#include <cmath>
+ #include <limits>
+ #include <optional>
+ #include <stdint.h>
+@@ -98,16 +99,24 @@ private:
+ 	int32_t afMode_ = controls::AfModeContinuous;
+ 	int32_t afState_ = controls::AfStateIdle;
+ 	AfPhase afPhase_ = AfPhase::Idle;
+-	std::array<int32_t, 7> afPositions_{};
++	std::array<int32_t, 8> afPositions_{};
+ 	unsigned int afPositionCount_ = 0;
+ 	unsigned int afPositionIndex_ = 0;
+ 	unsigned int afSettleStats_ = 0;
+ 	unsigned int afLockedStats_ = 0;
+ 	unsigned int afDropStats_ = 0;
++	unsigned int afRiseStats_ = 0;
++	unsigned int afSceneStableFrames_ = 0;
++	bool afSceneChanged_ = false;
++	unsigned int afCoarseDeclines_ = 0;
+ 	int32_t afPosition_ = 512;
+ 	int32_t afBestPosition_ = 512;
+ 	uint64_t afBestScore_ = 0;
+ 	uint64_t afLockedScore_ = 0;
++	double afLockedLuma_ = 0.0;
++	double afLockedRG_ = 0.0;
++	double afLockedBG_ = 0.0;
++	double afPrevSceneLuma_ = 0.0;
+ 	int32_t afProbePosition_ = 512;
+ 	uint64_t afProbeScore_ = 0;
+ 	uint64_t afMinScore_ = 0;
+@@ -115,23 +124,26 @@ private:
+ 	unsigned int afWarmupFrames_ = 0;
+ 	bool afDeferredStart_ = false;
+ 	bool afHasPrior_ = false;
++	double afLastTotalExp_ = 0.0;
++	std::optional<int32_t> afManualPending_;
+ 	int32_t afHillStart_ = 384;
+ 	int32_t afHillDir_ = 1;
+ 	bool afHillReversed_ = false;
+ 	unsigned int afHillSteps_ = 0;
+ 	uint64_t afHillStartScore_ = 0;
+ 	uint64_t afHillPrevScore_ = 0;
+-	std::array<uint64_t, 3> afFineScores_{};
++	std::array<uint64_t, 5> afFineScores_{};
+ 
+ 	/*
+-	 * Fast, smooth contrast AF: 2-frame settle (~66 ms for the DW9808 VCM),
+-	 * local directional hill-climbing from the prior focus position (falling
+-	 * back to a 5-point coarse sweep only on cold start or flat curves), and
+-	 * 3-point parabolic peak interpolation for sub-step accuracy.
++	 * Responsive 2D contrast CAF for DW9808 VCM:
++	 * - 2-frame mechanical+pipeline settle (~66 ms)
++	 * - Full-range 8-point coarse sweep (64..960) with early peak exit
++	 * - 5-point fine sweep (+-64, +-32, 0) + 3-point parabolic peak fit
++	 * - Scene-change detection + fast drop/rise triggers + 6 s gentle probe
+ 	 */
+ 	static constexpr unsigned int kAfSettleFrames = 2;
+-	static constexpr unsigned int kAfProbeInterval = 1800;
+-	static constexpr int32_t kAfHillStep = 64;
++	static constexpr unsigned int kAfProbeInterval = 180;
++	static constexpr int32_t kAfHillStep = 48;
+ 	static constexpr int32_t kAfFineStep = 32;
+ 	static constexpr unsigned int kAfMaxHillSteps = 10;
+ 
+@@ -241,6 +253,8 @@ int IPASoftSimple::init(const IPASettings &settings,
+ 						     controls::AfModeContinuous));
+ 		context_.ctrlMap.emplace(&controls::AfTrigger,
+ 					 ControlInfo(controls::AfTriggerValues));
++		context_.ctrlMap.emplace(&controls::LensPosition,
++					 ControlInfo(0.0f, 10.0f, 3.75f));
+ 	}
+ 
+ 	ControlInfoMap::Map ctrlMap = context_.ctrlMap;
+@@ -322,8 +336,13 @@ int IPASoftSimple::configure(const IPAConfigInfo &configInfo)
+ 	}
+ 
+ 	if (hasFocus_) {
+-		afWarmupFrames_ = 12;
++		afWarmupFrames_ = 8;
+ 		afDeferredStart_ = true;
++		afHasPrior_ = false;
++		afSceneChanged_ = false;
++		afSceneStableFrames_ = 0;
++		afLastTotalExp_ = 0.0;
++		afManualPending_.reset();
+ 		afPhase_ = AfPhase::Idle;
+ 		afState_ = controls::AfStateIdle;
+ 	}
+@@ -370,14 +389,26 @@ void IPASoftSimple::queueRequest(const uint32_t frame, const ControlList &contro
+ 			if (std::optional<int32_t> trigger = controls.get(controls::AfTrigger)) {
+ 				if (*trigger == controls::AfTriggerStart) {
+ 					afDeferredStart_ = false;
+-					startFocusScan();
+-				}
+-				else {
++					startFocusScan(false, true);
++				} else {
+ 					afPhase_ = AfPhase::Idle;
+ 					afState_ = controls::AfStateIdle;
+ 				}
+ 			}
+ 		}
++
++		if (afMode_ == controls::AfModeManual) {
++			if (std::optional<float> lens = controls.get(controls::LensPosition)) {
++				afDeferredStart_ = false;
++				afPhase_ = AfPhase::Idle;
++				afState_ = controls::AfStateIdle;
++				int32_t pos = std::clamp(
++					static_cast<int32_t>(*lens * 102.3f + 0.5f), 0, 1023);
++				afPosition_ = pos;
++				afHasPrior_ = true;
++				afManualPending_ = pos;
++			}
++		}
+ 	}
+ 
+ 	for (const auto &algo : algorithms())
+@@ -415,25 +446,93 @@ void IPASoftSimple::processStats(const uint32_t frame,
+ 	std::optional<int32_t> focusPosition;
+ 	if (hasFocus_) {
+ 		uint64_t score = 0;
+-		if (stats_->valid && stats_->luminance)
+-			score = stats_->focus * 65536 / stats_->luminance;
++		if (stats_->valid && stats_->focusSamples > 0) {
++			double meanY = static_cast<double>(stats_->luminance) /
++				       static_cast<double>(stats_->focusSamples);
++			double denom = std::max(meanY, 20.0);
++			double avgEnergy = static_cast<double>(stats_->focus) /
++					   static_cast<double>(stats_->focusSamples);
++			double norm = avgEnergy / (denom * denom);
++			score = static_cast<uint64_t>(norm * 1000000.0);
++		}
+ 
+-		if (stats_->valid) {
++		double totalExp = static_cast<double>(frameContext.sensor.exposure) *
++				  std::max(frameContext.sensor.gain, 1.0);
++		bool expStable = (afLastTotalExp_ > 0.0) &&
++				 (std::abs(totalExp - afLastTotalExp_) <= afLastTotalExp_ * 0.14);
++		afLastTotalExp_ = totalExp;
++
++		/* Track center-ROI luminance & chromaticity for scene-change CAF trigger. */
++		double sceneLuma = 0.0, sceneRG = 1.0, sceneBG = 1.0;
++		if (stats_->valid && stats_->centerSamples > 0) {
++			double r = static_cast<double>(stats_->centerSumR) / stats_->centerSamples;
++			double g = static_cast<double>(stats_->centerSumG) / stats_->centerSamples;
++			double b = static_cast<double>(stats_->centerSumB) / stats_->centerSamples;
++			sceneLuma = 0.299 * r + 0.587 * g + 0.114 * b;
++			double gSafe = std::max(g, 8.0);
++			sceneRG = r / gSafe;
++			sceneBG = b / gSafe;
++		}
++
++		if (afManualPending_) {
++			focusPosition = *afManualPending_;
++			afManualPending_.reset();
++		} else if (stats_->valid) {
+ 			if (afDeferredStart_) {
+-				if (afWarmupFrames_ > 0)
+-					afWarmupFrames_--;
+-				else {
++				if (context_.activeState.agc.converged || afWarmupFrames_ == 0) {
+ 					afDeferredStart_ = false;
+-					startFocusScan();
++					startFocusScan(false, true);
++				} else {
++					afWarmupFrames_--;
++				}
++			}
++			if (afPhase_ == AfPhase::Locked && afMode_ == controls::AfModeContinuous &&
++			    afSettleStats_ == 0 && stats_->centerSamples > 0) {
++				if (afLockedLuma_ <= 1.0) {
++					afLockedLuma_ = sceneLuma;
++					afLockedRG_ = sceneRG;
++					afLockedBG_ = sceneBG;
++					afPrevSceneLuma_ = sceneLuma;
++				} else if (expStable) {
++					double lumaDiff = std::abs(sceneLuma - afLockedLuma_) /
++							  std::max(afLockedLuma_, 12.0);
++					double rgDiff = std::abs(sceneRG - afLockedRG_);
++					double bgDiff = std::abs(sceneBG - afLockedBG_);
++					if (lumaDiff > 0.16 || rgDiff > 0.14 || bgDiff > 0.14)
++						afSceneChanged_ = true;
++
++					double frameDelta = std::abs(sceneLuma - afPrevSceneLuma_) /
++							    std::max(afPrevSceneLuma_, 12.0);
++					afPrevSceneLuma_ = sceneLuma;
++					if (afSceneChanged_) {
++						if (frameDelta < 0.05)
++							afSceneStableFrames_++;
++						else
++							afSceneStableFrames_ = 0;
++						if (afSceneStableFrames_ >= 3) {
++							afSceneChanged_ = false;
++							afSceneStableFrames_ = 0;
++							startFocusScan(false, true);
++						}
++					}
++				} else {
++					/* AE is actively ramping; keep scene baseline synced without triggering. */
++					afLockedLuma_ = sceneLuma;
++					afPrevSceneLuma_ = sceneLuma;
++					afDropStats_ = 0;
++					afRiseStats_ = 0;
+ 				}
+ 			}
+-			focusPosition = processFocusStats(score);
++			if (afPhase_ != AfPhase::Locked || expStable)
++				focusPosition = processFocusStats(score);
+ 		}
+ 
+ 		metadata.set(controls::FocusFoM,
+ 			     static_cast<int32_t>(std::min<uint64_t>(
+ 				     score, std::numeric_limits<int32_t>::max())));
+ 		metadata.set(controls::AfState, afState_);
++		metadata.set(controls::LensPosition,
++			     static_cast<float>(afPosition_) / 102.3f);
+ 	}
+ 	metadataReady.emit(frame, metadata);
+ 	if (focusPosition)
+@@ -462,6 +561,10 @@ void IPASoftSimple::startFocusScan(bool retry, bool fullSweep)
+ 	afState_ = controls::AfStateScanning;
+ 	afLockedStats_ = 0;
+ 	afDropStats_ = 0;
++	afRiseStats_ = 0;
++	afSceneChanged_ = false;
++	afSceneStableFrames_ = 0;
++	afCoarseDeclines_ = 0;
+ 	afBestScore_ = 0;
+ 	afMinScore_ = std::numeric_limits<uint64_t>::max();
+ 
+@@ -481,13 +584,10 @@ void IPASoftSimple::startFocusScan(bool retry, bool fullSweep)
+ 		return;
+ 	}
+ 
++	/* Full infinity-to-macro coarse sweep across the DW9808 range (0..1023). */
+ 	afPhase_ = AfPhase::Coarse;
+-	afPositions_[0] = 160;
+-	afPositions_[1] = 320;
+-	afPositions_[2] = 480;
+-	afPositions_[3] = 640;
+-	afPositions_[4] = 832;
+-	afPositionCount_ = 5;
++	afPositions_ = { 64, 192, 320, 448, 576, 704, 832, 960 };
++	afPositionCount_ = 8;
+ 	afPositionIndex_ = 0;
+ 	afSettleStats_ = kAfSettleFrames;
+ 	afBestPosition_ = 384;
+@@ -507,42 +607,38 @@ std::optional<int32_t> IPASoftSimple::processFocusStats(uint64_t score)
+ 			return std::nullopt;
+ 		}
+ 		afLockedStats_++;
+-		/* Only a sustained contrast drop means focus was lost. A rise is
+-		 * normal while the AGC is still brightening the scene and must not
+-		 * trigger a rescan.
+-		 */
+-		if (afLockedScore_ && score * 4 < afLockedScore_ * 3)
++
++		/* Detect either sustained defocus (-18%) or a new high-contrast subject (+35%). */
++		if (afLockedScore_ && score * 100 < afLockedScore_ * 82)
+ 			afDropStats_++;
+ 		else
+ 			afDropStats_ = 0;
+ 
+-		/* Thresholds are in 30 Hz statistics frames: retry a failed scan
+-		 * after about two seconds, and require about 0.33 s of consistently
+-		 * lower contrast before declaring that focus was lost.
+-		 */
+-		if (afState_ == controls::AfStateFailed &&
+-		    afLockedStats_ >= 60 && afFailedScans_ < 3)
++		if (afLockedScore_ && score * 100 > afLockedScore_ * 135)
++			afRiseStats_++;
++		else
++			afRiseStats_ = 0;
++
++		unsigned int retryWait = (afFailedScans_ < 3) ? 60 : 180;
++		if (afState_ == controls::AfStateFailed && afLockedStats_ >= retryWait)
+ 			startFocusScan(true, true);
+-		else if (afDropStats_ >= 10)
+-			startFocusScan();
++		else if (afDropStats_ >= 5)
++			startFocusScan(false, false);
++		else if (afRiseStats_ >= 5)
++			startFocusScan(false, false);
+ 		else if (afLockedStats_ >= kAfProbeInterval) {
+-			/* Periodically check nearby focus without a full-range hunt.
+-			 * This also detects depth changes with similar scene contrast.
+-			 * Statistics arrive only while capture is running (30 Hz), so
+-			 * this makes one small probe every minute.
+-			 */
+ 			afPhase_ = AfPhase::Probe;
+ 			afProbePosition_ = afPosition_;
+ 			afPositions_[0] = afPosition_;
+-			afPositions_[1] = std::max(afPosition_ - 24, 0);
+-			afPositions_[2] = std::min(afPosition_ + 24, 1023);
++			afPositions_[1] = std::max(afPosition_ - 28, 0);
++			afPositions_[2] = std::min(afPosition_ + 28, 1023);
+ 			afPositionCount_ = 3;
+ 			afPositionIndex_ = 0;
+ 			afBestScore_ = 0;
+ 			afBestPosition_ = afPosition_;
+-		}
+-		else
++		} else {
+ 			return std::nullopt;
++		}
+ 	}
+ 
+ 	if (afSettleStats_) {
+@@ -573,7 +669,6 @@ std::optional<int32_t> IPASoftSimple::processFocusStats(uint64_t score)
+ 			if (candidate >= 0 && candidate <= 1023)
+ 				nextPos = candidate;
+ 		} else if (!afHillReversed_ && afHillSteps_ == 1) {
+-			/* First step went downhill: probe the opposite direction from start. */
+ 			afHillReversed_ = true;
+ 			afHillDir_ = -afHillDir_;
+ 			afHillPrevScore_ = afHillStartScore_;
+@@ -590,19 +685,20 @@ std::optional<int32_t> IPASoftSimple::processFocusStats(uint64_t score)
+ 			return afPosition_;
+ 		}
+ 
+-		/* If local hill-climbing saw a flat curve, fall back to a full sweep. */
+-		if (afBestScore_ <= afMinScore_ + afMinScore_ / 16) {
++		/* If local hill-climbing saw a flat or weak curve, run a full sweep. */
++		if (afBestScore_ <= afMinScore_ + afMinScore_ / 8) {
+ 			startFocusScan(true, true);
+ 			return std::nullopt;
+ 		}
+ 
+ 		afPhase_ = AfPhase::Fine;
+-		afPositionCount_ = 3;
++		afPositionCount_ = 5;
+ 		afPositionIndex_ = 0;
+ 		afBestScore_ = 0;
+-		afPositions_[0] = std::clamp(afBestPosition_ - kAfFineStep, 0, 1023);
+-		afPositions_[1] = afBestPosition_;
+-		afPositions_[2] = std::clamp(afBestPosition_ + kAfFineStep, 0, 1023);
++		for (unsigned int i = 0; i < 5; ++i) {
++			int32_t off = (static_cast<int32_t>(i) - 2) * kAfFineStep;
++			afPositions_[i] = std::clamp(afBestPosition_ + off, 0, 1023);
++		}
+ 		afSettleStats_ = kAfSettleFrames;
+ 		afPosition_ = afPositions_[0];
+ 		return afPosition_;
+@@ -616,73 +712,95 @@ std::optional<int32_t> IPASoftSimple::processFocusStats(uint64_t score)
+ 	if (score > afBestScore_) {
+ 		afBestScore_ = score;
+ 		afBestPosition_ = afPosition_;
++		afCoarseDeclines_ = 0;
++	} else if (afPhase_ == AfPhase::Coarse && afBestScore_ > 0 &&
++		   score * 100 < afBestScore_ * 68) {
++		afCoarseDeclines_++;
+ 	}
+-	if (afPhase_ == AfPhase::Fine && afPositionIndex_ < 3)
++	if (afPhase_ == AfPhase::Fine && afPositionIndex_ < 5)
+ 		afFineScores_[afPositionIndex_] = score;
+ 
+ 	afPositionIndex_++;
+-	if (afPositionIndex_ < afPositionCount_) {
++	/* Early peak exit in Coarse sweep once we clearly pass a strong peak. */
++	bool earlyCoarseDone = (afPhase_ == AfPhase::Coarse) &&
++			       (afPositionIndex_ >= 4) &&
++			       (afCoarseDeclines_ >= 2) &&
++			       (afBestScore_ > afMinScore_ + afMinScore_ / 3);
++	if (!earlyCoarseDone && afPositionIndex_ < afPositionCount_) {
+ 		afSettleStats_ = kAfSettleFrames;
+ 		afPosition_ = afPositions_[afPositionIndex_];
+ 		return afPosition_;
+ 	}
+ 
+ 	if (afPhase_ == AfPhase::Probe) {
+-		if (afBestScore_ > afProbeScore_ + afProbeScore_ / 10) {
+-			startFocusScan();
++		if (afBestScore_ > afProbeScore_ + afProbeScore_ / 8) {
++			startFocusScan(false, false);
+ 			return std::nullopt;
+ 		}
+-		/* No clear improvement: retain the original focus, not noise. */
+ 		afBestPosition_ = afProbePosition_;
+ 		afBestScore_ = afProbeScore_;
+ 	}
+ 
+ 	if (afPhase_ == AfPhase::Coarse) {
+ 		afPhase_ = AfPhase::Fine;
+-		afPositionCount_ = 3;
++		afPositionCount_ = 5;
+ 		afPositionIndex_ = 0;
+ 		afBestScore_ = 0;
+-		afPositions_[0] = std::clamp(afBestPosition_ - kAfFineStep, 0, 1023);
+-		afPositions_[1] = afBestPosition_;
+-		afPositions_[2] = std::clamp(afBestPosition_ + kAfFineStep, 0, 1023);
++		for (unsigned int i = 0; i < 5; ++i) {
++			int32_t off = (static_cast<int32_t>(i) - 2) * kAfFineStep;
++			afPositions_[i] = std::clamp(afBestPosition_ + off, 0, 1023);
++		}
+ 		afSettleStats_ = kAfSettleFrames;
+ 		afPosition_ = afPositions_[0];
+ 		return afPosition_;
+ 	}
+ 
+-	if (afPhase_ == AfPhase::Fine &&
+-	    afPositions_[0] < afPositions_[1] && afPositions_[1] < afPositions_[2] &&
+-	    afPositions_[1] - afPositions_[0] == afPositions_[2] - afPositions_[1]) {
+-		/* Three-point parabolic peak fit around the center sample. */
+-		int64_t y0 = static_cast<int64_t>(afFineScores_[0]);
+-		int64_t y1 = static_cast<int64_t>(afFineScores_[1]);
+-		int64_t y2 = static_cast<int64_t>(afFineScores_[2]);
+-		int64_t denom = y0 - 2 * y1 + y2;
+-		if (y1 > y0 && y1 > y2 && denom < 0) {
+-			int64_t step = afPositions_[1] - afPositions_[0];
+-			int64_t delta = (step * (y0 - y2)) / (2 * denom);
+-			delta = std::clamp(delta, -step, step);
+-			afBestPosition_ = std::clamp(
+-				afPositions_[1] + static_cast<int32_t>(delta), 0, 1023);
++	if (afPhase_ == AfPhase::Fine) {
++		/* Locate peak index among the 5 fine samples and fit a 3-point parabola. */
++		unsigned int peakIdx = 0;
++		for (unsigned int i = 1; i < 5; ++i) {
++			if (afFineScores_[i] > afFineScores_[peakIdx])
++				peakIdx = i;
++		}
++		afBestPosition_ = afPositions_[peakIdx];
++		afBestScore_ = afFineScores_[peakIdx];
++		if (peakIdx >= 1 && peakIdx <= 3 &&
++		    afPositions_[peakIdx - 1] < afPositions_[peakIdx] &&
++		    afPositions_[peakIdx] < afPositions_[peakIdx + 1] &&
++		    (afPositions_[peakIdx] - afPositions_[peakIdx - 1]) ==
++		    (afPositions_[peakIdx + 1] - afPositions_[peakIdx])) {
++			int64_t y0 = static_cast<int64_t>(afFineScores_[peakIdx - 1]);
++			int64_t y1 = static_cast<int64_t>(afFineScores_[peakIdx]);
++			int64_t y2 = static_cast<int64_t>(afFineScores_[peakIdx + 1]);
++			int64_t denom = y0 - 2 * y1 + y2;
++			if (y1 > y0 && y1 > y2 && denom < 0) {
++				int64_t step = afPositions_[peakIdx] - afPositions_[peakIdx - 1];
++				int64_t delta = (step * (y0 - y2)) / (2 * denom);
++				delta = std::clamp(delta, -step, step);
++				afBestPosition_ = std::clamp(
++					afPositions_[peakIdx] + static_cast<int32_t>(delta), 0, 1023);
++			}
+ 		}
+ 	}
+ 
+-	/* A nearly flat contrast curve is not evidence of optical focus.
+-	 * Motion or noise can otherwise select an arbitrary lens position and
+-	 * keep it indefinitely. Retry uncertain scans, with a bounded budget.
+-	 */
+ 	bool focused = afPhase_ == AfPhase::Probe
+ 		? afState_ == controls::AfStateFocused
+-		: afBestScore_ > afMinScore_ + afMinScore_ / 12;
+-	if (afPhase_ != AfPhase::Probe && !focused)
+-		afFailedScans_++;
++		: afBestScore_ > afMinScore_ + afMinScore_ / 8;
++	if (afPhase_ != AfPhase::Probe) {
++		if (focused)
++			afFailedScans_ = 0;
++		else
++			afFailedScans_++;
++	}
+ 	afPhase_ = AfPhase::Locked;
+ 	afState_ = focused ? controls::AfStateFocused : controls::AfStateFailed;
+ 	if (focused)
+ 		afHasPrior_ = true;
+ 	afLockedScore_ = afBestScore_;
++	afLockedLuma_ = 0.0;
+ 	afLockedStats_ = 0;
+ 	afDropStats_ = 0;
++	afRiseStats_ = 0;
+ 	afPosition_ = afBestPosition_;
+ 	afSettleStats_ = kAfSettleFrames;
+ 	return afPosition_;
+diff --git a/src/libcamera/sensor/camera_sensor_properties.cpp b/src/libcamera/sensor/camera_sensor_properties.cpp
+index 2804315..669d6bd 100644
+--- a/src/libcamera/sensor/camera_sensor_properties.cpp
++++ b/src/libcamera/sensor/camera_sensor_properties.cpp
+@@ -132,6 +132,54 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
+ 				.hblankDelay = 2
+ 			},
+ 		} },
++		{ "hi1337-gts9u", {
++			.unitCellSize = { 1120, 1120 },
++			.testPatternModes = {
++				{ controls::draft::TestPatternModeOff, 0 },
++			},
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
++		{ "hi1337-gts9u-rear", {
++			.unitCellSize = { 1120, 1120 },
++			.testPatternModes = {
++				{ controls::draft::TestPatternModeOff, 0 },
++			},
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
++		{ "hi1337-gts9u-front", {
++			.unitCellSize = { 1120, 1120 },
++			.testPatternModes = {
++				{ controls::draft::TestPatternModeOff, 0 },
++			},
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
++		{ "hi1337-gts9u-front-uw", {
++			.unitCellSize = { 1120, 1120 },
++			.testPatternModes = {
++				{ controls::draft::TestPatternModeOff, 0 },
++			},
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
+ 		{ "hi846", {
+ 			.unitCellSize = { 1120, 1120 },
+ 			.testPatternModes = {
+diff --git a/src/libcamera/shaders/bayer_1x_packed.frag b/src/libcamera/shaders/bayer_1x_packed.frag
+index dba2a6a..03d32aa 100644
+--- a/src/libcamera/shaders/bayer_1x_packed.frag
++++ b/src/libcamera/shaders/bayer_1x_packed.frag
+@@ -95,6 +95,35 @@ float bilateral5(float c, vec4 n, float invSigma2)
+ 	return (c + dot(n, w)) / (1.0 + w.x + w.y + w.z + w.w);
+ }
+ 
++/* Suppress isolated hot/dead pixels without blurring true edges. */
++float impulse_dpc(float c, vec4 n, float thr)
++{
++	float nMin = min(min(n.x, n.y), min(n.z, n.w));
++	float nMax = max(max(n.x, n.y), max(n.z, n.w));
++	return clamp(c, nMin - thr, nMax + thr);
++}
++
++/* C1-continuous filmic highlight roll-off above shoulder s = 0.70.
++ * Strictly linear below 0.70 to preserve midtone/skin colour fidelity;
++ * smoothly compresses speculars and skies into [0.70, 1.0] without harsh clipping. */
++float filmic_shoulder(float x)
++{
++	const float s = 0.70;
++	const float m = 1.0 - s;
++	if (x <= s)
++		return x;
++	float d = x - s;
++	return s + m * d / (d + m);
++}
++
++/* Standard piecewise sRGB EOTF: keeps deep shadows rich and noise-free. */
++vec3 linear_to_srgb(vec3 c)
++{
++	vec3 lo = c * 12.92;
++	vec3 hi = 1.055 * pow(max(c, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055;
++	return mix(lo, hi, step(vec3(0.0031308), c));
++}
++
+ void main(void)
+ {
+ 	vec3 rgb;
+@@ -243,42 +272,53 @@ void main(void)
+ 	 * - On G (EO/OE) sites, lightly smooth C against the 4 already-fetched
+ 	 *   diagonal G neighbors with a tighter edge threshold to keep luma sharp.
+ 	 */
+-	/* Scale bilateral edge thresholds with analogue gain (1x..12x): keep
+-	 * daytime textures crisp while suppressing high-ISO chroma noise. */
++	/* Scale bilateral edge thresholds, DPC and Malvar-He-Cutler weight with
++	 * analogue gain (1x..12x): crisp daytime detail with clean low-light chroma. */
+ 	float gainT = clamp(log2(max(again, 1.0)) / log2(12.0), 0.0, 1.0);
+ 	float rbInvSigma2 = mix(1100.0, 200.0, gainT);
+ 	float gInvSigma2 = mix(2400.0, 520.0, gainT);
++	float dpcThr = mix(0.06, 0.025, gainT);
++	float mhcW = 1.0 - smoothstep(2.0, 8.0, again);
++
+ 	float maxTexY = (tex_size.y - 1.0) * tex_step.y;
+ 	float yMinus2 = clamp(center_bytes.y - 2.0 * tex_step.y, 0.0, maxTexY);
+ 	float yPlus2 = clamp(center_bytes.y + 2.0 * tex_step.y, 0.0, maxTexY);
+-	float c_denoised;
++	vec4 same4 = vec4(
++		fetch(bayer_byte_x(center_pixel.x - 2.0), center_bytes.y),
++		fetch(bayer_byte_x(center_pixel.x + 2.0), center_bytes.y),
++		fetch(center_bytes.x, yMinus2),
++		fetch(center_bytes.x, yPlus2));
++
+ 	if (even_col == even_row) {
+-		vec4 same4 = vec4(
+-			fetch(bayer_byte_x(center_pixel.x - 2.0), center_bytes.y),
+-			fetch(bayer_byte_x(center_pixel.x + 2.0), center_bytes.y),
+-			fetch(center_bytes.x, yMinus2),
+-			fetch(center_bytes.x, yPlus2));
+-		c_denoised = bilateral5(C, same4, rbInvSigma2);
++		/* R (EE) or B (OO) site: impulse DPC -> bilateral -> MHC 5x5. */
++		float c_dpc = impulse_dpc(C, same4, dpcThr);
++		float c_denoised = bilateral5(c_dpc, same4, rbInvSigma2);
++		float lap = c_dpc - dot(same4, vec4(0.25));
++		float gMhc = clamp(patterns.z + 0.5 * mhcW * lap, 0.0, 1.0);
++		float oppMhc = clamp(patterns.w + 0.75 * mhcW * lap, 0.0, 1.0);
++		rgb = even_row ?
++			vec3(c_denoised, gMhc, oppMhc) :
++			vec3(oppMhc, gMhc, c_denoised);
+ 	} else {
+-		c_denoised = bilateral5(C, diag, gInvSigma2);
+-		/* Mild low-ISO luma sharpening from already-fetched G neighbors. */
+-		float sharp = 0.22 * (1.0 - smoothstep(1.5, 4.5, again));
++		/* G (EO/OE) site: impulse DPC -> bilateral -> MHC 5x5 R/B + mild luma sharp. */
++		float c_dpc = impulse_dpc(C, diag, dpcThr);
++		float c_denoised = bilateral5(c_dpc, diag, gInvSigma2);
++		float diagSum = diag.x + diag.y + diag.z + diag.w;
++		float hCorr = (5.0 * c_dpc - (same4.x + same4.y) +
++			       0.5 * (same4.z + same4.w) - diagSum) * (0.125 * mhcW);
++		float vCorr = (5.0 * c_dpc - (same4.z + same4.w) +
++			       0.5 * (same4.x + same4.y) - diagSum) * (0.125 * mhcW);
++		float chH = clamp(patterns.y + hCorr, 0.0, 1.0);
++		float chV = clamp(patterns.x + vCorr, 0.0, 1.0);
++		float sharp = 0.16 * (1.0 - smoothstep(1.5, 4.5, again));
+ 		c_denoised = clamp(c_denoised + sharp * (c_denoised - patterns.z), 0.0, 1.0);
++		rgb = even_col ?
++			vec3(chV, c_denoised, chH) :
++			vec3(chH, c_denoised, chV);
+ 	}
+ 
+-	rgb = even_col ?
+-		(even_row ?
+-			vec3(c_denoised, patterns.zw) :
+-			vec3(patterns.x, c_denoised, patterns.y)) :
+-		(even_row ?
+-			vec3(patterns.y, c_denoised, patterns.x) :
+-			vec3(patterns.wz, c_denoised));
+-
+-	/*
+-	 * \todo: Black level normalising, AWB and digital gain could be
+-	 * reworked into a single multiplication.
+-	 */
+-	rgb = (rgb - blacklevel) / (1.0 - blacklevel);
++	/* Black level normalisation */
++	rgb = max((rgb - blacklevel) / (1.0 - blacklevel), vec3(0.0));
+ 
+ 	/* Radial 4:3 lens shading correction (attenuated at high ISO to avoid
+ 	 * lifting corner shadow noise). */
+@@ -291,23 +331,36 @@ void main(void)
+ 		rgb *= lscGain;
+ 	}
+ 
+-	/* Apply AWB gains, and saturate each channel at sensor range */
+-	rgb = clamp(rgb * awb, vec3(0.0), vec3(1.0));
++	/* Apply AWB gains without hard-clipping before CCM so highlights stay
++	 * colour-accurate instead of shifting magenta/cyan. */
++	rgb = rgb * awb;
+ 
+ 	/* Colour Correction Matrix */
+-	rgb = ccm * rgb;
++	rgb = max(ccm * rgb, vec3(0.0));
++
++	/* C1-continuous filmic highlight roll-off (blend luminance-preserving and
++	 * per-channel compression for natural skies and clean white speculars). */
++	float lum = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
++	float lumScale = filmic_shoulder(lum) / max(lum, 1e-5);
++	vec3 lumRgb = rgb * lumScale;
++	vec3 chRgb = vec3(filmic_shoulder(rgb.r),
++			  filmic_shoulder(rgb.g),
++			  filmic_shoulder(rgb.b));
++	rgb = clamp(mix(lumRgb, chRgb, 0.65), 0.0, 1.0);
+ 
+ 	/*
+ 	 * Contrast
+ 	 * contrastExp 0..2 contrast to 0..infinity; avoid actual infinity at tan(pi/2)
+ 	 */
+-	rgb = clamp(rgb, 0.0, 1.0);
+ 	rgb.r = apply_contrast(rgb.r);
+ 	rgb.g = apply_contrast(rgb.g);
+ 	rgb.b = apply_contrast(rgb.b);
+ 
+-	/* Apply gamma after colour correction */
+-	rgb = pow(rgb, vec3(gamma));
++	/* Apply optional user gamma relative to default 2.2, then true sRGB EOTF. */
++	float gammaRel = gamma * 2.2;
++	if (abs(gammaRel - 1.0) > 0.01)
++		rgb = pow(max(rgb, vec3(0.0)), vec3(gammaRel));
++	rgb = linear_to_srgb(rgb);
+ 
+ #if defined (SWAP_BLUE)
+ 	gl_FragColor = vec4(rgb.bgr, 1.0);
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+index f62d387..1b5df51 100644
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -11,6 +11,8 @@
+ 
+ #include "libcamera/internal/software_isp/swstats_cpu.h"
+ 
++#include <cstdlib>
++
+ #include <libcamera/base/log.h>
+ 
+ #include <libcamera/stream.h>
+@@ -171,15 +173,25 @@ static constexpr unsigned int kRedYMul = 77; /* 0.299 * 256 */
+ static constexpr unsigned int kGreenYMul = 150; /* 0.587 * 256 */
+ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+ 
++/* Noise coring threshold (in 8-bit luminance units) applied to 2-sample
++ * averaged 4px gradients before squaring: zeroes out flat-region shot noise
++ * while boosting true in-focus sharp edges by 10x-30x. */
++static constexpr int64_t kFocusCoring = 4;
++
+ #define SWSTATS_START_LINE_STATS(pixel_t) \
+ 	pixel_t r, g, g2, b;              \
+ 	uint64_t yVal, yNorm;             \
+-	uint64_t prevY = 0, prevPrevY = 0; \
+-	uint64_t focusBlockY = 0;         \
+-	int64_t gDiff = 0;                \
+-	int64_t focusBlockV = 0;          \
+-	unsigned int focusBlocks = 0;    \
++	uint64_t prevSampleY = 0;         \
++	uint64_t prevSmoothY = 0;         \
+ 	unsigned int lineSamples = 0;     \
++	unsigned int smoothIdx = 0;       \
++	const unsigned int lineTotalEst = window_.width / 4; \
++	const unsigned int cX0 = lineTotalEst / 4; \
++	const unsigned int cX1 = (lineTotalEst * 3) / 4; \
++	const bool inCenterRow = (totalFocusRows_ > 0) && \
++		(currentFocusRow_ >= totalFocusRows_ / 4) && \
++		(currentFocusRow_ < (totalFocusRows_ * 3) / 4); \
++	const bool track2D = (stats_.size() == 1); \
+                                           \
+ 	uint64_t sumR = 0;                \
+ 	uint64_t sumG = 0;                \
+@@ -189,7 +201,11 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+ 	uint64_t unclippedB = 0;          \
+ 	uint64_t unclippedSamples = 0;    \
+ 	uint64_t focus = 0;               \
+-	uint64_t luminance = 0;
++	uint64_t luminance = 0;           \
++	uint64_t centerSumR = 0;          \
++	uint64_t centerSumG = 0;          \
++	uint64_t centerSumB = 0;          \
++	uint64_t centerSamples = 0;
+ 
+ #define SWSTATS_ACCUMULATE_LINE_STATS(div) \
+ 	sumR += r;                         \
+@@ -210,23 +226,48 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+ 	yVal += b * kBlueYMul;             \
+ 	yNorm = yVal / (256 * (div));      \
+ 	luminance += yNorm;                \
+-	focusBlockY += yNorm;              \
+-	focusBlockV += gDiff;              \
+-	/* Average four samples before measuring 2D gradient: sensor noise must \
+-	 * not dominate focus in dark scenes. Colour/AE stats stay unchanged. */ \
+-	if ((lineSamples & 3) == 3) {      \
+-		uint64_t blockY = focusBlockY / 4; \
+-		if (focusBlocks >= 2)           \
+-			focus += std::abs(static_cast<int64_t>(prevPrevY) - \
+-					 2 * static_cast<int64_t>(prevY) + \
+-					 static_cast<int64_t>(blockY)) + \
+-				 std::abs(focusBlockV / 4); \
+-		prevPrevY = prevY;              \
+-		prevY = blockY;                \
+-		focusBlockY = 0;               \
+-		focusBlockV = 0;               \
+-		focusBlocks++;                 \
+-	}                                 \
++	if (inCenterRow && lineSamples >= cX0 && lineSamples < cX1) { \
++		centerSumR += r / (div);   \
++		centerSumG += g / (div);   \
++		centerSumB += b / (div);   \
++		centerSamples++;           \
++	}                                  \
++	/* 2-sample (8px) lightly smoothed 2D noise-cored Tenengrad squared energy: \
++	 * rejects single-pixel shot noise and clipped highlights while giving 4x \
++	 * weight to the central subject ROI. */ \
++	if ((lineSamples & 1) == 1) {      \
++		uint64_t smoothY = (prevSampleY + yNorm) / 2; \
++		uint64_t weight = (inCenterRow && lineSamples >= cX0 && lineSamples < cX1) ? 4 : 1; \
++		if (smoothIdx > 0 && smoothY < 235 && prevSmoothY < 235) { \
++			int64_t dx = std::abs(static_cast<int64_t>(smoothY) - \
++					      static_cast<int64_t>(prevSmoothY)); \
++			if (dx > kFocusCoring) { \
++				int64_t c = dx - kFocusCoring; \
++				focus += weight * static_cast<uint64_t>(c * c); \
++			} \
++		} \
++		if (track2D) { \
++			if (hasPrevFocusRow_ && smoothIdx < prevFocusRow_.size()) { \
++				uint16_t upY = prevFocusRow_[smoothIdx]; \
++				if (smoothY < 235 && upY < 235) { \
++					int64_t dy = std::abs(static_cast<int64_t>(smoothY) - \
++							      static_cast<int64_t>(upY)); \
++					if (dy > kFocusCoring) { \
++						int64_t c = dy - kFocusCoring; \
++						focus += weight * static_cast<uint64_t>(c * c); \
++					} \
++				} \
++			} \
++			if (smoothIdx < prevFocusRow_.size()) \
++				prevFocusRow_[smoothIdx] = static_cast<uint16_t>(smoothY); \
++			else \
++				prevFocusRow_.push_back(static_cast<uint16_t>(smoothY)); \
++		} \
++		prevSmoothY = smoothY; \
++		smoothIdx++; \
++	} else { \
++		prevSampleY = yNorm; \
++	} \
+ 	lineSamples++;                     \
+ 	stats.yHistogram[yVal * SwIspStats::kYHistogramSize / (256 * 256 * (div))]++;
+ 
+@@ -240,7 +281,11 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+ 	stats.unclippedSamples += unclippedSamples; \
+ 	stats.focus += focus;       \
+ 	stats.luminance += luminance; \
+-	stats.focusSamples += lineSamples;
++	stats.focusSamples += lineSamples; \
++	stats.centerSumR += centerSumR; \
++	stats.centerSumG += centerSumG; \
++	stats.centerSumB += centerSumB; \
++	stats.centerSamples += centerSamples;
+ 
+ void SwStatsCpu::statsBGGR8Line0(const uint8_t *src[], SwIspStats &stats)
+ {
+@@ -337,7 +382,6 @@ void SwStatsCpu::statsBGGR10PLine0(const uint8_t *src[], SwIspStats &stats)
+ 		g = src0[x + 1];
+ 		g2 = src1[x];
+ 		r = src1[x + 1];
+-		gDiff = static_cast<int64_t>(g) - static_cast<int64_t>(g2);
+ 		g = (g + g2) / 2;
+ 		/* Data is already 8 bits, divide by 1 */
+ 		SWSTATS_ACCUMULATE_LINE_STATS(1)
+@@ -364,7 +408,6 @@ void SwStatsCpu::statsGBRG10PLine0(const uint8_t *src[], SwIspStats &stats)
+ 		b = src0[x + 1];
+ 		r = src1[x];
+ 		g2 = src1[x + 1];
+-		gDiff = static_cast<int64_t>(g) - static_cast<int64_t>(g2);
+ 		g = (g + g2) / 2;
+ 		/* Data is already 8 bits, divide by 1 */
+ 		SWSTATS_ACCUMULATE_LINE_STATS(1)
+@@ -439,6 +482,11 @@ void SwStatsCpu::startFrame(uint32_t frame)
+ 	if (window_.width == 0)
+ 		LOG(SwStatsCpu, Error) << "Calling startFrame() without setWindow()";
+ 
++	prevFocusRow_.clear();
++	hasPrevFocusRow_ = false;
++	currentFocusRow_ = 0;
++	totalFocusRows_ = window_.height / 4;
++
+ 	for (auto &s : stats_) {
+ 		s.sum_ = RGB<uint64_t>({ 0, 0, 0 });
+ 		s.sumUnclipped_ = RGB<uint64_t>({ 0, 0, 0 });
+@@ -446,6 +494,10 @@ void SwStatsCpu::startFrame(uint32_t frame)
+ 		s.focus = 0;
+ 		s.luminance = 0;
+ 		s.focusSamples = 0;
++		s.centerSumR = 0;
++		s.centerSumG = 0;
++		s.centerSumB = 0;
++		s.centerSamples = 0;
+ 		s.yHistogram.fill(0);
+ 	}
+ }
+@@ -468,6 +520,10 @@ void SwStatsCpu::finishFrame(uint32_t frame, uint32_t bufferId)
+ 		sharedStats_->focus = 0;
+ 		sharedStats_->luminance = 0;
+ 		sharedStats_->focusSamples = 0;
++		sharedStats_->centerSumR = 0;
++		sharedStats_->centerSumG = 0;
++		sharedStats_->centerSumB = 0;
++		sharedStats_->centerSamples = 0;
+ 		sharedStats_->yHistogram.fill(0);
+ 		for (const auto &s : stats_) {
+ 			sharedStats_->sum_ += s.sum_;
+@@ -476,6 +532,10 @@ void SwStatsCpu::finishFrame(uint32_t frame, uint32_t bufferId)
+ 			sharedStats_->focus += s.focus;
+ 			sharedStats_->luminance += s.luminance;
+ 			sharedStats_->focusSamples += s.focusSamples;
++			sharedStats_->centerSumR += s.centerSumR;
++			sharedStats_->centerSumG += s.centerSumG;
++			sharedStats_->centerSumB += s.centerSumB;
++			sharedStats_->centerSamples += s.centerSamples;
+ 			for (unsigned int j = 0; j < SwIspStats::kYHistogramSize; j++)
+ 				sharedStats_->yHistogram[j] += s.yHistogram[j];
+ 		}
+@@ -656,6 +716,8 @@ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
+ 		linePointers[1] = src;
+ 		linePointers[2] = src + stride_;
+ 		(this->*stats0_)(linePointers, stats_[0]);
++		hasPrevFocusRow_ = true;
++		currentFocusRow_++;
+ 		src += stride_ * 2;
+ 	}
+ }
