@@ -1,0 +1,35 @@
+Subject: [PATCH] arm64: dts: qcom: gts9wifi: enable mainline pstore/ramoops at 0x880900000
+
+Add a 2 MiB ramoops reserved-memory node at 0x880900000 (the downstream
+sec-pmsg slot, untouched by Samsung XBL/ABL across reboots) with a 1 MiB
+console ring and four 256 KiB oops/panic record slots.  Combined with
+CONFIG_PSTORE_RAM=y and CONFIG_PSTORE_CONSOLE=y, Linux preserves early-boot
+kernel logs across key-forced resets in /sys/fs/pstore/console-ramoops-0
+(archived by systemd-pstore to /var/lib/systemd/pstore/).
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8550-samsung-gts9wifi.dts b/arch/arm64/boot/dts/qcom/sm8550-samsung-gts9wifi.dts
+index 9949ab1..3473c8c 100644
+--- a/arch/arm64/boot/dts/qcom/sm8550-samsung-gts9wifi.dts
++++ b/arch/arm64/boot/dts/qcom/sm8550-samsung-gts9wifi.dts
+@@ -2347,3 +2347,21 @@
+ &{/soc@0/ipa@3f40000} {
+ 	/delete-property/ memory-region;
+ };
++
++/*
++ * Mainline pstore/ramoops persistent kernel console and panic dump region.
++ * Uses the 2 MiB sec-pmsg@880900000 carveout that Samsung XBL/ABL never
++ * touches across reboots (unlike sec-log@880200000, which XBL restores and
++ * overwrites from the UFS DEBUG partition on every boot).
++ */
++&{/reserved-memory} {
++	ramoops@880900000 {
++		compatible = "ramoops";
++		reg = <0x8 0x80900000 0x0 0x200000>;
++		no-map;
++		record-size = <0x40000>;
++		console-size = <0x100000>;
++		pmsg-size = <0x0>;
++		ftrace-size = <0x0>;
++	};
++};
