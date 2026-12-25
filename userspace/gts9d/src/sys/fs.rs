@@ -56,11 +56,16 @@ impl SysRoot {
     pub fn write_line(&self, abs: &str, content: &str) -> io::Result<()> {
         let p = self.path(abs);
         let mut f = OpenOptions::new().write(true).open(p)?;
-        f.write_all(content.as_bytes())?;
-        if !content.ends_with('\n') {
-            f.write_all(b"\n")?;
+        // sysfs store callbacks parse each write() syscall independently, so
+        // send the value and trailing newline in a single buffer/write().
+        if content.ends_with('\n') {
+            f.write_all(content.as_bytes())
+        } else {
+            let mut buf = String::with_capacity(content.len() + 1);
+            buf.push_str(content);
+            buf.push('\n');
+            f.write_all(buf.as_bytes())
         }
-        Ok(())
     }
 
     pub fn remove_file(&self, abs: &str) -> io::Result<()> {
