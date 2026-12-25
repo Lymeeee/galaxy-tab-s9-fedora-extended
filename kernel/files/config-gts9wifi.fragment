@@ -85,6 +85,11 @@ CONFIG_CRYPTO_LIB_ARC4=y
 CONFIG_ATH_COMMON=y
 CONFIG_ATH11K=m
 CONFIG_ATH11K_PCI=m
+# Allow userspace (`iw reg set <CC>`) to override the WCN6855 self-managed
+# 802.11d regulatory domain via WMI_SET_CURRENT_COUNTRY_CMDID.
+CONFIG_EXPERT=y
+CONFIG_CFG80211_CERTIFICATION_ONUS=y
+CONFIG_ATH_REG_DYNAMIC_USER_REG_HINTS=y
 
 # QCA6490 Bluetooth over the board's QUP SE14 four-wire UART.  Keep the full
 # transport and common HID/network profiles built-in: this port intentionally

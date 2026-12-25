@@ -305,6 +305,10 @@ grep -q '^CONFIG_ANDROID_BINDER_DEVICES=.*vndbinder' .config || {
     echo "ERROR: vndbinder missing from CONFIG_ANDROID_BINDER_DEVICES after olddefconfig" >&2
     exit 1
 }
+grep -q '^CONFIG_ATH_REG_DYNAMIC_USER_REG_HINTS=y$' .config || {
+    echo "ERROR: CONFIG_ATH_REG_DYNAMIC_USER_REG_HINTS=y missing from .config after olddefconfig" >&2
+    exit 1
+}
 
 for sym in CONFIG_QCOM_SPSS CONFIG_QCOM_GLINK_SPSS CONFIG_QCOM_SPCOM \
            CONFIG_QCOM_SPSS_UTILS CONFIG_QCOM_SPSS_IRQ CONFIG_DMABUF_HEAPS_SP_HLOS; do

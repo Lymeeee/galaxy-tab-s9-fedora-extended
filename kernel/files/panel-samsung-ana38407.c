@@ -154,6 +154,7 @@ struct ana38407 {
 	unsigned int hbm_commit_phase;
 	bool prepared;
 	bool enabled;
+	bool boot_handover_done;
 	bool fod_mode;
 	bool fod_circle;
 	bool cover_closed;
@@ -802,6 +803,23 @@ static int ana38407_prepare(struct drm_panel *panel)
 	if (ret)
 		goto out_unlock;
 
+	if (!ctx->boot_handover_done) {
+		struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+
+		/*
+		 * Samsung ABL hands off the panel actively emitting (0x29 ON,
+		 * ELVDD live).  Send best-effort Display OFF + Sleep IN before
+		 * asserting reset_gpio low so the AMOLED matrix discharges
+		 * cleanly instead of hot-resetting into a white/green flash.
+		 */
+		ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+		mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
+		mipi_dsi_msleep(&dsi_ctx, 20);
+		mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
+		mipi_dsi_msleep(&dsi_ctx, 120);
+		ctx->boot_handover_done = true;
+	}
+
 	ana38407_reset(ctx);
 
 	ret = ana38407_on(ctx);
@@ -1341,6 +1359,7 @@ static struct backlight_device *ana38407_create_backlight(struct ana38407 *ctx)
 		.type = BACKLIGHT_RAW,
 		.brightness = ANA38407_MAX_DBV,
 		.max_brightness = ANA38407_MAX_DBV,
+		.power = BACKLIGHT_POWER_OFF,
 	};
 
 	return devm_backlight_device_register(dev, dev_name(dev), dev, ctx,
