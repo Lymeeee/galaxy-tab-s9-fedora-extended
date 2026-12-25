@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.16
+Version:        0.18.17
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -382,6 +382,7 @@ fi
 %{_prefix}/lib/modules-load.d/90-gts9wifi-rtc.conf
 %dir %{_unitdir}/gts9wifi-adsp-boot.service.d
 %{_unitdir}/gts9wifi-adsp-boot.service.d/10-gts9wifi-no-delay.conf
+%{_unitdir}/gts9wifi-adsp-boot.service.d/30-gts9wifi-fastrpc-owner.conf
 %dir %{_unitdir}/iio-sensor-proxy.service.d
 %{_unitdir}/iio-sensor-proxy.service.d/10-gts9wifi-ordering.conf
 %dir %{_unitdir}/gts9wifi-panel-coldboot-recover.service.d
@@ -450,6 +451,11 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Fri Dec 25 2026 Lymeeee <mr_xunyu@163.com> - 0.18.17-1
+- gts9wifi-adsp-boot.service.d: add 30-gts9wifi-fastrpc-owner.conf to wait
+  until udev assigns /dev/fastrpc-adsp to user `fastrpc`, preventing the boot
+  EACCES race that left hexagonrpcd-adsp-sensorspd and iio-sensor-proxy down.
+
 * Fri Dec 25 2026 Lymeeee <mr_xunyu@163.com> - 0.18.16-1
 - gts9wifi-settings: add S Pen palm-rejection controls (`touch_suppression`
   and `proximity_timeout_ms`, persisted across boots via `gts9d device-control`)
