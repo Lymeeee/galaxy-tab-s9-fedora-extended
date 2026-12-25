@@ -2,7 +2,7 @@
 
 Name:           gts9wifi-userspace
 Version:        0.18.13
-Release:        1%{?dist}
+Release:        2%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
 URL:            https://github.com/Lymeeee/galaxy-tab-s9-fedora-extended
@@ -440,6 +440,9 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Fri Dec 25 2026 Lymeeee <mr_xunyu@163.com> - 0.18.13-2
+- Drop stray __pycache__ bytecode file from userspace tree.
+
 * Fri Dec 25 2026 Lymeeee <mr_xunyu@163.com> - 0.18.13-1
 - Add Fedora/GNOME Adwaita offline charging mode (`gts9d charger`,
   `gts9wifi-charger.target`, `gts9wifi-lpcharge-generator`) with baked
