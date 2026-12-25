@@ -1,0 +1,143 @@
+From: Lymeeee <mr_xunyu@163.com>
+Date: Fri, 25 Dec 2026 09:25:00 +0800
+Subject: [PATCH] drm/msm: add atomic gts9_hbm_nits connector property for ANA38407
+
+Expose a `gts9_hbm_nits` range property (0..900) on the MSM DSI bridge
+connector and dispatch changes directly inside msm_atomic_commit_tail()
+via ana38407_atomic_set_hbm() so OLED HBM transitions stay locked to the
+compositor's exact DRM atomic frame commit instead of racing asynchronously
+through sysfs timers.
+
+Signed-off-by: Lymeeee <mr_xunyu@163.com>
+---
+diff --git a/drivers/gpu/drm/drm_atomic_uapi.c b/drivers/gpu/drm/drm_atomic_uapi.c
+index a45e61c..2ffd0e5 100644
+--- a/drivers/gpu/drm/drm_atomic_uapi.c
++++ b/drivers/gpu/drm/drm_atomic_uapi.c
+@@ -931,6 +931,8 @@ static int drm_atomic_connector_set_property(struct drm_connector *connector,
+ 				-1, sizeof(struct hdr_output_metadata), -1,
+ 				&replaced);
+ 		return ret;
++	} else if (property == connector->hbm_nits_property) {
++		state->hbm_nits = val;
+ 	} else if (property == config->aspect_ratio_property) {
+ 		state->picture_aspect_ratio = val;
+ 	} else if (property == config->content_type_property) {
+@@ -1039,6 +1041,8 @@ drm_atomic_connector_get_property(struct drm_connector *connector,
+ 	} else if (property == config->hdr_output_metadata_property) {
+ 		*val = state->hdr_output_metadata ?
+ 			state->hdr_output_metadata->base.id : 0;
++	} else if (property == connector->hbm_nits_property) {
++		*val = state->hbm_nits;
+ 	} else if (property == config->content_protection_property) {
+ 		*val = state->content_protection;
+ 	} else if (property == config->hdcp_content_type_property) {
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_manager.c b/drivers/gpu/drm/msm/dsi/dsi_manager.c
+index 531d4ff..78f05d1 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_manager.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_manager.c
+@@ -490,6 +490,18 @@ int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
+ 		return PTR_ERR(connector);
+ 	}
+ 
++	if (IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ANA38407)) {
++		struct drm_property *prop;
++
++		prop = drm_property_create_range(dev, 0, "gts9_hbm_nits",
++						 0, 900);
++		if (prop) {
++			connector->hbm_nits_property = prop;
++			drm_object_attach_property(&connector->base,
++						   prop, 0);
++		}
++	}
++
+ 	return 0;
+ }
+ 
+diff --git a/drivers/gpu/drm/msm/msm_atomic.c b/drivers/gpu/drm/msm/msm_atomic.c
+index a8babf1..eadc7d5 100644
+--- a/drivers/gpu/drm/msm/msm_atomic.c
++++ b/drivers/gpu/drm/msm/msm_atomic.c
+@@ -6,6 +6,7 @@
+ 
+ #include <drm/drm_atomic_uapi.h>
+ #include <drm/drm_vblank.h>
++#include <linux/panel_ana38407.h>
+ 
+ #include "msm_atomic_trace.h"
+ #include "msm_drv.h"
+@@ -218,6 +219,12 @@ void msm_atomic_commit_tail(struct drm_atomic_commit *state)
+ 	struct drm_crtc *async_crtc = NULL;
+ 	unsigned crtc_mask = get_crtc_mask(state);
+ 	bool async = can_do_async(state, &async_crtc);
++	struct drm_connector *connector;
++	struct drm_connector_state *old_conn_state, *new_conn_state;
++	bool has_hbm_update = false;
++	u32 target_hbm_nits = 0;
++	unsigned int hbm_phase = 0;
++	int i;
+ 
+ 	trace_msm_atomic_commit_tail_start(async, crtc_mask);
+ 
+@@ -297,6 +304,26 @@ fallback:
+ 
+ 	vblank_get(kms, crtc_mask);
+ 
++	for_each_oldnew_connector_in_state(state, connector, old_conn_state,
++					   new_conn_state, i) {
++		if (!connector->hbm_nits_property)
++			continue;
++		if (!new_conn_state->crtc || !new_conn_state->crtc->state->active)
++			continue;
++		if (new_conn_state->hbm_nits != old_conn_state->hbm_nits ||
++		    (drm_atomic_crtc_needs_modeset(new_conn_state->crtc->state) &&
++		     new_conn_state->hbm_nits > 0)) {
++			has_hbm_update = true;
++			target_hbm_nits = new_conn_state->hbm_nits;
++		}
++	}
++
++	if (has_hbm_update) {
++		hbm_phase = ana38407_get_hbm_commit_phase();
++		if (hbm_phase == 0)
++			ana38407_atomic_set_hbm(target_hbm_nits);
++	}
++
+ 	/*
+ 	 * Flush hardware updates:
+ 	 */
+@@ -310,6 +337,9 @@ fallback:
+ 	kms->funcs->wait_flush(kms, crtc_mask);
+ 	trace_msm_atomic_wait_flush_finish(crtc_mask);
+ 
++	if (has_hbm_update && hbm_phase == 1)
++		ana38407_atomic_set_hbm(target_hbm_nits);
++
+ 	vblank_put(kms, crtc_mask);
+ 
+ 	lock_crtcs(kms, crtc_mask);
+diff --git a/include/drm/drm_connector.h b/include/drm/drm_connector.h
+index 2ee7c59..6639e35 100644
+--- a/include/drm/drm_connector.h
++++ b/include/drm/drm_connector.h
+@@ -1364,6 +1364,9 @@ struct drm_connector_state {
+ 	 */
+ 	struct drm_property_blob *hdr_output_metadata;
+ 
++	/** @hbm_nits: Atomic OLED HBM target luminance (0 = normal SDR). */
++	u32 hbm_nits;
++
+ 	/**
+ 	 * @hdmi: HDMI-related variable and properties. Filled by
+ 	 * @drm_atomic_helper_connector_hdmi_check().
+@@ -2460,6 +2463,9 @@ struct drm_connector {
+ 	 */
+ 	struct drm_property *colorspace_property;
+ 
++	/** @hbm_nits_property: Atomic OLED HBM target luminance property. */
++	struct drm_property *hbm_nits_property;
++
+ 	/**
+ 	 * @color_format_property: Connector property to set the suitable
+ 	 * color format supported by the sink.

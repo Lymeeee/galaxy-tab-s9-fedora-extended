@@ -217,8 +217,60 @@ index 3660b2b..6afbfad 100644
  } MetaOutputInfo;
  
  gboolean meta_tile_info_equal (MetaTileInfo *a,
+diff --git a/src/backends/native/meta-kms-connector-private.h b/src/backends/native/meta-kms-connector-private.h
+index 16ecb17..aa35561 100644
+--- a/src/backends/native/meta-kms-connector-private.h
++++ b/src/backends/native/meta-kms-connector-private.h
+@@ -41,6 +41,7 @@ typedef enum _MetaKmsConnectorProp
+   META_KMS_CONNECTOR_PROP_HDR_OUTPUT_METADATA,
+   META_KMS_CONNECTOR_PROP_BROADCAST_RGB,
+   META_KMS_CONNECTOR_PROP_VRR_CAPABLE,
++  META_KMS_CONNECTOR_PROP_GTS9_HBM_NITS,
+   META_KMS_CONNECTOR_N_PROPS
+ } MetaKmsConnectorProp;
+ 
+diff --git a/src/backends/native/meta-kms-connector.c b/src/backends/native/meta-kms-connector.c
+index 6669b94..7981019 100644
+--- a/src/backends/native/meta-kms-connector.c
++++ b/src/backends/native/meta-kms-connector.c
+@@ -214,6 +214,13 @@ meta_kms_connector_supports_hdr_metadata (MetaKmsConnector *connector)
+                                       META_KMS_CONNECTOR_PROP_HDR_OUTPUT_METADATA);
+ }
+ 
++gboolean
++meta_kms_connector_supports_gts9_hbm_nits (MetaKmsConnector *connector)
++{
++  return meta_kms_connector_has_prop (connector,
++                                      META_KMS_CONNECTOR_PROP_GTS9_HBM_NITS);
++}
++
+ static gboolean
+ has_privacy_screen_software_toggle (MetaKmsConnector *connector)
+ {
+@@ -1593,6 +1600,11 @@ init_properties (MetaKmsConnector  *connector,
+           .name = "vrr_capable",
+           .type = DRM_MODE_PROP_RANGE,
+         },
++      [META_KMS_CONNECTOR_PROP_GTS9_HBM_NITS] =
++        {
++          .name = "gts9_hbm_nits",
++          .type = DRM_MODE_PROP_RANGE,
++        },
+     },
+     .dpms_enum = {
+       [META_KMS_CONNECTOR_DPMS_ON] =
+diff --git a/src/backends/native/meta-kms-connector.h b/src/backends/native/meta-kms-connector.h
+index 3a7d760..9cb36b0 100644
+--- a/src/backends/native/meta-kms-connector.h
++++ b/src/backends/native/meta-kms-connector.h
+@@ -107,3 +107,5 @@ gboolean meta_kms_connector_is_non_desktop (MetaKmsConnector *connector);
+ gboolean meta_kms_connector_supports_colorspace (MetaKmsConnector *connector);
+ 
+ gboolean meta_kms_connector_supports_hdr_metadata (MetaKmsConnector *connector);
++
++gboolean meta_kms_connector_supports_gts9_hbm_nits (MetaKmsConnector *connector);
 diff --git a/src/backends/native/meta-kms-impl-device-atomic.c b/src/backends/native/meta-kms-impl-device-atomic.c
-index 8c8da83..d4bc63a 100644
+index 8c8da83..64fc1b3 100644
 --- a/src/backends/native/meta-kms-impl-device-atomic.c
 +++ b/src/backends/native/meta-kms-impl-device-atomic.c
 @@ -242,7 +242,8 @@ process_connector_update (MetaKmsImplDevice  *impl_device,
@@ -241,8 +293,97 @@ index 8c8da83..d4bc63a 100644
      {
        uint32_t hdr_blob_id;
  
+@@ -292,6 +294,17 @@ process_connector_update (MetaKmsImplDevice  *impl_device,
+         return FALSE;
+     }
+ 
++  if (connector_update->gts9_hbm_nits.has_update &&
++      meta_kms_connector_get_prop_id (connector, META_KMS_CONNECTOR_PROP_GTS9_HBM_NITS))
++    {
++      if (!add_connector_property (impl_device,
++                                   connector, req,
++                                   META_KMS_CONNECTOR_PROP_GTS9_HBM_NITS,
++                                   connector_update->gts9_hbm_nits.value,
++                                   error))
++        return FALSE;
++    }
++
+   if (connector_update->broadcast_rgb.has_update)
+     {
+       MetaOutputRGBRange rgb_range = connector_update->broadcast_rgb.value;
+diff --git a/src/backends/native/meta-kms-update-private.h b/src/backends/native/meta-kms-update-private.h
+index 9d5ab31..6f0c579 100644
+--- a/src/backends/native/meta-kms-update-private.h
++++ b/src/backends/native/meta-kms-update-private.h
+@@ -136,6 +136,11 @@ typedef struct _MetaKmsConnectorUpdate
+     gboolean has_update;
+     MetaOutputRGBRange value;
+   } broadcast_rgb;
++
++  struct {
++    gboolean has_update;
++    uint64_t value;
++  } gts9_hbm_nits;
+ } MetaKmsConnectorUpdate;
+ 
+ typedef struct _MetaKmsCrtcUpdate
+diff --git a/src/backends/native/meta-kms-update.c b/src/backends/native/meta-kms-update.c
+index 475660e..75618d8 100644
+--- a/src/backends/native/meta-kms-update.c
++++ b/src/backends/native/meta-kms-update.c
+@@ -460,6 +460,20 @@ meta_kms_update_set_hdr_metadata (MetaKmsUpdate         *update,
+   update->needs_modeset = TRUE;
+ }
+ 
++void
++meta_kms_update_set_gts9_hbm_nits (MetaKmsUpdate    *update,
++                                   MetaKmsConnector *connector,
++                                   uint64_t          nits)
++{
++  MetaKmsConnectorUpdate *connector_update;
++
++  g_assert (meta_kms_connector_get_device (connector) == update->device);
++
++  connector_update = ensure_connector_update (update, connector);
++  connector_update->gts9_hbm_nits.has_update = TRUE;
++  connector_update->gts9_hbm_nits.value = nits;
++}
++
+ void
+ meta_kms_update_set_broadcast_rgb (MetaKmsUpdate      *update,
+                                    MetaKmsConnector   *connector,
+diff --git a/src/backends/native/meta-kms-update.h b/src/backends/native/meta-kms-update.h
+index 2ac666f..3e643d8 100644
+--- a/src/backends/native/meta-kms-update.h
++++ b/src/backends/native/meta-kms-update.h
+@@ -132,6 +132,10 @@ void meta_kms_update_set_hdr_metadata (MetaKmsUpdate         *update,
+                                        MetaKmsConnector      *connector,
+                                        MetaOutputHdrMetadata *metadata);
+ 
++void meta_kms_update_set_gts9_hbm_nits (MetaKmsUpdate    *update,
++                                        MetaKmsConnector *connector,
++                                        uint64_t          nits);
++
+ void meta_kms_update_set_broadcast_rgb (MetaKmsUpdate      *update,
+                                         MetaKmsConnector   *connector,
+                                         MetaOutputRGBRange  rgb_range);
+diff --git a/src/backends/native/meta-onscreen-native.c b/src/backends/native/meta-onscreen-native.c
+index a3b40df..f52e8ae 100644
+--- a/src/backends/native/meta-onscreen-native.c
++++ b/src/backends/native/meta-onscreen-native.c
+@@ -933,6 +933,10 @@ set_color_mode (MetaOutputKms *output_kms,
+ 
+   if (meta_kms_connector_supports_hdr_metadata (kms_connector))
+     meta_kms_update_set_hdr_metadata (kms_update, kms_connector, &hdr_metadata);
++
++  if (meta_kms_connector_supports_gts9_hbm_nits (kms_connector))
++    meta_kms_update_set_gts9_hbm_nits (kms_update, kms_connector,
++                                       hdr_metadata.active ? 900 : 0);
+ }
+ 
+ static void
 diff --git a/src/backends/native/meta-output-kms.c b/src/backends/native/meta-output-kms.c
-index 3e34148..1853410 100644
+index 3e34148..184bf52 100644
 --- a/src/backends/native/meta-output-kms.c
 +++ b/src/backends/native/meta-output-kms.c
 @@ -28,6 +28,8 @@
@@ -278,7 +419,7 @@ index 3e34148..1853410 100644
  };
  
  G_DEFINE_TYPE (MetaOutputKms, meta_output_kms, META_TYPE_OUTPUT_NATIVE)
-@@ -394,6 +408,139 @@ meta_kms_connector_type_from_drm (uint32_t drm_connector_type)
+@@ -394,6 +408,152 @@ meta_kms_connector_type_from_drm (uint32_t drm_connector_type)
    return (MetaConnectorType) drm_connector_type;
  }
  
@@ -399,6 +540,19 @@ index 3e34148..1853410 100644
 +  if (!meta_output_kms_is_session_active (output_kms))
 +    return;
 +
++  if (meta_kms_connector_supports_gts9_hbm_nits (output_kms->kms_connector))
++    {
++      /* Kernel supports atomic gts9_hbm_nits: the mode/color-state KMS commit
++       * switches HBM in lockstep with the attenuated/restored frame. Keep only
++       * the periodic sysfs lease renewal while active so the kernel watchdog
++       * does not expire on static desktops. */
++      if (enable)
++        output_kms->hbm_lease_source_id =
++          g_timeout_add_seconds (GTS9_HBM_LEASE_RENEW_S,
++                                 gts9_hbm_lease_renew_cb, output_kms);
++      return;
++    }
++
 +  if (enable)
 +    {
 +      /* Defer raising the OLED DDIC to 900 nit HBM until Mutter has switched
@@ -418,7 +572,7 @@ index 3e34148..1853410 100644
  static MetaBacklight *
  meta_output_kms_create_backlight (MetaOutput  *output,
                                    GError     **error)
-@@ -419,6 +566,13 @@ meta_output_kms_create_backlight (MetaOutput  *output,
+@@ -419,6 +579,13 @@ meta_output_kms_create_backlight (MetaOutput  *output,
      {
        g_autoptr (MetaBacklightRefWhite) backlight_ref_white = NULL;
  
@@ -432,7 +586,7 @@ index 3e34148..1853410 100644
        backlight_ref_white = meta_backlight_ref_white_new (backend, monitor);
  
        /* Even more unfortunately, this also means we have to reset the sysfs
-@@ -444,6 +598,9 @@ meta_output_kms_create_backlight (MetaOutput  *output,
+@@ -444,6 +611,9 @@ meta_output_kms_create_backlight (MetaOutput  *output,
        return META_BACKLIGHT (g_steal_pointer (&backlight_ref_white));
      }
  
@@ -442,7 +596,7 @@ index 3e34148..1853410 100644
    backlight_sysfs = meta_backlight_sysfs_new (backend,
                                                output_info,
                                                &local_error);
-@@ -600,6 +757,17 @@ meta_output_kms_new (MetaGpuKms        *gpu_kms,
+@@ -600,6 +770,17 @@ meta_output_kms_new (MetaGpuKms        *gpu_kms,
          }
      }
  
@@ -460,7 +614,7 @@ index 3e34148..1853410 100644
    output_info->supports_privacy_screen =
      (connector_state->privacy_screen_state != META_PRIVACY_SCREEN_UNAVAILABLE);
  
-@@ -613,6 +781,15 @@ meta_output_kms_new (MetaGpuKms        *gpu_kms,
+@@ -613,6 +794,15 @@ meta_output_kms_new (MetaGpuKms        *gpu_kms,
    output_kms = META_OUTPUT_KMS (output);
    output_kms->kms_connector = kms_connector;
  
@@ -476,7 +630,7 @@ index 3e34148..1853410 100644
    if (connector_state->current_crtc_id)
      {
        for (l = meta_gpu_get_crtcs (gpu); l; l = l->next)
-@@ -674,12 +851,36 @@ meta_output_kms_init (MetaOutputKms *output_kms)
+@@ -674,12 +864,36 @@ meta_output_kms_init (MetaOutputKms *output_kms)
  {
  }
  

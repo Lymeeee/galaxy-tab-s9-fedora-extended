@@ -71,4 +71,4 @@ jobs:
       artifact_name: gts9wifi-librepods-rpms
       channel: f45
       arch: aarch64
-      keep_versions: 2
+      keep_versions: 1

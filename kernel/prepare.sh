@@ -39,6 +39,8 @@ register_driver() {
 
 # ANA38407 DSI panel.
 cp "$here/files/panel-samsung-ana38407.c" drivers/gpu/drm/panel/
+mkdir -p include/linux
+cp "$here/files/panel_ana38407.h" include/linux/
 grep -q 'DRM_PANEL_SAMSUNG_ANA38407' drivers/gpu/drm/panel/Kconfig || sed -i '/^endmenu$/i \
 config DRM_PANEL_SAMSUNG_ANA38407\
 \ttristate "Samsung ANA38407 AMSA10FA01 (gts9) DSI command-mode panel"\
