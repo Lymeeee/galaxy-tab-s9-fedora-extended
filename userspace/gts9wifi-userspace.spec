@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.11
+Version:        0.18.12
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -188,6 +188,7 @@ systemctl --global enable gts9d-session.service >/dev/null 2>&1 || :
 systemctl enable gts9wifi-bt-provision.service >/dev/null 2>&1 || :
 systemctl enable gts9wifi-device-control.service >/dev/null 2>&1 || :
 systemctl enable gts9wifi-speaker-protection.service >/dev/null 2>&1 || :
+systemctl enable --now gts9wifi-cdsp-firmware.service >/dev/null 2>&1 || :
 systemctl enable gts9wifi-keyboard-fw.service >/dev/null 2>&1 || :
 systemctl enable gts9wifi-nologs.service >/dev/null 2>&1 || :
 systemctl enable --now gts9wifi-mem-sleep-deep.service >/dev/null 2>&1 || :
@@ -272,6 +273,7 @@ if [ "$1" = 0 ]; then
     systemctl --global disable gts9d-session.service >/dev/null 2>&1 || :
     systemctl disable gts9wifi-bt-provision.service >/dev/null 2>&1 || :
     systemctl disable gts9wifi-device-control.service >/dev/null 2>&1 || :
+    systemctl disable gts9wifi-cdsp-firmware.service >/dev/null 2>&1 || :
     systemctl disable gts9wifi-keyboard-fw.service >/dev/null 2>&1 || :
     systemctl disable --now gts9wifi-nologs.service >/dev/null 2>&1 || :
     systemctl disable --now gts9wifi-mem-sleep-deep.service >/dev/null 2>&1 || :
@@ -317,6 +319,7 @@ fi
 %{_libexecdir}/gts9wifi-bt-provision
 %{_libexecdir}/gts9wifi-spen-button
 %{_libexecdir}/gts9wifi-logging
+%attr(0755, root, root) %{_libexecdir}/gts9wifi-hardware-toggle
 %{_libexecdir}/gts9wifi-camera-resume
 %{_libexecdir}/gts9wifi-camera-calib
 %{_libexecdir}/gts9wifi-mem-sleep
@@ -358,6 +361,7 @@ fi
 %{_unitdir}/gts9wifi-device-control.service
 %{_unitdir}/gts9wifi-fast-charge-default.service
 %{_unitdir}/gts9wifi-speaker-protection.service
+%{_unitdir}/gts9wifi-cdsp-firmware.service
 %{_unitdir}/gts9wifi-sd-uuid-fix@.service
 %{_unitdir}/gts9wifi-cover-boot-guard.service
 %{_unitdir}/gts9wifi-keyboard-fw.service
@@ -374,6 +378,7 @@ fi
 %{_unitdir}/gts9wifi-panel-coldboot-recover.service.d/10-gts9wifi-fast-path.conf
 %{_udevrulesdir}/72-gts9wifi-charger-perms.rules
 %{_udevrulesdir}/72-gts9wifi-panel-hbm-perms.rules
+%{_udevrulesdir}/72-gts9wifi-npu-flash-perms.rules
 %{_udevrulesdir}/60-gts9wifi-sd-uuid.rules
 %{_udevrulesdir}/90-gts9wifi-hide-internal.rules
 %{_udevrulesdir}/90-gts9wifi-hide-camss-video.rules
@@ -435,6 +440,14 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Fri Dec 25 2026 Lymeeee <mr_xunyu@163.com> - 0.18.12-1
+- Add gts9wifi-cdsp-firmware.service to stage stock CDSP (NPU) firmware
+  from /vendor/firmware_mnt/image/ into /lib/firmware/qcom/sm8550/.
+- Add 72-gts9wifi-npu-flash-perms.rules for /dev/fastrpc-cdsp,
+  /dev/dma_heap/system, and rear flash LED sysfs permissions.
+- gts9wifi-settings: add master kill switches for rear flashlight (with
+  live brightness slider) and vibration motor via gts9wifi-hardware-toggle.
+
 * Fri Dec 25 2026 Lymeeee <mr_xunyu@163.com> - 0.18.11-1
 - gts9wifi-update: switch DEFAULT_TAG from legacy f45-testing to latest
   to match kernel.yml main branch releases.

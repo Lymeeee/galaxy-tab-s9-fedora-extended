@@ -1,0 +1,39 @@
+From: Ubuntu gts9u port (rebased to Linux 7.4 for gts9wifi)
+Subject: [PATCH] remoteproc: qcom: add optional PAS handover grace period
+
+Keep the remoteproc proxy resources and ICC vote for an opt-in grace
+period (qcom,handover-delay-ms) so CDSP FastRPC can attach before the
+first firmware power collapse.
+
+---
+diff --git a/drivers/remoteproc/qcom_q6v5_pas.c b/drivers/remoteproc/qcom_q6v5_pas.c
+index e7dfad2..fa736e7 100644
+--- a/drivers/remoteproc/qcom_q6v5_pas.c
++++ b/drivers/remoteproc/qcom_q6v5_pas.c
+@@ -113,6 +113,7 @@ struct qcom_pas {
+ 	unsigned int smem_host_id;
+ 	bool decrypt_shutdown;
+ 	const char *info_name;
++	u32 handover_delay_ms;
+ 
+ 	const struct firmware *firmware;
+ 	const struct firmware *dtb_firmware;
+@@ -420,6 +421,9 @@ static void qcom_pas_handover(struct qcom_q6v5 *q6v5)
+ {
+ 	struct qcom_pas *pas = container_of(q6v5, struct qcom_pas, q6v5);
+ 
++	if (pas->handover_delay_ms)
++		msleep(pas->handover_delay_ms);
++
+ 	if (pas->px_supply)
+ 		regulator_disable(pas->px_supply);
+ 	if (pas->cx_supply)
+@@ -958,6 +962,8 @@ static int qcom_pas_probe(struct platform_device *pdev)
+ 	pas->info_name = desc->sysmon_name;
+ 	pas->smem_host_id = desc->smem_host_id;
+ 	pas->decrypt_shutdown = desc->decrypt_shutdown;
++	of_property_read_u32(pdev->dev.of_node, "qcom,handover-delay-ms",
++			     &pas->handover_delay_ms);
+ 	pas->proxy_pd_performance_states = desc->proxy_pd_performance_states;
+ 	pas->region_assign_idx = desc->region_assign_idx;
+ 	pas->region_assign_count = min_t(int, MAX_ASSIGN_COUNT, desc->region_assign_count);

@@ -346,3 +346,6 @@ CONFIG_SENSORS_IIO_HWMON=y
 
 # Expose the UFS flash package internal temperature sensor via /sys/class/hwmon.
 CONFIG_SCSI_UFS_HWMON=y
+
+# Coin vibration motor driven via TLMM GPIO18 (dc_vibrator).
+CONFIG_INPUT_GPIO_VIBRA=m

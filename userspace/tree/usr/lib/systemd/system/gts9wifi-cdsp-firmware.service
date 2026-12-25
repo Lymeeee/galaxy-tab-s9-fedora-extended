@@ -1,0 +1,12 @@
+[Unit]
+Description=Stage stock CDSP (Hexagon NPU) firmware into /lib/firmware/qcom/sm8550
+After=local-fs.target vendor-firmware_mnt.mount
+ConditionPathExists=!/lib/firmware/qcom/sm8550/cdsp.mdt
+ConditionPathExists=/vendor/firmware_mnt/image/cdsp.mdt
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'install -d -m 0755 /lib/firmware/qcom/sm8550 && for f in /vendor/firmware_mnt/image/cdsp*; do [ -f "$f" ] && install -m 0644 "$f" /lib/firmware/qcom/sm8550/; done'
+
+[Install]
+WantedBy=multi-user.target
