@@ -13,7 +13,7 @@
 |---|---|
 | CPU | 正常 |
 | GPU | 正常（视频硬解全生态可用；可在杂项设置里开启 RPM Fusion 安装满血版 ffmpeg） |
-| WLAN | 正常（Wi-Fi 6E，自动注入原厂 EFS MAC） |
+| WLAN | 正常（Wi-Fi 6E，自动注入原厂 EFS MAC；杂项设置支持自定义地区二字码并由 `gts9d` 开机/唤醒自动守护） |
 | 蓝牙 | 正常（自动注入原厂 EFS MAC） |
 | 休眠 | 正常（Deep Suspend，实测休眠耗电比安卓少一丢丢） |
 | 扬声器 | 正常（4.0 独立 TDM + 原厂校准保护 + 内置调音 EQ） |
@@ -38,9 +38,9 @@
 
 所有用户态 RPM 包（`gts9wifi-userspace`、`gts9wifi-dynpart`、`gts9wifi-fingerprint`、`libfprint`、`libcamera`、`qcom-va-driver`、`mutter`、`librepods`）均通过自建 GitHub Pages DNF 源分发（`/etc/yum.repos.d/gts9wifi.repo`，`priority=10`，只保留最新 1 版）；内核镜像与快照在 [Releases](https://github.com/Lymeeee/galaxy-tab-s9-fedora-extended/releases) 中发布：
 
+- **最新完整安装包（`gts9wifi-fedora-45-<YYYYMMDD>`，带 `Latest` 标记）** — 新用户上车直接下载这个即可，只包含刷机所需的配对 `gts9wifi-fedora-45-rootfs.tar.gz`（已内置 GNOME 桌面、全套设备用户态、固件、HDR mutter、相机 ISP、光学指纹运行库与匹配内核模块）、TWRP 引导刷机包 `gts9wifi-fedora-7.4.0-<build>.zip` 及 `SHA256SUMS`。
 - **`latest`** — 滚动内核频道，`gts9wifi-update` 默认从这里拉取当前最新的内核 RPM 与 TWRP 刷机包。
-- **`kernel-7.4.0-<YYYYMMDD>.<run>`** — 不可变内核快照（包含内核 RPM、TWRP 刷机包 `gts9wifi-fedora-7.4.0-<build>.zip`、`BUILD-METADATA.txt` 和校验文件），可用于通过 `gts9wifi-update kernel --tag ...` 固定或回滚到指定内核版本。
-- **`rootfs-…`** — 开箱即用的 Fedora 45 GNOME 根文件系统压缩包，内置 GNOME 桌面、设备用户态组件、固件和对应内核模块。
+- **`kernel-7.4.0-<YYYYMMDD>.<run>`** — 不可变内核快照，可用于通过 `gts9wifi-update kernel --tag ...` 固定或回滚到指定内核版本。
 
 完整安装步骤见 [安装指南 (INSTALL.md)](INSTALL.md)。系统装好后的日常更新命令：
 
