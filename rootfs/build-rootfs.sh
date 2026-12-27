@@ -84,11 +84,12 @@ if [ "$desktop" = "gnome" ]; then
     # touch support (on-screen keyboard, gestures) needs no extra setup.
     dnf -y --installroot="$rootfs" --releasever="$fedora_release" \
         --use-host-config --setopt=install_weak_deps=False --setopt=tsflags=nodocs \
-        --exclude='abrt*' --exclude=sos --exclude='libreport*' --exclude='satyr*' \
+        --exclude='abrt*' --exclude=sos --exclude='satyr*' \
         install '@^workstation-product-environment'
-    # Drop abrt/sos and their dependency chains if anything pulled them in.
+    # Drop abrt/sos/satyr crash-reporting daemons (keep libreport-filesystem,
+    # which Fedora 45's mdadm -> udisks2 -> gvfs -> gnome-shell chain requires).
     dnf -y --installroot="$rootfs" --use-host-config -q remove \
-        'abrt*' sos 'libreport*' 'satyr*' || true
+        'abrt*' sos 'satyr*' || true
     # The first-login welcome wizard has nothing to offer in a pre-provisioned
     # image; drop it so the first boot goes straight to the gdm login.
     dnf -y --installroot="$rootfs" --use-host-config -q remove \
