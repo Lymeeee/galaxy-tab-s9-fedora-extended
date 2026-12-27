@@ -1,14 +1,24 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Download and install the aarch64 LibrePods (Linux Rust) RPM from GitHub Releases
-# and configure BlueZ DeviceID for Apple Accessory Protocol (AirPods).
+# Download and install or update the latest aarch64 LibrePods NEXT RPM from
+# https://github.com/Lymeeee/librepods_next Releases, configure BlueZ DeviceID
+# for Apple Accessory Protocol (AirPods), and activate the user daemon.
 set -eu
 
-[ "$(id -u)" -ne 0 ] || { echo "run as your desktop user, not root" >&2; exit 1; }
+[ "$(id -u)" -ne 0 ] || { echo "请以普通桌面用户身份运行，不要使用 root。" >&2; exit 1; }
 
-REPO=${GTS9_REPO:-Lymeeee/galaxy-tab-s9-fedora-extended}
-TAG=${LIBREPODS_TAG:-librepods-latest}
-API_URL="https://api.github.com/repos/${REPO}/releases/tags/${TAG}"
+FORCE=${LIBREPODS_FORCE:-0}
+if [ "${1:-}" = "--force" ] || [ "${1:-}" = "-f" ]; then
+    FORCE=1
+fi
+
+REPO=${LIBREPODS_REPO:-Lymeeee/librepods_next}
+TAG=${LIBREPODS_TAG:-}
+if [ -n "$TAG" ]; then
+    API_URL="https://api.github.com/repos/${REPO}/releases/tags/${TAG}"
+else
+    API_URL="https://api.github.com/repos/${REPO}/releases/latest"
+fi
 
 dnf_cmd() {
     if [ -f /etc/yum.repos.d/tailscale.repo ]; then
@@ -18,57 +28,139 @@ dnf_cmd() {
     fi
 }
 
-echo "querying ${API_URL}"
-META=$(curl -fsSL "$API_URL")
-RPM_URL=$(printf '%s' "$META" | python3 -c '
+echo "正在查询最新版本：${API_URL}"
+META=$(curl -fsSL \
+    -H "Accept: application/vnd.github+json" \
+    -H "User-Agent: gts9wifi-librepods" \
+    "$API_URL")
+
+PARSED=$(printf '%s' "$META" | python3 -c '
 import json, sys
+
 data = json.load(sys.stdin)
-for a in data.get("assets", []):
-    name = a.get("name", "")
-    if name.startswith("librepods-") and name.endswith(".aarch64.rpm"):
-        print(a["browser_download_url"])
-        break
-')
-SUMS_URL=$(printf '%s' "$META" | python3 -c '
-import json, sys
-data = json.load(sys.stdin)
-for a in data.get("assets", []):
-    if a.get("name") == "SHA256SUMS":
-        print(a["browser_download_url"])
-        break
+assets = data.get("assets", [])
+
+def is_arm64_rpm(name):
+    low = name.lower()
+    if not low.endswith(".rpm"):
+        return False
+    if "debuginfo" in low or "debugsource" in low or low.endswith(".src.rpm"):
+        return False
+    return low.endswith((".aarch64.rpm", ".arm64.rpm")) or "aarch64" in low or "arm64" in low
+
+arm64_rpms = [a for a in assets if is_arm64_rpm(a.get("name", ""))]
+rpm_asset = next((a for a in arm64_rpms if a.get("name", "").lower().startswith("librepods-next-")), None)
+if rpm_asset is None:
+    rpm_asset = next((a for a in arm64_rpms if a.get("name", "").lower().startswith("librepods")), None)
+if rpm_asset is None and arm64_rpms:
+    rpm_asset = arm64_rpms[0]
+
+sums_asset = next(
+    (a for a in assets if a.get("name") in ("SHA256SUMS.txt", "SHA256SUMS")),
+    None,
+)
+
+tag = (data.get("tag_name") or "").replace("\n", " ")
+rpm_name = (rpm_asset.get("name") or "") if rpm_asset else ""
+rpm_url = (rpm_asset.get("browser_download_url") or "") if rpm_asset else ""
+digest = (rpm_asset.get("digest") or "") if rpm_asset else ""
+if digest.startswith("sha256:"):
+    digest = digest[len("sha256:"):]
+else:
+    digest = ""
+sums_url = (sums_asset.get("browser_download_url") or "") if sums_asset else ""
+
+for val in (tag, rpm_name, rpm_url, sums_url, digest):
+    print(val)
 ')
 
-if [ -z "$RPM_URL" ]; then
-    echo "no librepods aarch64 RPM found in release ${TAG}" >&2
+{
+    IFS= read -r RELEASE_TAG || true
+    IFS= read -r RPM_NAME || true
+    IFS= read -r RPM_URL || true
+    IFS= read -r SUMS_URL || true
+    IFS= read -r RPM_DIGEST || true
+} <<EOF
+$PARSED
+EOF
+
+if [ -z "$RPM_URL" ] || [ -z "$RPM_NAME" ]; then
+    echo "未在 ${REPO} Release (${RELEASE_TAG:-latest}) 中找到 arm64/aarch64 RPM。" >&2
     exit 1
 fi
 
-RPM_NAME=$(basename "$RPM_URL")
-OUT_DIR=${LIBREPODS_DIR:-$HOME/Downloads}
-mkdir -p "$OUT_DIR"
-OUT="${OUT_DIR}/${RPM_NAME}"
+INSTALLED_RPM=$(rpm -q --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm' librepods-next 2>/dev/null || true)
+INSTALLED_EVR=$(rpm -q --qf '%{VERSION}-%{RELEASE}' librepods-next 2>/dev/null || true)
 
-echo "downloading ${RPM_URL}"
-curl -fL --retry 3 -C - -o "${OUT}.part" "$RPM_URL"
-mv "${OUT}.part" "$OUT"
+TMP_DIR=""
+cleanup() {
+    if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
+        rm -rf "$TMP_DIR"
+    fi
+}
+trap cleanup EXIT INT TERM
 
-if [ -n "$SUMS_URL" ]; then
-    echo "verifying SHA256"
-    EXPECTED=$(curl -fsSL "$SUMS_URL" | awk -v f="$RPM_NAME" '$2 == f {print $1; exit}')
+UPDATED=0
+if [ "$FORCE" != "1" ] && [ -n "$INSTALLED_RPM" ] && [ "$INSTALLED_RPM" = "$RPM_NAME" ]; then
+    echo "LibrePods NEXT 已是最新版本：${INSTALLED_EVR}（${RELEASE_TAG}）。"
+else
+    if [ -n "$INSTALLED_EVR" ]; then
+        echo "发现新版本（当前：${INSTALLED_EVR} -> 最新：${RELEASE_TAG} / ${RPM_NAME}）"
+    else
+        echo "即将安装 LibrePods NEXT ${RELEASE_TAG}（${RPM_NAME}）"
+    fi
+
+    if [ -n "${LIBREPODS_DIR:-}" ]; then
+        OUT_DIR=$LIBREPODS_DIR
+        mkdir -p "$OUT_DIR"
+    else
+        TMP_DIR=$(mktemp -d /tmp/gts9wifi-librepods.XXXXXX)
+        OUT_DIR=$TMP_DIR
+    fi
+    OUT="${OUT_DIR}/${RPM_NAME}"
+
+    echo "正在下载 ${RPM_URL}"
+    curl -fL --retry 3 -o "${OUT}.part" "$RPM_URL"
+    mv "${OUT}.part" "$OUT"
+
+    EXPECTED=""
+    if [ -n "$SUMS_URL" ]; then
+        EXPECTED=$(curl -fsSL "$SUMS_URL" | awk -v f="$RPM_NAME" '{
+            name = $2
+            sub(/^\*/, "", name)
+            if (name == f) { print $1; exit }
+        }' || true)
+    fi
+    if [ -z "$EXPECTED" ] && [ -n "$RPM_DIGEST" ]; then
+        EXPECTED=$RPM_DIGEST
+    fi
+
     if [ -n "$EXPECTED" ]; then
+        echo "正在校验 SHA256..."
         ACTUAL=$(sha256sum "$OUT" | awk '{print $1}')
         if [ "$ACTUAL" != "$EXPECTED" ]; then
-            echo "checksum mismatch: expected ${EXPECTED}, got ${ACTUAL}" >&2
+            echo "SHA256 校验失败：期望 ${EXPECTED}，实际 ${ACTUAL}" >&2
             exit 1
         fi
+        echo "SHA256 校验通过。"
     fi
+
+    PKG_NEVRA=$(rpm -qp --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm' "$OUT" 2>/dev/null || true)
+    echo "正在安装 ${RPM_NAME}..."
+    if [ -n "$INSTALLED_RPM" ] && [ "$INSTALLED_RPM" = "$PKG_NEVRA" ]; then
+        dnf_cmd reinstall -y "$OUT"
+    else
+        dnf_cmd install -y "$OUT"
+    fi
+    UPDATED=1
 fi
 
-echo "installing ${OUT}"
-dnf_cmd install -y "$OUT"
-
-echo "configuring BlueZ DeviceID for AirPods (004C:0000:0000)"
-pkexec python3 - <<'PYEOF'
+if [ -r /etc/bluetooth/main.conf ] && \
+   grep -Eq '^[[:space:]]*DeviceID[[:space:]]*=[[:space:]]*bluetooth:004C:' /etc/bluetooth/main.conf; then
+    echo "BlueZ Apple DeviceID 已配置。"
+else
+    echo "正在配置 BlueZ Apple DeviceID (004C:0000:0000)..."
+    pkexec python3 - <<'PYEOF'
 import os, re, shutil, subprocess
 
 conf = '/etc/bluetooth/main.conf'
@@ -92,7 +184,29 @@ else:
     with open(conf, 'w', encoding='utf-8') as f:
         f.write(text)
     subprocess.run(['systemctl', 'restart', 'bluetooth.service'], check=False)
-    print('Updated /etc/bluetooth/main.conf and restarted bluetooth.service.')
+    print('已更新 /etc/bluetooth/main.conf 并重启 bluetooth.service。')
 PYEOF
+fi
 
-echo "LibrePods installed successfully."
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+    if [ "$UPDATED" -eq 1 ]; then
+        systemctl --user enable librepods-next.service >/dev/null 2>&1 || true
+        systemctl --user restart librepods-next.service >/dev/null 2>&1 || true
+    else
+        systemctl --user enable --now librepods-next.service >/dev/null 2>&1 || true
+    fi
+fi
+
+if command -v gnome-extensions >/dev/null 2>&1; then
+    gnome-extensions enable librepods-next@lyme.cn >/dev/null 2>&1 || true
+fi
+
+NEW_EVR=$(rpm -q --qf '%{VERSION}-%{RELEASE}' librepods-next 2>/dev/null || true)
+echo
+if [ "$UPDATED" -eq 1 ]; then
+    echo "LibrePods NEXT ${NEW_EVR:-${RELEASE_TAG}} 安装/更新完成！"
+    echo "后台服务已启动；若 GNOME 顶栏电量圆环插件尚未加载，请注销并重新登录桌面。"
+else
+    echo "LibrePods NEXT ${NEW_EVR:-${RELEASE_TAG}} 已就绪。"
+fi

@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.19
+Version:        0.18.20
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -451,6 +451,12 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Sun Dec 27 2026 Lymeeee <mr_xunyu@163.com> - 0.18.20-1
+- gts9wifi-librepods & gts9wifi-settings: redirect LibrePods installer/updater
+  to Lymeeee/librepods_next latest GitHub Release (aarch64 RPM), supporting
+  automatic install/upgrade, SHA256 verification (SHA256SUMS.txt or API digest),
+  BlueZ DeviceID check, and user daemon/GNOME extension activation.
+
 * Sun Dec 27 2026 Lymeeee <mr_xunyu@163.com> - 0.18.19-1
 - gts9wifi-settings: sync front/rear camera AWB default presets with
   libcamera gts9wifi17 (front 1.08/0.88/2.2, rear 1.18/0.80/2.2).
