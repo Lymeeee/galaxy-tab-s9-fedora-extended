@@ -67,21 +67,23 @@ jobs:
           mv "r/$rootfs_file" "out/$rootfs_file"
           (cd out && sha256sum "$zip_file" "$rootfs_file" > SHA256SUMS && cat SHA256SUMS)
 
-          notes="Samsung Galaxy Tab S9 Wi-Fi (SM-X710) 开箱即用完整安装包（Fedora 45 GNOME + 主线 Linux 7.4.0）。
+          cat > notes.md <<EOF
+          Samsung Galaxy Tab S9 Wi-Fi (SM-X710) 开箱即用完整安装包（Fedora 45 GNOME + 主线 Linux 7.4.0）。
 
-包含文件（仅保留新用户刷机所需文件）：
-- \`${rootfs_file}\` — 完整 Fedora 45 GNOME 根文件系统（已内置最新桌面、全套设备用户态、固件、HDR mutter、相机 ISP、光学指纹运行库与匹配内核模块）
-- \`${zip_file}\` — 配对的 TWRP 引导刷机包（含 \`boot\` / \`init_boot\` / \`vendor_boot\` / \`dtbo\` 与校验脚本）
-- \`SHA256SUMS\` — 以上两个文件的 SHA-256 校验和
+          包含文件（仅保留新用户刷机所需文件）：
+          - \`${rootfs_file}\` — 完整 Fedora 45 GNOME 根文件系统（已内置最新桌面、全套设备用户态、固件、HDR mutter、相机 ISP、光学指纹运行库与匹配内核模块）
+          - \`${zip_file}\` — 配对的 TWRP 引导刷机包（含 \`boot\` / \`init_boot\` / \`vendor_boot\` / \`dtbo\` 与校验脚本）
+          - \`SHA256SUMS\` — 以上两个文件的 SHA-256 校验和
 
-安装步骤详见仓库内 [INSTALL.md](https://github.com/${GITHUB_REPOSITORY}/blob/main/INSTALL.md)：
-1. TWRP 下在电脑端执行 \`./rootfs/mk-internal-storage.sh ${rootfs_file}\` 写入内置存储；
-2. TWRP 中刷入 \`${zip_file}\` 后重启进入系统；
-3. 进入桌面联网后日常更新只需运行 \`sudo dnf upgrade --refresh\`。"
+          安装步骤详见仓库内 [INSTALL.md](https://github.com/${GITHUB_REPOSITORY}/blob/main/INSTALL.md)：
+          1. TWRP 下在电脑端执行 \`./rootfs/mk-internal-storage.sh ${rootfs_file}\` 写入内置存储；
+          2. TWRP 中刷入 \`${zip_file}\` 后重启进入系统；
+          3. 进入桌面联网后日常更新只需运行 \`sudo dnf upgrade --refresh\`。
+          EOF
 
           gh release -R "$GITHUB_REPOSITORY" view "$REL" >/dev/null 2>&1 || \
             gh release -R "$GITHUB_REPOSITORY" create "$REL" \
               --title "Fedora 45 GNOME (Linux 7.4.0) — ${REL}" \
               --latest \
-              --notes "$notes"
+              --notes-file notes.md
           gh release -R "$GITHUB_REPOSITORY" upload "$REL" --clobber out/*
