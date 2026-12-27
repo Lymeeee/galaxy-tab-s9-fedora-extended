@@ -1,0 +1,566 @@
+diff --git a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
+index fffec51..17b7b7f 100644
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -27,14 +27,18 @@ namespace ipa::soft::algorithms {
+  * (~195/255 sRGB), which blew out highlights once LSC and AWB were applied.
+  */
+ static constexpr float kDefaultTargetSrgb = 0.49f;
+-static constexpr float kSrgbDeadband = 0.025f;
+-static constexpr float kSrgbConvergedTol = 0.07f;
++static constexpr float kSrgbLockIn = 0.025f;
++static constexpr float kSrgbLockOut = 0.055f;
++static constexpr float kSrgbFastUnlock = 0.12f;
++static constexpr float kSrgbConvergedTol = 0.06f;
+ 
+ /*
+- * Wait two frames between AGC updates to match the HI1337 2-frame shutter/gain
+- * pipeline latency without oscillating.
++ * Wait four frames between AGC updates: live HI1337 + CAMSS + SoftwareISP
++ * measurements show 3 frames for V4L2 exposure/gain to appear in frame
++ * metadata plus 1 frame for SwStatsCpu, so updating every 2 frames caused
++ * double-integration pumping.
+  */
+-static constexpr uint32_t kExposureUpdateInterval = 2;
++static constexpr uint32_t kExposureUpdateInterval = 4;
+ 
+ static inline double linearToSrgb(double x)
+ {
+@@ -78,6 +82,10 @@ int Agc::configure(IPAContext &context,
+ {
+ 	lastUpdateFrame_ = 0;
+ 	hasUpdated_ = false;
++	aeLocked_ = false;
++	aeUnlockCount_ = 0;
++	smoothedTargetSrgb_ = 0.0;
++	lastFlickerMult_ = 0;
+ 	context.activeState.agc.converged = false;
+ 
+ 	flickerPeriodLines_ = 0;
+@@ -106,23 +114,49 @@ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext,
+ 	}
+ 
+ 	double error = targetSrgb - meanSrgb;
+-	context.activeState.agc.converged = (std::abs(error) <= kSrgbConvergedTol);
++	double absErr = std::abs(error);
+ 
+-	if (std::abs(error) <= kSrgbDeadband) {
++	/*
++	 * Dual-threshold lock hysteresis: lock once within kSrgbLockIn, and stay
++	 * locked until the error exceeds kSrgbLockOut for two consecutive AE
++	 * cycles (or immediately on a large step > kSrgbFastUnlock).
++	 */
++	if (aeLocked_) {
++		if (absErr <= kSrgbLockOut) {
++			aeUnlockCount_ = 0;
++			context.activeState.agc.converged = true;
++			frameContext.sensor.exposure = exposure;
++			frameContext.sensor.gain = again;
++			return;
++		}
++		if (absErr < kSrgbFastUnlock && ++aeUnlockCount_ < 2) {
++			context.activeState.agc.converged = true;
++			frameContext.sensor.exposure = exposure;
++			frameContext.sensor.gain = again;
++			return;
++		}
++		aeLocked_ = false;
++		aeUnlockCount_ = 0;
++	} else if (absErr <= kSrgbLockIn) {
++		aeLocked_ = true;
++		aeUnlockCount_ = 0;
++		context.activeState.agc.converged = true;
+ 		frameContext.sensor.exposure = exposure;
+ 		frameContext.sensor.gain = again;
+ 		return;
+ 	}
+ 
++	context.activeState.agc.converged = (absErr <= kSrgbConvergedTol);
++
+ 	/*
+-	 * Ratio-based damped exposure step in linear light space: converges in
+-	 * ~5 updates from severe overexposure or darkness without overshooting.
++	 * Ratio-based damped exposure step in linear light space: smooth
++	 * monotonic convergence without overshooting.
+ 	 */
+ 	double targetLin = srgbToLinear(targetSrgb);
+ 	double measLin = std::max(srgbToLinear(meanSrgb), 0.004);
+ 	double rawRatio = targetLin / measLin;
+-	double damping = (std::abs(error) > 0.14) ? 0.65 : 0.50;
+-	double factor = std::clamp(std::pow(rawRatio, damping), 0.58, 1.42);
++	double damping = (absErr > 0.14) ? 0.55 : 0.42;
++	double factor = std::clamp(std::pow(rawRatio, damping), 0.65, 1.35);
+ 
+ 	const int32_t expMin = context.configuration.agc.exposureMin;
+ 	const int32_t expMax = context.configuration.agc.exposureMax;
+@@ -139,16 +173,24 @@ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext,
+ 	if (flickerPeriodLines_ > 0 &&
+ 	    desiredTotal >= static_cast<double>(flickerPeriodLines_) * again10) {
+ 		/*
+-		 * Mains anti-banding: lock shutter to an integer multiple of
+-		 * 10 ms (50Hz) / 8.33 ms (60Hz) and absorb the remainder smoothly
+-		 * in analogue gain. Only exceed the highest flicker multiple if
+-		 * gain has already reached againMax (extreme low light).
++		 * Mains anti-banding with +-12% shutter-multiple hysteresis so
++		 * exposure does not chatter across 10/20/30 ms boundaries.
+ 		 */
+ 		int32_t maxMult = expMax / flickerPeriodLines_;
+ 		if (maxMult >= 1) {
+ 			int32_t mult = std::clamp(
+ 				static_cast<int32_t>(desiredTotal / (again10 * flickerPeriodLines_)),
+ 				1, maxMult);
++			if (lastFlickerMult_ >= 1 && lastFlickerMult_ <= maxMult) {
++				double keepExp = static_cast<double>(lastFlickerMult_ * flickerPeriodLines_);
++				double keepGain = desiredTotal / keepExp;
++				double upperGain = again10 * (static_cast<double>(lastFlickerMult_ + 1) /
++							      static_cast<double>(lastFlickerMult_)) * 1.12;
++				double lowerGain = again10 * 0.90;
++				if (keepGain >= lowerGain && keepGain <= std::min(upperGain, againMax))
++					mult = lastFlickerMult_;
++			}
++			lastFlickerMult_ = mult;
+ 			int32_t qExp = mult * flickerPeriodLines_;
+ 			double qGain = desiredTotal / static_cast<double>(qExp);
+ 			if (qGain > againMax && qExp < expMax) {
+@@ -161,11 +203,13 @@ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext,
+ 				again = std::clamp(qGain, againMin, againMax);
+ 			}
+ 		} else {
++			lastFlickerMult_ = 0;
+ 			exposure = std::clamp(static_cast<int32_t>(std::lround(desiredTotal / again10)),
+ 					      expMin, expMax);
+ 			again = std::clamp(desiredTotal / exposure, againMin, againMax);
+ 		}
+ 	} else if (desiredTotal <= static_cast<double>(expMax) * again10) {
++		lastFlickerMult_ = 0;
+ 		/* Bright scene: keep gain at 1.0x and adjust shutter cleanly. */
+ 		again = again10;
+ 		int32_t nextExp = static_cast<int32_t>(std::lround(desiredTotal / again));
+@@ -173,6 +217,7 @@ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext,
+ 			nextExp += (factor > 1.0) ? 1 : -1;
+ 		exposure = std::clamp(nextExp, expMin, expMax);
+ 	} else {
++		lastFlickerMult_ = 0;
+ 		/* Dim scene: keep shutter at expMax and adjust analogue gain. */
+ 		exposure = expMax;
+ 		double nextGain = desiredTotal / exposure;
+@@ -293,7 +338,13 @@ void Agc::process(IPAContext &context,
+ 	}
+ 	targetSrgb = std::max(targetSrgb, 0.34);
+ 
+-	updateExposure(context, frameContext, meanSrgb, targetSrgb);
++	/* Smooth highlight-guard target shifts so bright edges do not ping-pong AE. */
++	if (smoothedTargetSrgb_ <= 0.0)
++		smoothedTargetSrgb_ = targetSrgb;
++	else
++		smoothedTargetSrgb_ += 0.30 * (targetSrgb - smoothedTargetSrgb_);
++
++	updateExposure(context, frameContext, meanSrgb, smoothedTargetSrgb_);
+ 	lastUpdateFrame_ = frame;
+ 	hasUpdated_ = true;
+ }
+diff --git a/src/ipa/simple/algorithms/agc.h b/src/ipa/simple/algorithms/agc.h
+index 69042cc..2af84c1 100644
+--- a/src/ipa/simple/algorithms/agc.h
++++ b/src/ipa/simple/algorithms/agc.h
+@@ -32,6 +32,10 @@ private:
+ 
+ 	uint32_t lastUpdateFrame_ = 0;
+ 	bool hasUpdated_ = false;
++	bool aeLocked_ = false;
++	unsigned int aeUnlockCount_ = 0;
++	double smoothedTargetSrgb_ = 0.0;
++	int32_t lastFlickerMult_ = 0;
+ 	float targetSrgb_ = 0.43f;
+ 	float highlightGuardRatio_ = 0.04f;
+ 	unsigned int antiBandingHz_ = 50;
+diff --git a/src/ipa/simple/soft_simple.cpp b/src/ipa/simple/soft_simple.cpp
+index 52f9dd8..a84ae9a 100644
+--- a/src/ipa/simple/soft_simple.cpp
++++ b/src/ipa/simple/soft_simple.cpp
+@@ -105,19 +105,26 @@ private:
+ 	unsigned int afSettleStats_ = 0;
+ 	unsigned int afLockedStats_ = 0;
+ 	unsigned int afDropStats_ = 0;
+-	unsigned int afRiseStats_ = 0;
++	unsigned int afSceneDiffFrames_ = 0;
+ 	unsigned int afSceneStableFrames_ = 0;
++	unsigned int afLockCooldown_ = 0;
+ 	bool afSceneChanged_ = false;
+ 	unsigned int afCoarseDeclines_ = 0;
+-	int32_t afPosition_ = 512;
+-	int32_t afBestPosition_ = 512;
++	int32_t afPosition_ = 300;
++	int32_t afCmdPosition_ = 300;
++	int32_t afTargetPosition_ = 300;
++	int32_t afBestPosition_ = 300;
+ 	uint64_t afBestScore_ = 0;
+ 	uint64_t afLockedScore_ = 0;
++	double afScoreEma_ = 0.0;
+ 	double afLockedLuma_ = 0.0;
+ 	double afLockedRG_ = 0.0;
+ 	double afLockedBG_ = 0.0;
++	double afSceneLumaEma_ = 0.0;
++	double afSceneRGEma_ = 1.0;
++	double afSceneBGEma_ = 1.0;
+ 	double afPrevSceneLuma_ = 0.0;
+-	int32_t afProbePosition_ = 512;
++	int32_t afProbePosition_ = 300;
+ 	uint64_t afProbeScore_ = 0;
+ 	uint64_t afMinScore_ = 0;
+ 	unsigned int afFailedScans_ = 0;
+@@ -126,7 +133,7 @@ private:
+ 	bool afHasPrior_ = false;
+ 	double afLastTotalExp_ = 0.0;
+ 	std::optional<int32_t> afManualPending_;
+-	int32_t afHillStart_ = 384;
++	int32_t afHillStart_ = 300;
+ 	int32_t afHillDir_ = 1;
+ 	bool afHillReversed_ = false;
+ 	unsigned int afHillSteps_ = 0;
+@@ -135,14 +142,19 @@ private:
+ 	std::array<uint64_t, 5> afFineScores_{};
+ 
+ 	/*
+-	 * Responsive 2D contrast CAF for DW9808 VCM:
+-	 * - 2-frame mechanical+pipeline settle (~66 ms)
+-	 * - Full-range 8-point coarse sweep (64..960) with early peak exit
+-	 * - 5-point fine sweep (+-64, +-32, 0) + 3-point parabolic peak fit
+-	 * - Scene-change detection + fast drop/rise triggers + 6 s gentle probe
++	 * Quiet, stable 2D contrast CAF for DW9808 VCM:
++	 * - Safe non-slam mechanical range [180..820] around Samsung park 300
++	 * - Per-frame slew-rate ramp (<= 80 steps/frame) eliminates VCM clicks
++	 * - 3-frame settle matches real pipeline+VCM latency (~100 ms)
++	 * - EMA-smoothed FoM & scene-change triggers + 1.5 s post-lock cooldown
+ 	 */
+-	static constexpr unsigned int kAfSettleFrames = 2;
+-	static constexpr unsigned int kAfProbeInterval = 180;
++	static constexpr int32_t kAfMinPos = 180;
++	static constexpr int32_t kAfMaxPos = 820;
++	static constexpr int32_t kAfRestPos = 300;
++	static constexpr int32_t kAfMaxSlewPerFrame = 80;
++	static constexpr unsigned int kAfSettleFrames = 3;
++	static constexpr unsigned int kAfLockCooldownFrames = 45;
++	static constexpr unsigned int kAfProbeInterval = 900;
+ 	static constexpr int32_t kAfHillStep = 48;
+ 	static constexpr int32_t kAfFineStep = 32;
+ 	static constexpr unsigned int kAfMaxHillSteps = 10;
+@@ -336,11 +348,19 @@ int IPASoftSimple::configure(const IPAConfigInfo &configInfo)
+ 	}
+ 
+ 	if (hasFocus_) {
+-		afWarmupFrames_ = 8;
++		afWarmupFrames_ = 10;
+ 		afDeferredStart_ = true;
+-		afHasPrior_ = false;
++		afHasPrior_ = true;
++		afPosition_ = kAfRestPos;
++		afCmdPosition_ = kAfRestPos;
++		afTargetPosition_ = kAfRestPos;
++		afBestPosition_ = kAfRestPos;
+ 		afSceneChanged_ = false;
++		afSceneDiffFrames_ = 0;
+ 		afSceneStableFrames_ = 0;
++		afLockCooldown_ = 0;
++		afScoreEma_ = 0.0;
++		afSceneLumaEma_ = 0.0;
+ 		afLastTotalExp_ = 0.0;
+ 		afManualPending_.reset();
+ 		afPhase_ = AfPhase::Idle;
+@@ -458,8 +478,9 @@ void IPASoftSimple::processStats(const uint32_t frame,
+ 
+ 		double totalExp = static_cast<double>(frameContext.sensor.exposure) *
+ 				  std::max(frameContext.sensor.gain, 1.0);
+-		bool expStable = (afLastTotalExp_ > 0.0) &&
+-				 (std::abs(totalExp - afLastTotalExp_) <= afLastTotalExp_ * 0.14);
++		bool expStable = context_.activeState.agc.converged &&
++				 (afLastTotalExp_ > 0.0) &&
++				 (std::abs(totalExp - afLastTotalExp_) <= afLastTotalExp_ * 0.04);
+ 		afLastTotalExp_ = totalExp;
+ 
+ 		/* Track center-ROI luminance & chromaticity for scene-change CAF trigger. */
+@@ -475,13 +496,17 @@ void IPASoftSimple::processStats(const uint32_t frame,
+ 		}
+ 
+ 		if (afManualPending_) {
+-			focusPosition = *afManualPending_;
++			afTargetPosition_ = *afManualPending_;
+ 			afManualPending_.reset();
++		} else if (afCmdPosition_ != afTargetPosition_) {
++			/* Soft-ramp in progress: hold AF state machine until lens arrives. */
++			afSettleStats_ = kAfSettleFrames;
+ 		} else if (stats_->valid) {
+ 			if (afDeferredStart_) {
+ 				if (context_.activeState.agc.converged || afWarmupFrames_ == 0) {
+ 					afDeferredStart_ = false;
+-					startFocusScan(false, true);
++					/* Start quietly with local hill-climb from Samsung rest pos 300. */
++					startFocusScan(false, false);
+ 				} else {
+ 					afWarmupFrames_--;
+ 				}
+@@ -492,39 +517,71 @@ void IPASoftSimple::processStats(const uint32_t frame,
+ 					afLockedLuma_ = sceneLuma;
+ 					afLockedRG_ = sceneRG;
+ 					afLockedBG_ = sceneBG;
++					afSceneLumaEma_ = sceneLuma;
++					afSceneRGEma_ = sceneRG;
++					afSceneBGEma_ = sceneBG;
+ 					afPrevSceneLuma_ = sceneLuma;
+-				} else if (expStable) {
+-					double lumaDiff = std::abs(sceneLuma - afLockedLuma_) /
++					afSceneDiffFrames_ = 0;
++				} else if (expStable && afLockCooldown_ == 0) {
++					afSceneLumaEma_ += 0.25 * (sceneLuma - afSceneLumaEma_);
++					afSceneRGEma_ += 0.25 * (sceneRG - afSceneRGEma_);
++					afSceneBGEma_ += 0.25 * (sceneBG - afSceneBGEma_);
++
++					double lumaDiff = std::abs(afSceneLumaEma_ - afLockedLuma_) /
+ 							  std::max(afLockedLuma_, 12.0);
+-					double rgDiff = std::abs(sceneRG - afLockedRG_);
+-					double bgDiff = std::abs(sceneBG - afLockedBG_);
+-					if (lumaDiff > 0.16 || rgDiff > 0.14 || bgDiff > 0.14)
+-						afSceneChanged_ = true;
++					double rgDiff = std::abs(afSceneRGEma_ - afLockedRG_);
++					double bgDiff = std::abs(afSceneBGEma_ - afLockedBG_);
++					if (lumaDiff > 0.24 || rgDiff > 0.20 || bgDiff > 0.20) {
++						if (++afSceneDiffFrames_ >= 6)
++							afSceneChanged_ = true;
++					} else {
++						afSceneDiffFrames_ = 0;
++					}
+ 
+ 					double frameDelta = std::abs(sceneLuma - afPrevSceneLuma_) /
+ 							    std::max(afPrevSceneLuma_, 12.0);
+ 					afPrevSceneLuma_ = sceneLuma;
+ 					if (afSceneChanged_) {
+-						if (frameDelta < 0.05)
++						if (frameDelta < 0.025)
+ 							afSceneStableFrames_++;
+ 						else
+ 							afSceneStableFrames_ = 0;
+-						if (afSceneStableFrames_ >= 3) {
++						if (afSceneStableFrames_ >= 8) {
+ 							afSceneChanged_ = false;
++							afSceneDiffFrames_ = 0;
+ 							afSceneStableFrames_ = 0;
+-							startFocusScan(false, true);
++							startFocusScan(false, false);
+ 						}
+ 					}
+ 				} else {
+-					/* AE is actively ramping; keep scene baseline synced without triggering. */
++					/* AE ramping or cooldown active: track baseline quietly. */
+ 					afLockedLuma_ = sceneLuma;
++					afLockedRG_ = sceneRG;
++					afLockedBG_ = sceneBG;
++					afSceneLumaEma_ = sceneLuma;
++					afSceneRGEma_ = sceneRG;
++					afSceneBGEma_ = sceneBG;
+ 					afPrevSceneLuma_ = sceneLuma;
++					afSceneDiffFrames_ = 0;
++					afSceneChanged_ = false;
++					afSceneStableFrames_ = 0;
+ 					afDropStats_ = 0;
+-					afRiseStats_ = 0;
+ 				}
+ 			}
+-			if (afPhase_ != AfPhase::Locked || expStable)
+-				focusPosition = processFocusStats(score);
++			if (afPhase_ != AfPhase::Locked || expStable) {
++				if (std::optional<int32_t> nextTarget = processFocusStats(score))
++					afTargetPosition_ = *nextTarget;
++			}
++		}
++
++		/* Slew-rate limit VCM commands to <= kAfMaxSlewPerFrame to prevent clicks. */
++		if (afCmdPosition_ != afTargetPosition_) {
++			int32_t delta = afTargetPosition_ - afCmdPosition_;
++			int32_t step = std::clamp(delta, -kAfMaxSlewPerFrame, kAfMaxSlewPerFrame);
++			afCmdPosition_ += step;
++			focusPosition = afCmdPosition_;
++			if (afCmdPosition_ != afTargetPosition_)
++				afSettleStats_ = kAfSettleFrames;
+ 		}
+ 
+ 		metadata.set(controls::FocusFoM,
+@@ -532,7 +589,7 @@ void IPASoftSimple::processStats(const uint32_t frame,
+ 				     score, std::numeric_limits<int32_t>::max())));
+ 		metadata.set(controls::AfState, afState_);
+ 		metadata.set(controls::LensPosition,
+-			     static_cast<float>(afPosition_) / 102.3f);
++			     static_cast<float>(afCmdPosition_) / 102.3f);
+ 	}
+ 	metadataReady.emit(frame, metadata);
+ 	if (focusPosition)
+@@ -561,7 +618,7 @@ void IPASoftSimple::startFocusScan(bool retry, bool fullSweep)
+ 	afState_ = controls::AfStateScanning;
+ 	afLockedStats_ = 0;
+ 	afDropStats_ = 0;
+-	afRiseStats_ = 0;
++	afSceneDiffFrames_ = 0;
+ 	afSceneChanged_ = false;
+ 	afSceneStableFrames_ = 0;
+ 	afCoarseDeclines_ = 0;
+@@ -570,8 +627,8 @@ void IPASoftSimple::startFocusScan(bool retry, bool fullSweep)
+ 
+ 	if (!fullSweep && afHasPrior_) {
+ 		afPhase_ = AfPhase::Hill;
+-		afHillStart_ = std::clamp(afPosition_, 0, 1023);
+-		afHillDir_ = (afHillStart_ + kAfHillStep <= 1023) ? 1 : -1;
++		afHillStart_ = std::clamp(afPosition_, kAfMinPos, kAfMaxPos);
++		afHillDir_ = (afHillStart_ + kAfHillStep <= kAfMaxPos) ? 1 : -1;
+ 		afHillReversed_ = false;
+ 		afHillSteps_ = 0;
+ 		afHillStartScore_ = 0;
+@@ -584,13 +641,13 @@ void IPASoftSimple::startFocusScan(bool retry, bool fullSweep)
+ 		return;
+ 	}
+ 
+-	/* Full infinity-to-macro coarse sweep across the DW9808 range (0..1023). */
++	/* Safe non-slam coarse sweep inside [200..780] to avoid VCM mechanical stops. */
+ 	afPhase_ = AfPhase::Coarse;
+-	afPositions_ = { 64, 192, 320, 448, 576, 704, 832, 960 };
+-	afPositionCount_ = 8;
++	afPositions_ = { 200, 310, 420, 540, 660, 780, 0, 0 };
++	afPositionCount_ = 6;
+ 	afPositionIndex_ = 0;
+ 	afSettleStats_ = kAfSettleFrames;
+-	afBestPosition_ = 384;
++	afBestPosition_ = kAfRestPos;
+ }
+ 
+ std::optional<int32_t> IPASoftSimple::processFocusStats(uint64_t score)
+@@ -608,30 +665,37 @@ std::optional<int32_t> IPASoftSimple::processFocusStats(uint64_t score)
+ 		}
+ 		afLockedStats_++;
+ 
+-		/* Detect either sustained defocus (-18%) or a new high-contrast subject (+35%). */
+-		if (afLockedScore_ && score * 100 < afLockedScore_ * 82)
+-			afDropStats_++;
++		if (afScoreEma_ <= 0.0)
++			afScoreEma_ = static_cast<double>(score);
+ 		else
++			afScoreEma_ += 0.25 * (static_cast<double>(score) - afScoreEma_);
++
++		if (afLockCooldown_ > 0) {
++			afLockCooldown_--;
++			if (afLockCooldown_ == 0 && afScoreEma_ > 0.0)
++				afLockedScore_ = static_cast<uint64_t>(afScoreEma_);
+ 			afDropStats_ = 0;
++			return std::nullopt;
++		}
+ 
+-		if (afLockedScore_ && score * 100 > afLockedScore_ * 135)
+-			afRiseStats_++;
++		/* Only a sustained EMA contrast drop (-28% for 0.4 s) indicates defocus. */
++		if (afLockedScore_ && afScoreEma_ < static_cast<double>(afLockedScore_) * 0.72)
++			afDropStats_++;
+ 		else
+-			afRiseStats_ = 0;
++			afDropStats_ = 0;
+ 
+-		unsigned int retryWait = (afFailedScans_ < 3) ? 60 : 180;
+-		if (afState_ == controls::AfStateFailed && afLockedStats_ >= retryWait)
++		unsigned int retryWait = (afFailedScans_ <= 1) ? 90 : 240;
++		if (afState_ == controls::AfStateFailed && afFailedScans_ < 2 &&
++		    afLockedStats_ >= retryWait)
+ 			startFocusScan(true, true);
+-		else if (afDropStats_ >= 5)
+-			startFocusScan(false, false);
+-		else if (afRiseStats_ >= 5)
++		else if (afDropStats_ >= 12)
+ 			startFocusScan(false, false);
+ 		else if (afLockedStats_ >= kAfProbeInterval) {
+ 			afPhase_ = AfPhase::Probe;
+ 			afProbePosition_ = afPosition_;
+ 			afPositions_[0] = afPosition_;
+-			afPositions_[1] = std::max(afPosition_ - 28, 0);
+-			afPositions_[2] = std::min(afPosition_ + 28, 1023);
++			afPositions_[1] = std::max(afPosition_ - 24, kAfMinPos);
++			afPositions_[2] = std::min(afPosition_ + 24, kAfMaxPos);
+ 			afPositionCount_ = 3;
+ 			afPositionIndex_ = 0;
+ 			afBestScore_ = 0;
+@@ -662,18 +726,18 @@ std::optional<int32_t> IPASoftSimple::processFocusStats(uint64_t score)
+ 		if (afHillSteps_ == 0) {
+ 			afHillStartScore_ = score;
+ 			afHillPrevScore_ = score;
+-			nextPos = std::clamp(afHillStart_ + afHillDir_ * kAfHillStep, 0, 1023);
++			nextPos = std::clamp(afHillStart_ + afHillDir_ * kAfHillStep, kAfMinPos, kAfMaxPos);
+ 		} else if (score > afHillPrevScore_ && afHillSteps_ < kAfMaxHillSteps) {
+ 			afHillPrevScore_ = score;
+ 			int32_t candidate = afPosition_ + afHillDir_ * kAfHillStep;
+-			if (candidate >= 0 && candidate <= 1023)
++			if (candidate >= kAfMinPos && candidate <= kAfMaxPos)
+ 				nextPos = candidate;
+ 		} else if (!afHillReversed_ && afHillSteps_ == 1) {
+ 			afHillReversed_ = true;
+ 			afHillDir_ = -afHillDir_;
+ 			afHillPrevScore_ = afHillStartScore_;
+ 			int32_t candidate = afHillStart_ + afHillDir_ * kAfHillStep;
+-			if (candidate >= 0 && candidate <= 1023)
++			if (candidate >= kAfMinPos && candidate <= kAfMaxPos)
+ 				nextPos = candidate;
+ 		}
+ 
+@@ -685,7 +749,7 @@ std::optional<int32_t> IPASoftSimple::processFocusStats(uint64_t score)
+ 			return afPosition_;
+ 		}
+ 
+-		/* If local hill-climbing saw a flat or weak curve, run a full sweep. */
++		/* If local hill-climbing saw a flat or weak curve, run a safe coarse sweep. */
+ 		if (afBestScore_ <= afMinScore_ + afMinScore_ / 8) {
+ 			startFocusScan(true, true);
+ 			return std::nullopt;
+@@ -697,7 +761,7 @@ std::optional<int32_t> IPASoftSimple::processFocusStats(uint64_t score)
+ 		afBestScore_ = 0;
+ 		for (unsigned int i = 0; i < 5; ++i) {
+ 			int32_t off = (static_cast<int32_t>(i) - 2) * kAfFineStep;
+-			afPositions_[i] = std::clamp(afBestPosition_ + off, 0, 1023);
++			afPositions_[i] = std::clamp(afBestPosition_ + off, kAfMinPos, kAfMaxPos);
+ 		}
+ 		afSettleStats_ = kAfSettleFrames;
+ 		afPosition_ = afPositions_[0];
+@@ -733,7 +797,7 @@ std::optional<int32_t> IPASoftSimple::processFocusStats(uint64_t score)
+ 	}
+ 
+ 	if (afPhase_ == AfPhase::Probe) {
+-		if (afBestScore_ > afProbeScore_ + afProbeScore_ / 8) {
++		if (afBestScore_ * 100 > afProbeScore_ * 120) {
+ 			startFocusScan(false, false);
+ 			return std::nullopt;
+ 		}
+@@ -748,7 +812,7 @@ std::optional<int32_t> IPASoftSimple::processFocusStats(uint64_t score)
+ 		afBestScore_ = 0;
+ 		for (unsigned int i = 0; i < 5; ++i) {
+ 			int32_t off = (static_cast<int32_t>(i) - 2) * kAfFineStep;
+-			afPositions_[i] = std::clamp(afBestPosition_ + off, 0, 1023);
++			afPositions_[i] = std::clamp(afBestPosition_ + off, kAfMinPos, kAfMaxPos);
+ 		}
+ 		afSettleStats_ = kAfSettleFrames;
+ 		afPosition_ = afPositions_[0];
+@@ -778,7 +842,8 @@ std::optional<int32_t> IPASoftSimple::processFocusStats(uint64_t score)
+ 				int64_t delta = (step * (y0 - y2)) / (2 * denom);
+ 				delta = std::clamp(delta, -step, step);
+ 				afBestPosition_ = std::clamp(
+-					afPositions_[peakIdx] + static_cast<int32_t>(delta), 0, 1023);
++					afPositions_[peakIdx] + static_cast<int32_t>(delta),
++					kAfMinPos, kAfMaxPos);
+ 			}
+ 		}
+ 	}
+@@ -797,10 +862,12 @@ std::optional<int32_t> IPASoftSimple::processFocusStats(uint64_t score)
+ 	if (focused)
+ 		afHasPrior_ = true;
+ 	afLockedScore_ = afBestScore_;
++	afScoreEma_ = 0.0;
+ 	afLockedLuma_ = 0.0;
++	afSceneDiffFrames_ = 0;
++	afLockCooldown_ = kAfLockCooldownFrames;
+ 	afLockedStats_ = 0;
+ 	afDropStats_ = 0;
+-	afRiseStats_ = 0;
+ 	afPosition_ = afBestPosition_;
+ 	afSettleStats_ = kAfSettleFrames;
+ 	return afPosition_;
