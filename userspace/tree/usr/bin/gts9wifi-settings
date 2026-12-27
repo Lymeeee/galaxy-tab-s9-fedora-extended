@@ -52,8 +52,8 @@ WIFI_REGDOM_PRESETS = [
     (None, '自定义二字码…'),
 ]
 CAMERA_AWB_SPECS = [
-    ('front', '前置相机白平衡', '/usr/share/libcamera/ipa/simple/hi1337-gts9u-front.yaml', (1.06, 0.86, 2.2)),
-    ('rear', '后置相机白平衡', '/usr/share/libcamera/ipa/simple/hi1337-gts9u-rear.yaml', (1.00, 1.00, 4.0)),
+    ('front', '前置相机白平衡', '/usr/share/libcamera/ipa/simple/hi1337-gts9u-front.yaml', (1.08, 0.88, 2.2)),
+    ('rear', '后置相机白平衡', '/usr/share/libcamera/ipa/simple/hi1337-gts9u-rear.yaml', (1.18, 0.80, 2.2)),
 ]
 SPEN_BUTTON_DEFAULT = 'KEY_PAGEDOWN'
 CHARGE_LIMIT_PRESETS = [

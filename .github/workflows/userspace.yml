@@ -2,12 +2,6 @@ name: Userspace RPM
 
 on:
   workflow_dispatch:
-    inputs:
-      release_tag:
-        description: "Release tag to publish the userspace RPM to"
-        required: false
-        default: "f45-testing"
-        type: string
   push:
     branches: [main]
     paths:
@@ -102,31 +96,6 @@ jobs:
           name: gts9wifi-userspace-rpms
           path: out-userspace/*.rpm
           retention-days: 7
-
-      - name: Publish and keep only the newest userspace RPM
-        env:
-          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
-          REL: ${{ inputs.release_tag || 'f45-testing' }}
-        run: |
-          set -euo pipefail
-          [ -n "$REL" ] || { echo "release tag is empty" >&2; exit 1; }
-          if [ "$REL" = latest ]; then
-            gh release view "$REL" >/dev/null 2>&1 || \
-              gh release create "$REL" --target "$GITHUB_SHA" --latest \
-                --title "GTS9 Latest" \
-                --notes "Rolling channel: newest userspace/dynpart RPMs and kernel bundle."
-          else
-            gh release view "$REL" >/dev/null 2>&1 || \
-              gh release create "$REL" --target "$GITHUB_SHA" --prerelease --latest=false \
-                --title "GTS9 Fedora 45 Testing ($REL)" \
-                --notes "Fedora 45 testing builds (isolated from latest)."
-          fi
-          gh release upload "$REL" --clobber out-userspace/*.rpm
-          new=$(basename "$(echo out-userspace/*.rpm)")
-          gh release view "$REL" --json assets --jq '.assets[].name' \
-            | grep -E '^gts9wifi-userspace-.*\.(aarch64|noarch)\.rpm$' \
-            | grep -vxF "$new" \
-            | while read -r old; do gh release delete-asset "$REL" "$old" --yes; done || true
 
   publish-repo:
     needs: build-userspace

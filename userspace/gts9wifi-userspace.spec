@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.18
+Version:        0.18.19
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -451,6 +451,10 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Sun Dec 27 2026 Lymeeee <mr_xunyu@163.com> - 0.18.19-1
+- gts9wifi-settings: sync front/rear camera AWB default presets with
+  libcamera gts9wifi17 (front 1.08/0.88/2.2, rear 1.18/0.80/2.2).
+
 * Sat Dec 26 2026 Lymeeee <mr_xunyu@163.com> - 0.18.18-1
 - gts9d: add event-driven Wi-Fi regulatory domain guard (persists ISO alpha-2
   code in /var/lib/gts9wifi/wifi-regdom, applies at boot/ieee80211 uevent and

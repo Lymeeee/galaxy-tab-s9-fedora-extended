@@ -575,9 +575,9 @@ index 7fb1734..ac210f0 100644
    - Awb:
        algorithm: grey
        awbEmaAlpha: 0.22
-+      rGainScale: 1.08
-+      bGainScale: 0.92
-+      maxBlueGain: 2.3
++      rGainScale: 1.18
++      bGainScale: 0.80
++      maxBlueGain: 2.2
 +      minRbProduct: 2.85
 +      minRedGain: 1.25
        # 4:3 radial LSC fit extracted from OEM com.samsung.tuned.hynix_hi1337.bin.
