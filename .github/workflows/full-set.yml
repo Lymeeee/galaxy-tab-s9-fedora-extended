@@ -4,15 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       kernel_release:
-        description: "Kernel release tag to take the RPM, boot bundle and TWRP zip from"
-        default: "kernel-7.2.0-gts9wifi-1"
+        description: "Kernel release tag to take the TWRP boot bundle zip from"
+        default: "kernel-7.4.0-20261225.121"
         type: string
       rootfs_release:
         description: "Rootfs release tag to take the tarball and manifest from"
-        default: "rootfs-f44-gnome-5"
+        default: "rootfs-f45-gnome-20261227"
         type: string
       release_tag:
-        description: "Combined release tag to publish, e.g. gts9wifi-fedora-7.2.0-20261109.42560601162 (required)"
+        description: "Combined release tag to publish, e.g. gts9wifi-fedora-45-20261227 (required)"
         default: ""
         type: string
 
@@ -22,8 +22,8 @@ permissions:
 jobs:
   full-set:
     # Pure re-packaging: pull the assets of one kernel release and one rootfs
-    # release, check that they really form a pair, and publish them together.
-    # No build, no artifacts — the runner never stores anything.
+    # release, check that they really form a pair, and publish ONLY the files
+    # a new user needs to install (TWRP boot zip, rootfs tarball, SHA256SUMS).
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
@@ -44,30 +44,44 @@ jobs:
         run: |
           set -euxo pipefail
 
-          mkdir -p k r
-          gh release -R "$GITHUB_REPOSITORY" download "$KREL" --dir k --clobber
-          gh release -R "$GITHUB_REPOSITORY" download "$RREL" --dir r --clobber
+          mkdir -p k r out
+          gh release -R "$GITHUB_REPOSITORY" download "$KREL" --dir k --clobber \
+            -p 'gts9wifi-fedora-*.zip' -p 'linux-gts9wifi-*.rpm'
+          gh release -R "$GITHUB_REPOSITORY" download "$RREL" --dir r --clobber \
+            -p 'gts9wifi-fedora-*-rootfs.tar.gz' -p 'rootfs-manifest.txt'
 
-          # The kernel's bundle checksums and the rootfs's tarball checksums
-          # are both named SHA256SUMS; the combined release keeps both, so
-          # rename the kernel side on the way in.
-          mv k/SHA256SUMS k/BUNDLE-SHA256SUMS
-
-          # A combined release must be a matched pair: the RPM shipped next to
-          # the tarball has to be the one the rootfs image was built with.
-          # build-rootfs.sh records the installed kernel RPM in the manifest.
+          # A combined release must be a matched pair: the kernel RPM in KREL
+          # has to match the exact kernel EVR baked into the rootfs manifest.
           rpm_name=$(basename "$(echo k/linux-gts9wifi-*.rpm)")
-          rpm_version=$(echo "$rpm_name" | sed -E 's/^linux-gts9wifi-([0-9][^-]*)-.*$/\1/')
-          grep -q "linux-gts9wifi-$rpm_version" r/rootfs-manifest.txt || {
-            echo "REFUSING: $rpm_name does not match the kernel in $RREL's manifest." >&2
+          rpm_evr="${rpm_name%.rpm}"
+          grep -qxF "$rpm_evr" r/rootfs-manifest.txt || {
+            echo "REFUSING: $rpm_evr not found in $RREL's manifest." >&2
+            grep 'linux-gts9wifi' r/rootfs-manifest.txt >&2 || true
             exit 1
           }
 
+          zip_file=$(basename "$(echo k/gts9wifi-fedora-*.zip)")
+          rootfs_file=$(basename "$(echo r/gts9wifi-fedora-*-rootfs.tar.gz)")
+
+          mv "k/$zip_file" "out/$zip_file"
+          mv "r/$rootfs_file" "out/$rootfs_file"
+          (cd out && sha256sum "$zip_file" "$rootfs_file" > SHA256SUMS && cat SHA256SUMS)
+
+          notes="Samsung Galaxy Tab S9 Wi-Fi (SM-X710) 开箱即用完整安装包（Fedora 45 GNOME + 主线 Linux 7.4.0）。
+
+包含文件（仅保留新用户刷机所需文件）：
+- \`${rootfs_file}\` — 完整 Fedora 45 GNOME 根文件系统（已内置最新桌面、全套设备用户态、固件、HDR mutter、相机 ISP、光学指纹运行库与匹配内核模块）
+- \`${zip_file}\` — 配对的 TWRP 引导刷机包（含 \`boot\` / \`init_boot\` / \`vendor_boot\` / \`dtbo\` 与校验脚本）
+- \`SHA256SUMS\` — 以上两个文件的 SHA-256 校验和
+
+安装步骤详见仓库内 [INSTALL.md](https://github.com/${GITHUB_REPOSITORY}/blob/main/INSTALL.md)：
+1. TWRP 下在电脑端执行 \`./rootfs/mk-internal-storage.sh ${rootfs_file}\` 写入内置存储；
+2. TWRP 中刷入 \`${zip_file}\` 后重启进入系统；
+3. 进入桌面联网后日常更新只需运行 \`sudo dnf upgrade --refresh\`。"
+
           gh release -R "$GITHUB_REPOSITORY" view "$REL" >/dev/null 2>&1 || \
-            gh release -R "$GITHUB_REPOSITORY" create "$REL" --title "$REL" --latest \
-              --notes "Everything needed to run Fedora on the Galaxy Tab S9 Wi-Fi in one release: the kernel RPM, the Android boot bundle, the TWRP flash zip, and the turnkey rootfs tarball — the verified pair from \`$KREL\` and \`$RREL\`.
-
-          Install: see INSTALL.md in the repository. Flash the TWRP zip for the boot chain, install the rootfs with mk-internal-storage.sh; kernel and rootfs modules match.
-
-          Checksums: SHA256SUMS covers the rootfs tarball, BUNDLE-SHA256SUMS covers the boot images."
-          gh release -R "$GITHUB_REPOSITORY" upload "$REL" --clobber k/* r/*
+            gh release -R "$GITHUB_REPOSITORY" create "$REL" \
+              --title "Fedora 45 GNOME (Linux 7.4.0) — ${REL}" \
+              --latest \
+              --notes "$notes"
+          gh release -R "$GITHUB_REPOSITORY" upload "$REL" --clobber out/*

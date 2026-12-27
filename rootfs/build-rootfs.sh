@@ -22,7 +22,7 @@
 set -euo pipefail
 
 fedora_release="${FEDORA_RELEASE:-45}"
-kver="${GTS9_KERNEL_VERSION:-7.2}"
+kver="${GTS9_KERNEL_VERSION:-7.4.0}"
 build_user="${GTS9_USER:-fedora}"
 # gnome = Fedora Workstation environment + gdm (the release image);
 # core = headless @core only (smaller bring-up/debug image).
@@ -51,6 +51,14 @@ missing_assets=()
 
 echo ">>> Fedora $fedora_release rootfs for gts9wifi, kernel $kver"
 mkdir -p "$rootfs" "$outdir"
+
+# Register the project's GitHub Pages DNF repo (priority=10) in the build
+# container so --use-host-config pulls our patched mutter, libcamera, libfprint
+# and gts9wifi-* RPMs directly into the rootfs.
+if [ -f "$repo_dir/rootfs/overlay/etc/yum.repos.d/gts9wifi.repo" ]; then
+    install -Dm644 "$repo_dir/rootfs/overlay/etc/yum.repos.d/gts9wifi.repo" \
+        /etc/yum.repos.d/gts9wifi.repo
+fi
 
 echo ">>> Installing rootfs packages"
 # --use-host-config: dnf5 loads repositories from the (empty) installroot
@@ -215,16 +223,31 @@ useradd --root "$rootfs" -r -g fastrpc -s /usr/sbin/nologin -d / fastrpc
 
 echo ">>> Applying device overlay"
 cp -a "$repo_dir/rootfs/overlay/." "$rootfs/"
+# Drop obsolete DTB reclaim unit from the overlay (superseded by kernel 0008).
+rm -f "$rootfs/usr/lib/systemd/system/gts9wifi-mem-reclaim.service" \
+      "$rootfs/usr/libexec/gts9wifi-mem-reclaim"
 
-# The overlay ships a gschema override that enables the port's own Shell
-# extension (galaxy-tab-extension) by default, which only takes effect once the
-# schema cache is rebuilt.  Recompiling is cheap and also repairs the cache if
-# anything else dropped a schema in.
+if [ "$desktop" = "gnome" ] && [ -f /etc/yum.repos.d/gts9wifi.repo ]; then
+    echo ">>> Installing gts9wifi device stack RPMs from gts9wifi.repo"
+    # Installed after the overlay so gts9wifi-userspace's latest units, UCM,
+    # extension, gts9d daemon and SELinux policy win over any older overlay copy.
+    dnf -y --installroot="$rootfs" --releasever="$fedora_release" \
+        --use-host-config --setopt=tsflags=nodocs install \
+        gts9wifi-userspace gts9wifi-dynpart gts9wifi-fingerprint \
+        libfprint qcom-va-driver
+fi
+
+# The overlay and gts9wifi-userspace ship gschema overrides that enable the
+# port's own Shell extension (galaxy-tab-extension) by default, which only
+# takes effect once the schema cache is rebuilt.
 if command -v glib-compile-schemas >/dev/null 2>&1; then
     echo ">>> Rebuilding the GSettings schema cache"
     glib-compile-schemas "$rootfs/usr/share/glib-2.0/schemas"
 else
     echo "    (glib-compile-schemas not found: the galaxy-tab-extension extension will not be enabled by default)" >&2
+fi
+if [ -x "$rootfs/usr/bin/dconf" ]; then
+    chroot "$rootfs" dconf update >/dev/null 2>&1 || true
 fi
 
 echo ">>> Injecting local assets"
@@ -288,6 +311,7 @@ if [ -n "$kernel_rpm" ]; then
     # Keeps the rootfs self-contained: modules signed by the same CI run as
     # the boot bundle, so Wi-Fi/BT load on first boot without any pairing
     # step (see the README rule about bundle/RPM pairing).
+    kver="$(rpm -qp --qf '%{VERSION}' "$kernel_rpm" 2>/dev/null || echo "$kver")"
     dnf -y --installroot="$rootfs" --use-host-config --setopt=tsflags=nodocs install "$kernel_rpm"
     depmod -b "$rootfs" -a "${kver}-gts9wifi" 2>/dev/null || true
 fi
@@ -373,7 +397,7 @@ done
 
 echo ">>> Users"
 echo "root:${build_user}" | chpasswd --root "$rootfs"
-useradd --root "$rootfs" -m -G wheel -s /bin/bash "$build_user"
+useradd --root "$rootfs" -m -G wheel,video -s /bin/bash "$build_user"
 # useradd's skel copy can abort partway (observed "Bad file descriptor" for
 # one entry in the CI container, leaving only a partial home): populate the
 # home directory explicitly and hand it to the first user's uid/gid (1000).
@@ -413,17 +437,32 @@ for unit in \
     hexagonrpcd-adsp-rootpd \
     pd-mapper \
     gts9wifi-wait-sensor-proxy \
-    bluetooth gts9wifi-mem-reclaim \
+    bluetooth \
+    gts9d \
     gts9wifi-adsp-boot \
+    gts9wifi-android-parts \
+    gts9wifi-bt-provision \
+    gts9wifi-cdsp-firmware \
+    gts9wifi-device-control \
+    gts9wifi-device-name \
+    gts9wifi-fingerprint-ui \
+    gts9wifi-keyboard-fw \
+    gts9wifi-mem-sleep-deep \
+    gts9wifi-nologs \
+    gts9wifi-rtc-time \
+    gts9wifi-speaker-protection \
     gts9wifi-panel-coldboot-recover \
     gts9wifi-grow-rootfs \
     gts9wifi-wifi-recover gts9wifi-sensor-registry-perms \
     gts9wifi-x11-dir-fix.path gts9wifi-chronyd gts9wifi-filecaps \
-    mnt-vendor-persist.mount vendor-dsp.mount vendor-firmware_mnt.mount
+    mnt-vendor-persist.mount
 do
     systemctl --root="$rootfs" enable "$unit" >/dev/null 2>&1 \
         || echo "    WARN: unit not found (check name after hexagonrpcd patch): $unit"
 done
+systemctl --root="$rootfs" --global enable gts9d-session.service >/dev/null 2>&1 || true
+systemctl --root="$rootfs" disable vendor.mount vendor-dsp.mount vendor-firmware_mnt.mount \
+    nfs-client.target NetworkManager-wait-online.service >/dev/null 2>&1 || true
 # Deliberately NOT enabled, matching hard-won pmOS experience:
 # - hexagonrpcd-adsp-sensorspd: pulls in gts9wifi-adsp-boot via the hexagonfs
 #   drop-in's Requires=; the ADSP start can hang or reset the SoC, and doing

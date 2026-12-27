@@ -14,13 +14,11 @@ on:
         options: [gnome, core]
       kernel_rpm_url:
         description: "Kernel RPM URL — must be the same release users flash as the TWRP boot bundle"
-        # Pinned to the kernel-7.2.0-20261112.30 release; re-pin together
-        # with the kernel whenever a new kernel build is published.
-        default: "https://github.com/Lymeeee/galaxy-tab-s9-fedora-extended/releases/download/kernel-7.2.0-20261112.30/linux-gts9wifi-7.2.0-20261112.30.fc44.aarch64.rpm"
+        default: "https://github.com/Lymeeee/galaxy-tab-s9-fedora-extended/releases/download/kernel-7.4.0-20261225.121/linux-gts9wifi-7.4.0-20261225.121.fc44.aarch64.rpm"
         type: string
       kernel_sha256:
         description: "sha256 of the RPM"
-        default: "9bba8971377489712e9943bc718a341f55e67ecb5197d59d343833a7dff73567"
+        default: "38659c49d386dece7e1c64c66f92204be4297bc268c1322a408e9e2c6f30f516"
         type: string
       firmware_url:
         description: "Device firmware payload (extracted from the stock partitions)"
