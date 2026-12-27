@@ -2,12 +2,6 @@ name: Camera (libcamera)
 
 on:
   workflow_dispatch:
-    inputs:
-      release_tag:
-        description: "Release tag to publish libcamera RPMs to"
-        required: false
-        default: "f45-testing"
-        type: string
   push:
     branches: [main]
     paths:
@@ -42,32 +36,6 @@ jobs:
             !out-camera/*-debuginfo-*.rpm
             !out-camera/*-debugsource-*.rpm
           retention-days: 7
-
-      - name: Publish to release
-        env:
-          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
-          REL: ${{ inputs.release_tag || 'f45-testing' }}
-        run: |
-          set -euo pipefail
-          [ -n "$REL" ] || { echo "release tag is empty" >&2; exit 1; }
-          if [ "$REL" = latest ]; then
-            gh release view latest >/dev/null 2>&1 || \
-              gh release create latest --target "$GITHUB_SHA" --latest \
-                --title "GTS9 Latest" \
-                --notes "Rolling channel: newest userspace/dynpart/kernel/camera builds."
-          else
-            gh release view "$REL" >/dev/null 2>&1 || \
-              gh release create "$REL" --target "$GITHUB_SHA" --prerelease --latest=false \
-                --title "GTS9 Fedora 45 Testing ($REL)" \
-                --notes "Fedora 45 testing builds (isolated from latest)."
-          fi
-          old=$(gh release view "$REL" --json assets --jq '.assets[].name' \
-            | grep -E '^(libcamera|python3-libcamera).*\.gts9wifi[0-9]+\.' || true)
-          gh release upload "$REL" --clobber out-camera/*.rpm out-camera/LIBCAMERA-SHA256SUMS
-          for name in $old; do
-            [ -f "out-camera/$name" ] && continue
-            gh release delete-asset "$REL" "$name" --yes || true
-          done
 
   publish-repo:
     needs: build-camera
