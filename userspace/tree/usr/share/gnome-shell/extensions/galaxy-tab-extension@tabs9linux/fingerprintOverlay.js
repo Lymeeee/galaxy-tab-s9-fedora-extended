@@ -729,6 +729,19 @@ export class FingerprintOverlay {
         }
     }
 
+    _isSettingsPassthrough() {
+        if (Main.sessionMode.currentMode !== 'user' || Main.modalCount > 0)
+            return false;
+        const win = global.display?.focus_window;
+        if (!win)
+            return false;
+        const appId = win.get_gtk_application_id?.() ?? '';
+        const wmClass = win.get_wm_class?.() ?? '';
+        return appId === 'org.gnome.Settings' ||
+            wmClass === 'org.gnome.Settings' ||
+            wmClass === 'gnome-control-center';
+    }
+
     _onCapturedEvent(event) {
         const type = event.type();
         if (this._swallowTouchSeq &&
@@ -763,6 +776,8 @@ export class FingerprintOverlay {
         const localY = y - (monitor?.y ?? 0);
         const distance = Math.hypot(localX - target.cx, localY - target.cy);
         if (distance > target.hitRadius) {
+            if (this._isSettingsPassthrough())
+                return Clutter.EVENT_PROPAGATE;
             this._dismiss(event);
             return Clutter.EVENT_STOP;
         }

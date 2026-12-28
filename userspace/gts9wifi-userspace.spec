@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.21
+Version:        0.18.22
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -456,6 +456,13 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Mon Dec 28 2026 Lymeeee <mr_xunyu@163.com> - 0.18.22-1
+- galaxy-tab-extension/fingerprintOverlay: pass through pointer/touch events
+  outside the FOD target without cancelling verification when GNOME Settings
+  (org.gnome.Settings) is focused in user mode (no modal dialog), avoiding the
+  cancel/re-arm loop triggered by GNOME 51's continuous background fingerprint
+  identification page.
+
 * Mon Dec 28 2026 Lymeeee <mr_xunyu@163.com> - 0.18.21-1
 - gts9d/spen_remote: filter BlueZ Device1 PropertiesChanged to connection/pairing
   keys (ignoring RSSI/ManufacturerData) and ignore unrelated BLE devices during
