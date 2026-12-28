@@ -5,12 +5,23 @@ RSC DRV IRQ enable/status registers, GIC IRQ pending/active/masked
 state, active TCS control/status registers, and each in-flight command's
 addr/data/status so ramoops captures whether the hang is a lost IRQ or
 an unacknowledged AOP/hardware command. Also avoid freeing the timed-out
-batch request in rpmh_write_batch() to prevent a late tcs_tx_done() UAF.
+batch request in rpmh_write_batch() to prevent a late tcs_tx_done() UAF,
+and panic() if the timeout occurs during early boot (system_state <
+SYSTEM_RUNNING) so panic=10 triggers a clean warm reboot and preserves
+a compressed dmesg-ramoops record instead of hanging on a black screen.
 
 diff -ruN a/drivers/soc/qcom/rpmh.c b/drivers/soc/qcom/rpmh.c
 --- a/drivers/soc/qcom/rpmh.c	2026-12-28 20:56:08.527688456 +0800
-+++ b/drivers/soc/qcom/rpmh.c	2026-12-28 20:56:08.566568825 +0800
-@@ -251,6 +251,12 @@
++++ b/drivers/soc/qcom/rpmh.c	2026-12-28 21:48:18.487771269 +0800
+@@ -12,6 +12,7 @@
+ #include <linux/lockdep.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
++#include <linux/panic.h>
+ #include <linux/platform_device.h>
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
+@@ -251,6 +252,14 @@
  		return ret;
  
  	ret = wait_for_completion_timeout(&compl, RPMH_TIMEOUT_MS);
@@ -19,11 +30,13 @@ diff -ruN a/drivers/soc/qcom/rpmh.c b/drivers/soc/qcom/rpmh.c
 +		       dev_name(dev), cmd[0].addr);
 +		rpmh_rsc_debug(ctrlr_to_drv(get_rpmh_ctrlr(dev)));
 +		WARN_ON(1);
++		if (system_state < SYSTEM_RUNNING)
++			panic("RPMH read timeout during boot");
 +	}
  	cmd[0].data = rpm_msg.cmd[0].data;
  
  	return (ret > 0) ? 0 : -ETIMEDOUT;
-@@ -319,7 +325,12 @@
+@@ -319,7 +328,14 @@
  		return ret;
  
  	ret = wait_for_completion_timeout(&compl, RPMH_TIMEOUT_MS);
@@ -33,11 +46,13 @@ diff -ruN a/drivers/soc/qcom/rpmh.c b/drivers/soc/qcom/rpmh.c
 +		       dev_name(dev), n, cmd[0].addr, cmd[0].data);
 +		rpmh_rsc_debug(ctrlr_to_drv(get_rpmh_ctrlr(dev)));
 +		WARN_ON(1);
++		if (system_state < SYSTEM_RUNNING)
++			panic("RPMH write timeout during boot");
 +	}
  	return (ret > 0) ? 0 : -ETIMEDOUT;
  }
  EXPORT_SYMBOL_GPL(rpmh_write);
-@@ -433,18 +444,21 @@
+@@ -433,18 +449,23 @@
  	while (i--) {
  		time_left = wait_for_completion_timeout(&compls[i], time_left);
  		if (!time_left) {
@@ -48,6 +63,8 @@ diff -ruN a/drivers/soc/qcom/rpmh.c b/drivers/soc/qcom/rpmh.c
 +			       rpm_msgs[i].msg.cmds[0].data);
 +			rpmh_rsc_debug(ctrlr_to_drv(ctrlr));
 +			WARN_ON(1);
++			if (system_state < SYSTEM_RUNNING)
++				panic("RPMH batch timeout during boot");
  			/*
 -			 * Better hope they never finish because they'll signal
 -			 * the completion that we're going to free once
