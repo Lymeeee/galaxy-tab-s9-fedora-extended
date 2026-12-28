@@ -17,8 +17,13 @@ pub const CHARGE_BYPASS_NODE: &str = "/sys/bus/i2c/devices/6-0049/charge_bypass"
 pub const FAST_POLL_NODE: &str = "/sys/bus/i2c/devices/6-0049/fast_poll";
 pub const SPEN_SUPPRESSION_FILE: &str = "/var/lib/gts9wifi/spen-touch-suppression";
 pub const SPEN_TIMEOUT_FILE: &str = "/var/lib/gts9wifi/spen-proximity-timeout-ms";
+pub const SPEN_PARALLAX_FILE: &str = "/var/lib/gts9wifi/spen-tilt-parallax";
 pub const SPEN_SUPPRESSION_NODE: &str = "/sys/module/wacom_wez01/parameters/touch_suppression";
 pub const SPEN_TIMEOUT_NODE: &str = "/sys/module/wacom_wez01/parameters/proximity_timeout_ms";
+pub const SPEN_PARALLAX_X_NODE: &str = "/sys/module/wacom_wez01/parameters/tilt_parallax_x";
+pub const SPEN_PARALLAX_Y_NODE: &str = "/sys/module/wacom_wez01/parameters/tilt_parallax_y";
+pub const PANEL_ACL_FILE: &str = "/var/lib/gts9wifi/panel-acl-mode";
+pub const PANEL_ACL_NODE: &str = "/sys/class/backlight/ae94000.dsi.0/acl_mode";
 
 pub const CONTROL_GROUP: &str = "电源";
 pub const CONTROL_LABEL: &str = "电池保护";
@@ -121,6 +126,21 @@ pub fn apply_saved_controls(root: &SysRoot) -> io::Result<()> {
         if root.exists(SPEN_TIMEOUT_NODE) {
             let clamped = ms.clamp(20, 2000);
             let _ = root.write_line(SPEN_TIMEOUT_NODE, &clamped.to_string());
+        }
+    }
+    if let Some(px) = root.read_i64(SPEN_PARALLAX_FILE) {
+        let clamped = px.clamp(-250, 250).to_string();
+        if root.exists(SPEN_PARALLAX_X_NODE) {
+            let _ = root.write_line(SPEN_PARALLAX_X_NODE, &clamped);
+        }
+        if root.exists(SPEN_PARALLAX_Y_NODE) {
+            let _ = root.write_line(SPEN_PARALLAX_Y_NODE, &clamped);
+        }
+    }
+    if let Some(acl) = root.read_i64(PANEL_ACL_FILE) {
+        if root.exists(PANEL_ACL_NODE) {
+            let clamped = acl.clamp(0, 3);
+            let _ = root.write_line(PANEL_ACL_NODE, &clamped.to_string());
         }
     }
 

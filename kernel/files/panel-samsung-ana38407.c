@@ -152,6 +152,8 @@ struct ana38407 {
 	u16 hbm_nits;
 	u16 hbm_max_nits;
 	unsigned int hbm_commit_phase;
+	u8 vrr_fps;
+	u8 acl_mode;
 	bool prepared;
 	bool enabled;
 	bool boot_handover_done;
@@ -283,6 +285,56 @@ static u16 ana38407_hbm_dbv_from_nits(u16 nits)
 				 ANA38407_HBM_MAX_NITS - ANA38407_HBM_MID_NITS);
 }
 
+/*
+ * Seamless 120HS / 60PHS refresh-rate switch from Samsung's GTS9 ANA38407
+ * Revision-D (CtoZ) panel data: both modes share the 120HS link timing and
+ * gamma LUT, avoiding modeset flicker or colour shift.
+ */
+static int ana38407_write_vrr_locked(struct ana38407 *ctx, u8 fps)
+{
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	unsigned long mode_flags = ctx->dsi->mode_flags;
+	u8 dd_div = (fps == 60) ? 0x01 : 0x00;
+
+	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf1, 0x5a, 0x5a);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x60, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x13, 0xdd);
+	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0xdd, dd_div);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x10, 0xb9);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb9, 0x80, 0x00, 0x00, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf1, 0xa5, 0xa5);
+	ctx->dsi->mode_flags = mode_flags;
+
+	return dsi_ctx.accum_err;
+}
+
+/*
+ * Automatic Current Limiter (ACL) from Samsung's GTS9 ANA38407 panel data:
+ * 0 = off, 1 = 8%, 2 = 15%, 3 = 20% OLED power saving.
+ */
+static int ana38407_write_acl_locked(struct ana38407 *ctx, u8 mode)
+{
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	unsigned long mode_flags = ctx->dsi->mode_flags;
+
+	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
+	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0x55, mode);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x5f, 0xc9);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xc9, 0x00, 0x05);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x51, 0xc9);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xc9, 0x40, 0xff, 0x26);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x62, 0xc9);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xc9, 0x3e, 0x42);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
+	ctx->dsi->mode_flags = mode_flags;
+
+	return dsi_ctx.accum_err;
+}
+
 static int ana38407_write_fod_locked(struct ana38407 *ctx, bool enable)
 {
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
@@ -306,6 +358,9 @@ static int ana38407_write_fod_locked(struct ana38407 *ctx, bool enable)
 			ana38407_hbm_dbv_from_nits(ctx->hbm_nits) == fod_dbv;
 
 		cancel_delayed_work(&ctx->dimming_restore);
+		/* Ensure ACL does not dim the optical fingerprint light spot. */
+		if (ctx->acl_mode)
+			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x55, 0x00);
 		/* Revision-D optical FOD + FlatZ sequence from Samsung's panel data. */
 		if (!already_at_fod_hbm) {
 			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x53, 0xe0);
@@ -340,6 +395,9 @@ static int ana38407_write_fod_locked(struct ana38407 *ctx, bool enable)
 	}
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
 	ctx->dsi->mode_flags = mode_flags;
+
+	if (!enable && ctx->acl_mode && !dsi_ctx.accum_err)
+		ana38407_write_acl_locked(ctx, ctx->acl_mode);
 
 	return dsi_ctx.accum_err;
 }
@@ -486,6 +544,9 @@ static int ana38407_write_hbm_locked(struct ana38407 *ctx, u16 nits)
 	}
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
 	ctx->dsi->mode_flags = mode_flags;
+
+	if (!enable && ctx->acl_mode && !dsi_ctx.accum_err)
+		ana38407_write_acl_locked(ctx, ctx->acl_mode);
 
 	return dsi_ctx.accum_err;
 }
@@ -705,6 +766,12 @@ static int ana38407_on(struct ana38407 *ctx)
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xc0, 0x0f, 0x00, 0x00, 0x00, 0x13, 0x88, 0x81);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf1, 0xa5, 0xa5);
+
+	/* Apply configured VRR (120HS/60PHS) and ACL mode after SLEW_BOOSTING_ON. */
+	if (!dsi_ctx.accum_err)
+		dsi_ctx.accum_err = ana38407_write_vrr_locked(ctx, ctx->vrr_fps);
+	if (!dsi_ctx.accum_err && ctx->acl_mode)
+		dsi_ctx.accum_err = ana38407_write_acl_locked(ctx, ctx->acl_mode);
 
 	/*
 	 * The stock panel declares samsung,delayed-display-on: complete the
@@ -1325,6 +1392,82 @@ static ssize_t hbm_commit_phase_store(struct device *dev,
 	return count;
 }
 
+static ssize_t vrr_fps_show(struct device *dev,
+			    struct device_attribute *attr, char *buf)
+{
+	struct ana38407 *ctx = ana38407_from_bl_dev(dev);
+	u8 fps;
+
+	mutex_lock(&ctx->lock);
+	fps = ctx->vrr_fps;
+	mutex_unlock(&ctx->lock);
+
+	return sysfs_emit(buf, "%u\n", fps);
+}
+
+static ssize_t vrr_fps_store(struct device *dev,
+			     struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	struct ana38407 *ctx = ana38407_from_bl_dev(dev);
+	unsigned int fps;
+	int ret = 0;
+
+	ret = kstrtouint(buf, 0, &fps);
+	if (ret)
+		return ret;
+	if (fps != 60 && fps != 120)
+		return -EINVAL;
+
+	mutex_lock(&ctx->lock);
+	if (ctx->vrr_fps != fps) {
+		ctx->vrr_fps = fps;
+		if (ctx->prepared && ctx->enabled)
+			ret = ana38407_write_vrr_locked(ctx, ctx->vrr_fps);
+	}
+	mutex_unlock(&ctx->lock);
+
+	return ret ? ret : count;
+}
+
+static ssize_t acl_mode_show(struct device *dev,
+			     struct device_attribute *attr, char *buf)
+{
+	struct ana38407 *ctx = ana38407_from_bl_dev(dev);
+	u8 mode;
+
+	mutex_lock(&ctx->lock);
+	mode = ctx->acl_mode;
+	mutex_unlock(&ctx->lock);
+
+	return sysfs_emit(buf, "%u\n", mode);
+}
+
+static ssize_t acl_mode_store(struct device *dev,
+			      struct device_attribute *attr,
+			      const char *buf, size_t count)
+{
+	struct ana38407 *ctx = ana38407_from_bl_dev(dev);
+	unsigned int mode;
+	int ret = 0;
+
+	ret = kstrtouint(buf, 0, &mode);
+	if (ret)
+		return ret;
+	if (mode > 3)
+		return -EINVAL;
+
+	mutex_lock(&ctx->lock);
+	if (ctx->acl_mode != mode) {
+		ctx->acl_mode = mode;
+		if (ctx->prepared && ctx->enabled && !ctx->fod_mode)
+			ret = ana38407_write_acl_locked(ctx, ctx->acl_mode);
+	}
+	mutex_unlock(&ctx->lock);
+
+	return ret ? ret : count;
+}
+
 static DEVICE_ATTR_RW(fod_mode);
 static DEVICE_ATTR_RW(fod_circle);
 static DEVICE_ATTR_RO(fod_ready);
@@ -1334,6 +1477,8 @@ static DEVICE_ATTR_RW(hbm_nits);
 static DEVICE_ATTR_RW(hbm_max_nits);
 static DEVICE_ATTR_RO(current_nits);
 static DEVICE_ATTR_RW(hbm_commit_phase);
+static DEVICE_ATTR_RW(vrr_fps);
+static DEVICE_ATTR_RW(acl_mode);
 
 static struct attribute *ana38407_bl_attrs[] = {
 	&dev_attr_fod_mode.attr,
@@ -1345,6 +1490,8 @@ static struct attribute *ana38407_bl_attrs[] = {
 	&dev_attr_hbm_max_nits.attr,
 	&dev_attr_current_nits.attr,
 	&dev_attr_hbm_commit_phase.attr,
+	&dev_attr_vrr_fps.attr,
+	&dev_attr_acl_mode.attr,
 	NULL,
 };
 
@@ -1621,6 +1768,8 @@ static int ana38407_probe(struct mipi_dsi_device *dsi)
 	ctx->user_brightness = ana38407_normal_dbv[ANA38407_BL_LEVELS - 1];
 	ctx->fod_brightness = ANA38407_FOD_BRIGHTNESS;
 	ctx->hbm_max_nits = ANA38407_HBM_MAX_NITS;
+	ctx->vrr_fps = 120;
+	ctx->acl_mode = 0;
 	WRITE_ONCE(ana38407_active_ctx, ctx);
 
 	dsi->lanes = 4;

@@ -39,6 +39,12 @@ VIBRATOR_OFF_CONF = '/etc/modprobe.d/90-gts9wifi-vibrator-off.conf'
 FLASH_LED_DIR = '/sys/class/leds/white:flash'
 SPEN_SUPPRESSION_NODE = '/sys/module/wacom_wez01/parameters/touch_suppression'
 SPEN_TIMEOUT_NODE = '/sys/module/wacom_wez01/parameters/proximity_timeout_ms'
+SPEN_PARALLAX_NODE = '/sys/module/wacom_wez01/parameters/tilt_parallax_x'
+SPEN_PARALLAX_CONF = '/var/lib/gts9wifi/spen-tilt-parallax'
+PANEL_ACL_NODE = '/sys/class/backlight/ae94000.dsi.0/acl_mode'
+PANEL_ACL_CONF = '/var/lib/gts9wifi/panel-acl-mode'
+ADAPTIVE_VRR_CONF = '/var/lib/gts9wifi/adaptive-vrr'
+CAMERA_AUTO_FLASH_CONF = '/var/lib/gts9wifi/camera-auto-flash'
 WIFI_REGDOM_CONF = '/var/lib/gts9wifi/wifi-regdom'
 WIFI_REGDOM_PRESETS = [
     ('auto', '自动（跟随路由器 802.11d）'),
@@ -428,6 +434,65 @@ class Settings(Adw.Application):
         palm.add(action_row)
         page.add(palm)
 
+        parallax = Adw.PreferencesGroup(
+            title='笔尖倾斜视差微调',
+            description='补偿电磁线圈与玻璃厚度的倾斜偏移（100 单位 = 1 mm，默认 80 ≈ 30° 书写补偿 0.4 mm，设为 0 关闭）。')
+        try:
+            px_raw = read(SPEN_PARALLAX_NODE) or read(SPEN_PARALLAX_CONF) or '80'
+            px_val = max(-200, min(200, int(px_raw.strip())))
+        except ValueError:
+            px_val = 80
+
+        px_row = Adw.SpinRow.new_with_range(-200, 200, 10)
+        px_row.set_title('视差补偿强度')
+        px_row.set_subtitle('正值将光标往笔尖物理落点方向微调，负值反向。')
+        px_row.set_value(px_val)
+
+        px_action = Adw.ActionRow(
+            title='保存视差参数',
+            subtitle='立即生效并跨重启保留。')
+        px_box = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER)
+        px_reset = Gtk.Button(label='恢复默认')
+        px_apply = Gtk.Button(label='应用')
+        px_apply.add_css_class('suggested-action')
+        px_box.append(px_reset)
+        px_box.append(px_apply)
+        px_action.add_suffix(px_box)
+
+        px_guard = {'busy': False}
+
+        def save_parallax(val):
+            if px_guard['busy']:
+                return
+            px_guard['busy'] = True
+            for w in (px_row, px_reset, px_apply):
+                w.set_sensitive(False)
+
+            def worker():
+                result = run(['pkexec', HW_TOGGLE, 'spen-parallax', str(int(val))], timeout=30)
+                GLib.idle_add(finish, result)
+
+            def finish(result):
+                px_guard['busy'] = False
+                for w in (px_row, px_reset, px_apply):
+                    w.set_sensitive(True)
+                try:
+                    cur = read(SPEN_PARALLAX_NODE) or read(SPEN_PARALLAX_CONF) or str(int(val))
+                    px_row.set_value(max(-200, min(200, int(cur.strip()))))
+                except ValueError:
+                    pass
+                if result is None or result.returncode != 0:
+                    self.alert('无法保存视差参数', '需要 root 授权，请重试。')
+                return False
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        px_apply.connect('clicked', lambda _b: save_parallax(px_row.get_value()))
+        px_reset.connect('clicked', lambda _b: save_parallax(80))
+        parallax.add(px_row)
+        parallax.add(px_action)
+        page.add(parallax)
+
     def controls(self):
         res = daemon_call('ListControls')
         if res is not None and len(res) == 1:
@@ -546,6 +611,86 @@ class Settings(Adw.Application):
         group.add(floor)
         group.add(warning)
         page.add(group)
+
+        panel_power = Adw.PreferencesGroup(
+            title='刷新率与 OLED 省电',
+            description='基于 ANA38407 原厂无缝 60PHS/120HS 切换与硬件 ACL 电流限制。')
+
+        vrr_active = (read(ADAPTIVE_VRR_CONF) or '0').strip() in ('1', 'true', 'on')
+        vrr_row = Adw.SwitchRow(
+            title='自适应刷新率（60 / 120 Hz）',
+            subtitle='无操作 2.5 秒无缝降至 60 Hz 省电，触控/S Pen/键鼠操作瞬间恢复 120 Hz（默认关闭，锁定 120 Hz）。',
+            active=vrr_active)
+        vrr_guard = {'busy': False}
+
+        def on_vrr_toggled(row, _pspec):
+            if vrr_guard['busy']:
+                return
+            want = '1' if row.get_active() else '0'
+            vrr_guard['busy'] = True
+            row.set_sensitive(False)
+
+            def worker():
+                result = run(['pkexec', HW_TOGGLE, 'display-vrr', want], timeout=30)
+                GLib.idle_add(finish, result)
+
+            def finish(result):
+                vrr_guard['busy'] = False
+                row.set_sensitive(True)
+                if result is None or result.returncode != 0:
+                    vrr_guard['busy'] = True
+                    row.set_active((read(ADAPTIVE_VRR_CONF) or '0').strip() in ('1', 'true', 'on'))
+                    vrr_guard['busy'] = False
+                    self.alert('无法切换自适应刷新率', '需要 root 授权，请重试。')
+                return False
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        vrr_row.connect('notify::active', on_vrr_toggled)
+        panel_power.add(vrr_row)
+
+        try:
+            acl_raw = read(PANEL_ACL_NODE) or read(PANEL_ACL_CONF) or '0'
+            acl_idx = max(0, min(3, int(acl_raw.strip())))
+        except ValueError:
+            acl_idx = 0
+        acl_row = Adw.ComboRow(
+            title='OLED 省电调光（ACL）',
+            subtitle='在大面积纯白画面下限制最大像素电流以降低功耗与发热（默认关闭，屏下指纹识别时自动暂关）。',
+            model=Gtk.StringList.new(['关闭（0%）', '轻度省电（8%）', '中度省电（15%）', '强力省电（20%）']),
+            selected=acl_idx)
+        acl_guard = {'busy': False, 'last': acl_idx}
+
+        def on_acl_changed(row, _pspec):
+            if acl_guard['busy']:
+                return
+            idx = int(row.get_selected())
+            if idx == acl_guard['last']:
+                return
+            acl_guard['busy'] = True
+            row.set_sensitive(False)
+
+            def worker():
+                result = run(['pkexec', HW_TOGGLE, 'display-acl', str(idx)], timeout=30)
+                GLib.idle_add(finish, result)
+
+            def finish(result):
+                acl_guard['busy'] = False
+                row.set_sensitive(True)
+                if result is None or result.returncode != 0:
+                    acl_guard['busy'] = True
+                    row.set_selected(acl_guard['last'])
+                    acl_guard['busy'] = False
+                    self.alert('无法设置 OLED ACL 档位', '需要 root 授权，请重试。')
+                else:
+                    acl_guard['last'] = idx
+                return False
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        acl_row.connect('notify::selected', on_acl_changed)
+        panel_power.add(acl_row)
+        page.add(panel_power)
         return page
 
     def add_hardware_switches_group(self, page):
@@ -876,6 +1021,40 @@ class Settings(Adw.Application):
                 '会先备份现有文件；重新打开相机后生效。',
                 lambda: self.open_terminal(['pkexec', CAMERA_CALIB])))
         page.add(calibration)
+
+        auto_flash_on = (read(CAMERA_AUTO_FLASH_CONF) or '0').strip() in ('1', 'true', 'on')
+        af_row = Adw.SwitchRow(
+            title='后置相机暗光自动补光',
+            subtitle='默认关闭；开启且“后置闪光灯”总开关启用时，后摄极暗环境自动开启 40% 柔和补光，关闭相机自动熄灭。',
+            active=auto_flash_on)
+        af_guard = {'busy': False}
+
+        def on_auto_flash_toggled(row, _pspec):
+            if af_guard['busy']:
+                return
+            want = '1' if row.get_active() else '0'
+            af_guard['busy'] = True
+            row.set_sensitive(False)
+
+            def worker():
+                result = run(['pkexec', HW_TOGGLE, 'camera-auto-flash', want], timeout=30)
+                GLib.idle_add(finish, result)
+
+            def finish(result):
+                af_guard['busy'] = False
+                row.set_sensitive(True)
+                if result is None or result.returncode != 0:
+                    af_guard['busy'] = True
+                    row.set_active((read(CAMERA_AUTO_FLASH_CONF) or '0').strip() in ('1', 'true', 'on'))
+                    af_guard['busy'] = False
+                    self.alert('无法设置自动补光', '需要 root 授权，请重试。')
+                return False
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        af_row.connect('notify::active', on_auto_flash_toggled)
+        calibration.add(af_row)
+
         self.add_camera_awb_group(page)
 
         repositories = Adw.PreferencesGroup(title='软件仓库')

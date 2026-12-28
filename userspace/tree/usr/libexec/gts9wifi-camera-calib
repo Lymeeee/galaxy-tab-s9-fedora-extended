@@ -95,6 +95,7 @@ DEFAULT_AGC_PARAMS = {
         ("targetSrgb", "0.45"),
         ("highlightGuardRatio", "0.05"),
         ("antiBandingHz", "50"),
+        ("autoFlashLed", '"/sys/class/leds/white:flash"'),
     ),
     "front": (
         ("targetSrgb", "0.47"),

@@ -2,7 +2,7 @@ use crate::sys::fs::SysRoot;
 use crate::system::controls::{
     list_controls, live_charge_limit, write_charge_limit_nodes, FAST_CHARGE_NODE, FAST_POLL_NODE,
 };
-use crate::system::power::{apply_profile, get_saved_profile, PowerProfile};
+use crate::system::power::{apply_cgroup_uclamp, apply_profile, get_saved_profile, PowerProfile};
 use crate::system::spen_button::{get_button_raw, set_button_raw};
 use crate::system::suspend_guard::CHARGE_HOLD_NODE;
 use crate::system::wifi_regdom::{get_saved_regdom, live_phy0_country, set_regdom};
@@ -187,6 +187,13 @@ impl Gts9wifiService {
             .map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
         let _ = Self::wifi_regdom_changed(&emitter, &canon).await;
         Ok(canon)
+    }
+
+    async fn sync_cgroup_uclamp(&self) -> fdo::Result<()> {
+        let p = PowerProfile::parse(&get_saved_profile(&self.root))
+            .unwrap_or(PowerProfile::Balanced);
+        apply_cgroup_uclamp(&self.root, p);
+        Ok(())
     }
 
     async fn set_power_profile(

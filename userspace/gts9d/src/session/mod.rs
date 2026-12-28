@@ -24,11 +24,153 @@ use zbus::zvariant::{OwnedFd, OwnedValue, Value};
 use zbus::{connection, Connection, MatchRule, MessageStream};
 
 const DBUS_TIMEOUT: Duration = Duration::from_secs(2);
+const PANEL_VRR_FPS_NODE: &str = "/sys/class/backlight/ae94000.dsi.0/vrr_fps";
+const ADAPTIVE_VRR_FILE: &str = "/var/lib/gts9wifi/adaptive-vrr";
+const VRR_IDLE_MS: u64 = 2500;
 
 enum SessionSignal {
     PrepareForSleep(bool),
     ScreenSaverActive(bool),
     DisplayPowerSave(i32),
+    MonitorsChanged,
+    IdleWatchFired(u32),
+}
+
+fn adaptive_vrr_enabled(root: &SysRoot) -> bool {
+    matches!(
+        root.read_trimmed(ADAPTIVE_VRR_FILE).as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
+
+fn write_vrr_fps(root: &SysRoot, fps: u8, last: &mut u8) {
+    if *last == fps {
+        return;
+    }
+    if root.exists(PANEL_VRR_FPS_NODE) && root.write_line(PANEL_VRR_FPS_NODE, &fps.to_string()).is_ok() {
+        *last = fps;
+    }
+}
+
+async fn sync_cgroup_uclamp(sys_conn: &Connection) {
+    let _ = tokio::time::timeout(
+        DBUS_TIMEOUT,
+        sys_conn.call_method(
+            Some(BUS_NAME),
+            OBJECT_PATH,
+            Some(BUS_NAME),
+            "SyncCgroupUclamp",
+            &(),
+        ),
+    )
+    .await;
+}
+
+async fn add_idle_watch(sess_conn: &Connection, interval_ms: u64) -> Option<u32> {
+    let reply = tokio::time::timeout(
+        DBUS_TIMEOUT,
+        sess_conn.call_method(
+            Some("org.gnome.Mutter.IdleMonitor"),
+            "/org/gnome/Mutter/IdleMonitor/Core",
+            Some("org.gnome.Mutter.IdleMonitor"),
+            "AddIdleWatch",
+            &(interval_ms,),
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    reply.body().deserialize::<u32>().ok()
+}
+
+async fn add_user_active_watch(sess_conn: &Connection) -> Option<u32> {
+    let reply = tokio::time::timeout(
+        DBUS_TIMEOUT,
+        sess_conn.call_method(
+            Some("org.gnome.Mutter.IdleMonitor"),
+            "/org/gnome/Mutter/IdleMonitor/Core",
+            Some("org.gnome.Mutter.IdleMonitor"),
+            "AddUserActiveWatch",
+            &(),
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    reply.body().deserialize::<u32>().ok()
+}
+
+async fn query_dsi_orientation(sess_conn: &Connection) -> Option<&'static str> {
+    type MonitorMode = (String, i32, i32, f64, f64, Vec<f64>, HashMap<String, OwnedValue>);
+    type PhysicalMonitor = (
+        (String, String, String, String),
+        Vec<MonitorMode>,
+        HashMap<String, OwnedValue>,
+    );
+    type LogicalMonitor = (
+        i32,
+        i32,
+        f64,
+        u32,
+        bool,
+        Vec<(String, String, String, String)>,
+        HashMap<String, OwnedValue>,
+    );
+    let reply = tokio::time::timeout(
+        DBUS_TIMEOUT,
+        sess_conn.call_method(
+            Some("org.gnome.Mutter.DisplayConfig"),
+            "/org/gnome/Mutter/DisplayConfig",
+            Some("org.gnome.Mutter.DisplayConfig"),
+            "GetCurrentState",
+            &(),
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let (_serial, _mons, logical, _props): (
+        u32,
+        Vec<PhysicalMonitor>,
+        Vec<LogicalMonitor>,
+        HashMap<String, OwnedValue>,
+    ) = reply.body().deserialize().ok()?;
+
+    let mut fallback: Option<u32> = None;
+    for lm in &logical {
+        let transform = lm.3;
+        if lm.5.iter().any(|m| m.0.starts_with("DSI")) {
+            return Some(match transform {
+                1 => "left-up",
+                2 => "bottom-up",
+                3 => "right-up",
+                _ => "normal",
+            });
+        }
+        if lm.4 {
+            fallback = Some(transform);
+        }
+    }
+    fallback.map(|t| match t {
+        1 => "left-up",
+        2 => "bottom-up",
+        3 => "right-up",
+        _ => "normal",
+    })
+}
+
+fn apply_speaker_orientation(orient: &'static str, last: &mut Option<&'static str>) {
+    if *last == Some(orient) {
+        return;
+    }
+    if Command::new("/usr/libexec/gts9wifi-speaker-routing")
+        .arg(orient)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+    {
+        *last = Some(orient);
+    }
 }
 
 fn build_signal_rule(
@@ -692,7 +834,57 @@ pub async fn run_session(root: SysRoot) -> i32 {
             });
         }
     }
+
+    if let Some(rule) = build_signal_rule(
+        "org.gnome.Mutter.DisplayConfig",
+        Some("org.gnome.Mutter.DisplayConfig"),
+        Some("MonitorsChanged"),
+        Some("/org/gnome/Mutter/DisplayConfig"),
+    ) {
+        if let Ok(mut stream) = MessageStream::for_match_rule(rule, &sess_conn, Some(qcap)).await {
+            let tx = sig_tx.clone();
+            tokio::spawn(async move {
+                while let Some(Ok(_msg)) = stream.next().await {
+                    if tx.send(SessionSignal::MonitorsChanged).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    }
+
+    if let Some(rule) = build_signal_rule(
+        "org.gnome.Mutter.IdleMonitor",
+        Some("org.gnome.Mutter.IdleMonitor"),
+        Some("WatchFired"),
+        Some("/org/gnome/Mutter/IdleMonitor/Core"),
+    ) {
+        if let Ok(mut stream) = MessageStream::for_match_rule(rule, &sess_conn, Some(qcap)).await {
+            let tx = sig_tx.clone();
+            tokio::spawn(async move {
+                while let Some(Ok(msg)) = stream.next().await {
+                    if let Ok(id) = msg.body().deserialize::<u32>() {
+                        if tx.send(SessionSignal::IdleWatchFired(id)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    }
     drop(sig_tx);
+
+    // Apply per-slice cgroup v2 uclamp now that user@UID.service slices exist.
+    sync_cgroup_uclamp(&sys_conn).await;
+
+    // Initial quad-speaker orientation sync & event-driven Adaptive VRR watch.
+    let mut last_speaker_orient: Option<&'static str> = None;
+    if let Some(orient) = query_dsi_orientation(&sess_conn).await {
+        apply_speaker_orientation(orient, &mut last_speaker_orient);
+    }
+    let mut last_vrr_fps: u8 = 120;
+    let vrr_idle_watch_id = add_idle_watch(&sess_conn, VRR_IDLE_MS).await;
+    let mut vrr_active_watch_id: Option<u32> = None;
 
     let mut inhibit_fd: Option<OwnedFd> = None;
     let mut guard_inhibit_fd: Option<OwnedFd> = None;
@@ -886,6 +1078,9 @@ pub async fn run_session(root: SysRoot) -> i32 {
                 if names.iter().any(|n| n == "charge-limit") {
                     charge_tick(&sys_conn, &sess_conn, &root, &mut st, &mut inhibit_fd, &mut guard_inhibit_fd, &mut ppd_cookie).await;
                 }
+                if names.iter().any(|n| n == "adaptive-vrr") && !adaptive_vrr_enabled(&root) {
+                    write_vrr_fps(&root, 120, &mut last_vrr_fps);
+                }
             }
             Some(sig) = sig_rx.recv() => {
                 match sig {
@@ -950,6 +1145,7 @@ pub async fn run_session(root: SysRoot) -> i32 {
                         st.display_off = mode != 0;
                         if was_off && !st.display_off {
                             st.display_on_at = Some(monotonic_secs());
+                            write_vrr_fps(&root, 120, &mut last_vrr_fps);
                         }
                         if st.screen_locked && st.display_off && !st.sleeping {
                             idle_suspend_deadline = Some(
@@ -960,6 +1156,22 @@ pub async fn run_session(root: SysRoot) -> i32 {
                             idle_suspend_deadline = None;
                         }
                         charge_tick(&sys_conn, &sess_conn, &root, &mut st, &mut inhibit_fd, &mut guard_inhibit_fd, &mut ppd_cookie).await;
+                    }
+                    SessionSignal::MonitorsChanged => {
+                        if let Some(orient) = query_dsi_orientation(&sess_conn).await {
+                            apply_speaker_orientation(orient, &mut last_speaker_orient);
+                        }
+                    }
+                    SessionSignal::IdleWatchFired(id) => {
+                        if Some(id) == vrr_idle_watch_id {
+                            if !st.display_off && !st.sleeping && adaptive_vrr_enabled(&root) {
+                                write_vrr_fps(&root, 60, &mut last_vrr_fps);
+                                vrr_active_watch_id = add_user_active_watch(&sess_conn).await;
+                            }
+                        } else if Some(id) == vrr_active_watch_id {
+                            vrr_active_watch_id = None;
+                            write_vrr_fps(&root, 120, &mut last_vrr_fps);
+                        }
                     }
                 }
             }

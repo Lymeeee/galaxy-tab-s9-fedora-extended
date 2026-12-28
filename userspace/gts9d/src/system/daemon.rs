@@ -5,6 +5,7 @@ use crate::system::charge_guard::evaluate_charge_guard;
 use crate::system::controls::STATE_DIR;
 use crate::system::dbus_api::{Gts9wifiService, BUS_NAME, OBJECT_PATH};
 use crate::system::hbm_guard::{is_screen_dark, HbmGuardState, HBM_NITS_NODE};
+use crate::system::power::{apply_cgroup_uclamp, get_saved_profile, PowerProfile};
 use crate::system::rtc;
 use crate::system::spen_remote::run_spen_remote;
 use crate::system::thermal_guard::ThermalGuardState;
@@ -18,6 +19,9 @@ pub async fn run_daemon(root: SysRoot) -> i32 {
     // Ensure state dir exists with video group access.
     let _ = root.ensure_dir(STATE_DIR, 0o775, Some("video"));
     evaluate_charge_guard(&root);
+    let saved_prof =
+        PowerProfile::parse(&get_saved_profile(&root)).unwrap_or(PowerProfile::Balanced);
+    apply_cgroup_uclamp(&root, saved_prof);
 
     let (uevent_tx, _) = broadcast::channel::<String>(32);
     let (wifi_tx, _) = broadcast::channel::<()>(16);

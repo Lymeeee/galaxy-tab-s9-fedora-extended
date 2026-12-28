@@ -355,3 +355,6 @@ CONFIG_SCSI_UFS_HWMON=y
 
 # Coin vibration motor driven via TLMM GPIO18 (dc_vibrator).
 CONFIG_INPUT_GPIO_VIBRA=m
+
+# Expose PM8550 rear LED flash to V4L2/libcamera as well as sysfs LED class.
+CONFIG_V4L2_FLASH_LED_CLASS=m

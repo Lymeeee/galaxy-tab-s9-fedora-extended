@@ -438,6 +438,7 @@ fi
 %{_datadir}/pipewire/pipewire-pulse.conf.d/90-gts9wifi-upmix.conf
 %dir %{_datadir}/pipewire/pipewire.conf.d
 %{_datadir}/pipewire/pipewire.conf.d/90-gts9wifi-speaker-eq.conf
+%{_datadir}/pipewire/pipewire.conf.d/91-gts9wifi-mic-aec.conf
 %dir %{_datadir}/wireplumber
 %dir %{_datadir}/wireplumber/scripts
 %{_datadir}/wireplumber/scripts/gts9wifi-speaker-volume-guard.lua
@@ -469,9 +470,17 @@ fi
   when dark and cool.
 - gts9d/power & systemd slices: lower Performance uclamp_min_rt_default from
   1024 to 128, switch GPU devfreq fallback timer to deferrable @ 50 ms (paired
-  with kernel retire-driven GPU devfreq scaling), add session.slice
-  CPUWeight=200 and background.slice CPUWeight=50, and sync tuned.conf
-  profile summaries.
+  with kernel retire-driven GPU devfreq scaling), apply cgroup v2 cpu.uclamp
+  buckets (system.slice/background.slice caps + session.slice floor), add
+  session.slice CPUWeight=200 and background.slice CPUWeight=50, and sync
+  tuned.conf profile summaries.
+- gts9d-session & audio/display/input: add opt-in seamless 60/120 Hz Adaptive
+  VRR (Mutter IdleMonitor -> ana38407 vrr_fps) and OLED ACL selector (0/8/15/
+  20%), orientation-aware quad CS35L45 speaker channel remapping on screen
+  rotation, opt-in PipeWire WebRTC mic AEC/noise-suppression source, automatic
+  FTS1BA90A touchscreen charger EMI filter sync on USB power uevents, S Pen
+  tilt-parallax tuning, and opt-in rear camera low-light auto-flash toggle in
+  gts9wifi-settings.
 - udev: add 90-gts9wifi-ufs-tuning.rules to enable UFS WriteBooster (wb_on=1)
   on 1d84000.ufshc and set internal UFS LUNs to mq-deadline with 256 KiB
   read-ahead.

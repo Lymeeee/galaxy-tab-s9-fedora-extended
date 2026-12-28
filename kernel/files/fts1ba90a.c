@@ -22,10 +22,14 @@
 #define FTS_READ_DEVICE_ID		0x22
 #define FTS_READ_FW_VERSION		0x24
 #define FTS_SET_TOUCH_FUNCTION		0x30
+#define FTS_CMD_SET_CHARGER_MODE	0x32
 #define FTS_READ_ONE_EVENT		0x60
 #define FTS_READ_ALL_EVENT		0x61
 #define FTS_CLEAR_ALL_EVENT		0x62
 #define FTS_SET_SCAN_MODE		0xa0
+
+#define FTS_CHARGER_MODE_NORMAL		0x00
+#define FTS_CHARGER_MODE_WIRE		0x01
 
 #define FTS_CHIP_ID0			0x39
 #define FTS_CHIP_ID1			0x36
@@ -82,6 +86,9 @@ struct fts1ba90a {
 	 * firmware's own FOD gesture codes.
 	 */
 	struct mutex fod_lock;
+	struct mutex mode_lock;
+	bool charger_mode;
+	bool suspended;
 	bool fod_enabled;
 	bool fod_rect_valid;
 	u16 fod_rect[4];	/* x1 y1 x2 y2 */
@@ -175,6 +182,19 @@ static int fts1ba90a_reset(struct fts1ba90a *ts)
 	return fts1ba90a_wait_for_ready(ts);
 }
 
+static int fts1ba90a_apply_charger_mode_locked(struct fts1ba90a *ts)
+{
+	u8 cmd[2] = {
+		FTS_CMD_SET_CHARGER_MODE,
+		ts->charger_mode ? FTS_CHARGER_MODE_WIRE : FTS_CHARGER_MODE_NORMAL,
+	};
+
+	if (ts->suspended)
+		return 0;
+
+	return fts1ba90a_write(ts, cmd, sizeof(cmd));
+}
+
 static int fts1ba90a_sense_on(struct fts1ba90a *ts)
 {
 	u8 cmd[3];
@@ -186,6 +206,15 @@ static int fts1ba90a_sense_on(struct fts1ba90a *ts)
 	ret = fts1ba90a_write(ts, cmd, 3);
 	if (ret)
 		return ret;
+
+	mutex_lock(&ts->mode_lock);
+	if (ts->charger_mode) {
+		ret = fts1ba90a_apply_charger_mode_locked(ts);
+		if (ret)
+			dev_warn(&ts->client->dev,
+				 "failed to restore charger mode: %d\n", ret);
+	}
+	mutex_unlock(&ts->mode_lock);
 
 	cmd[0] = FTS_CLEAR_ALL_EVENT;
 	ret = fts1ba90a_write(ts, cmd, 1);
@@ -532,10 +561,47 @@ static ssize_t fod_state_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(fod_state);
 
+static ssize_t charger_mode_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct fts1ba90a *ts = dev_get_drvdata(dev);
+	bool enabled;
+
+	mutex_lock(&ts->mode_lock);
+	enabled = ts->charger_mode;
+	mutex_unlock(&ts->mode_lock);
+
+	return sysfs_emit(buf, "%u\n", enabled);
+}
+
+static ssize_t charger_mode_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct fts1ba90a *ts = dev_get_drvdata(dev);
+	bool enabled;
+	int ret;
+
+	ret = kstrtobool(buf, &enabled);
+	if (ret)
+		return ret;
+
+	mutex_lock(&ts->mode_lock);
+	if (ts->charger_mode != enabled) {
+		ts->charger_mode = enabled;
+		ret = fts1ba90a_apply_charger_mode_locked(ts);
+	}
+	mutex_unlock(&ts->mode_lock);
+
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(charger_mode);
+
 static struct attribute *fts1ba90a_attrs[] = {
 	&dev_attr_fod_rect.attr,
 	&dev_attr_fod_enable.attr,
 	&dev_attr_fod_state.attr,
+	&dev_attr_charger_mode.attr,
 	NULL,
 };
 
@@ -564,6 +630,9 @@ static int fts1ba90a_probe(struct i2c_client *client)
 	i2c_set_clientdata(client, ts);
 	ts->fod_slot = -1;
 	ret = devm_mutex_init(dev, &ts->fod_lock);
+	if (ret)
+		return ret;
+	ret = devm_mutex_init(dev, &ts->mode_lock);
 	if (ret)
 		return ret;
 
@@ -633,6 +702,10 @@ static int fts1ba90a_suspend(struct device *dev)
 {
 	struct fts1ba90a *ts = dev_get_drvdata(dev);
 
+	mutex_lock(&ts->mode_lock);
+	ts->suspended = true;
+	mutex_unlock(&ts->mode_lock);
+
 	/*
 	 * A fingerprint operation does not survive suspend: end it so no
 	 * contact stays held and the reader sees fod_enable 0 on resume.
@@ -660,6 +733,10 @@ static int fts1ba90a_resume(struct device *dev)
 	ret = fts1ba90a_power_on(ts);
 	if (ret)
 		return ret;
+
+	mutex_lock(&ts->mode_lock);
+	ts->suspended = false;
+	mutex_unlock(&ts->mode_lock);
 
 	ret = fts1ba90a_start(ts);
 	if (ret)

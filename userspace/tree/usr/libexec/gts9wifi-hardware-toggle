@@ -4,6 +4,10 @@
 #   flashlight <on|off>
 #   vibrator <on|off>
 #   spen-palm <0|1> <timeout_ms>
+#   spen-parallax <-250..250>
+#   display-vrr <0|1>
+#   display-acl <0|1|2|3>
+#   camera-auto-flash <0|1>
 #   camera-awb <front|rear> <rGainScale> <bGainScale> <maxBlueGain>
 
 set -eu
@@ -72,6 +76,69 @@ EOF
 		printf '%s\n' "$ms" > /var/lib/gts9wifi/spen-proximity-timeout-ms
 		chgrp video /var/lib/gts9wifi/spen-touch-suppression /var/lib/gts9wifi/spen-proximity-timeout-ms 2>/dev/null || true
 		chmod 0664 /var/lib/gts9wifi/spen-touch-suppression /var/lib/gts9wifi/spen-proximity-timeout-ms 2>/dev/null || true
+		;;
+
+	spen-parallax)
+		px="${1:-}"
+		case "$px" in
+			''|-|*[!0-9-]*) echo "spen-parallax: integer required (-250..250)" >&2; exit 2 ;;
+		esac
+		if [ "$px" -lt -250 ] || [ "$px" -gt 250 ]; then
+			echo "spen-parallax: value must be in -250..250" >&2
+			exit 2
+		fi
+		if [ -w /sys/module/wacom_wez01/parameters/tilt_parallax_x ]; then
+			printf '%s\n' "$px" > /sys/module/wacom_wez01/parameters/tilt_parallax_x
+		fi
+		if [ -w /sys/module/wacom_wez01/parameters/tilt_parallax_y ]; then
+			printf '%s\n' "$px" > /sys/module/wacom_wez01/parameters/tilt_parallax_y
+		fi
+		install -d -m 0775 -g video /var/lib/gts9wifi 2>/dev/null || mkdir -p /var/lib/gts9wifi
+		printf '%s\n' "$px" > /var/lib/gts9wifi/spen-tilt-parallax
+		chgrp video /var/lib/gts9wifi/spen-tilt-parallax 2>/dev/null || true
+		chmod 0664 /var/lib/gts9wifi/spen-tilt-parallax 2>/dev/null || true
+		;;
+
+	display-vrr)
+		val="${1:-}"
+		case "$val" in
+			0|1) ;;
+			*) echo "display-vrr: value must be 0 or 1" >&2; exit 2 ;;
+		esac
+		install -d -m 0775 -g video /var/lib/gts9wifi 2>/dev/null || mkdir -p /var/lib/gts9wifi
+		printf '%s\n' "$val" > /var/lib/gts9wifi/adaptive-vrr
+		chgrp video /var/lib/gts9wifi/adaptive-vrr 2>/dev/null || true
+		chmod 0664 /var/lib/gts9wifi/adaptive-vrr 2>/dev/null || true
+		if [ "$val" = "0" ] && [ -w /sys/class/backlight/ae94000.dsi.0/vrr_fps ]; then
+			printf '120\n' > /sys/class/backlight/ae94000.dsi.0/vrr_fps 2>/dev/null || true
+		fi
+		;;
+
+	display-acl)
+		val="${1:-}"
+		case "$val" in
+			0|1|2|3) ;;
+			*) echo "display-acl: value must be 0..3" >&2; exit 2 ;;
+		esac
+		if [ -w /sys/class/backlight/ae94000.dsi.0/acl_mode ]; then
+			printf '%s\n' "$val" > /sys/class/backlight/ae94000.dsi.0/acl_mode
+		fi
+		install -d -m 0775 -g video /var/lib/gts9wifi 2>/dev/null || mkdir -p /var/lib/gts9wifi
+		printf '%s\n' "$val" > /var/lib/gts9wifi/panel-acl-mode
+		chgrp video /var/lib/gts9wifi/panel-acl-mode 2>/dev/null || true
+		chmod 0664 /var/lib/gts9wifi/panel-acl-mode 2>/dev/null || true
+		;;
+
+	camera-auto-flash)
+		val="${1:-}"
+		case "$val" in
+			0|1) ;;
+			*) echo "camera-auto-flash: value must be 0 or 1" >&2; exit 2 ;;
+		esac
+		install -d -m 0775 -g video /var/lib/gts9wifi 2>/dev/null || mkdir -p /var/lib/gts9wifi
+		printf '%s\n' "$val" > /var/lib/gts9wifi/camera-auto-flash
+		chgrp video /var/lib/gts9wifi/camera-auto-flash 2>/dev/null || true
+		chmod 0664 /var/lib/gts9wifi/camera-auto-flash 2>/dev/null || true
 		;;
 
 	camera-awb)
@@ -174,7 +241,7 @@ PY
 		;;
 
 	*)
-		echo "usage: gts9wifi-hardware-toggle <flashlight|vibrator|spen-palm|camera-awb> ..." >&2
+		echo "usage: gts9wifi-hardware-toggle <flashlight|vibrator|spen-palm|spen-parallax|display-vrr|display-acl|camera-auto-flash|camera-awb> ..." >&2
 		exit 2
 		;;
 esac

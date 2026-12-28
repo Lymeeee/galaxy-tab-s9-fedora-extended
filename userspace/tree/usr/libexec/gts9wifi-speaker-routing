@@ -1,6 +1,32 @@
 #!/bin/sh
-# Re-apply the CS35L45 stereo source routing after alsa-restore.
+# Re-apply the CS35L45 stereo source routing (orientation-aware) after
+# alsa-restore or screen rotation.
+# Usage: gts9wifi-speaker-routing [normal|bottom-up|left-up|right-up]
 set -eu
+
+ORIENT="${1:-normal}"
+case "$ORIENT" in
+    normal|0)
+        # Landscape, camera top: FL+RL on Left, FR+RR on Right.
+        FL_SLOT=ASP_RX1; RL_SLOT=ASP_RX1; FR_SLOT=ASP_RX2; RR_SLOT=ASP_RX2
+        ;;
+    bottom-up|180)
+        # Inverted landscape, camera bottom: FR+RR on Left, FL+RL on Right.
+        FL_SLOT=ASP_RX2; RL_SLOT=ASP_RX2; FR_SLOT=ASP_RX1; RR_SLOT=ASP_RX1
+        ;;
+    left-up|90)
+        # Portrait CCW (camera on left edge): FL+FR on Left, RL+RR on Right.
+        FL_SLOT=ASP_RX1; FR_SLOT=ASP_RX1; RL_SLOT=ASP_RX2; RR_SLOT=ASP_RX2
+        ;;
+    right-up|270)
+        # Portrait CW (camera on right edge): RL+RR on Left, FL+FR on Right.
+        FL_SLOT=ASP_RX2; FR_SLOT=ASP_RX2; RL_SLOT=ASP_RX1; RR_SLOT=ASP_RX1
+        ;;
+    *)
+        echo "usage: gts9wifi-speaker-routing [normal|bottom-up|left-up|right-up]" >&2
+        exit 2
+        ;;
+esac
 
 CARD=""
 for idf in /proc/asound/card*/id; do
@@ -18,30 +44,35 @@ if [ -z "$CARD" ]; then
 fi
 [ -n "$CARD" ] || exit 0
 
-amixer -c "$CARD" cset name='Front Left Digital PCM Volume' 428 >/dev/null
-amixer -c "$CARD" cset name='Front Right Digital PCM Volume' 428 >/dev/null
-amixer -c "$CARD" cset name='Rear Left Digital PCM Volume' 428 >/dev/null
-amixer -c "$CARD" cset name='Rear Right Digital PCM Volume' 428 >/dev/null
-amixer -c "$CARD" cset name='Front Left Analog PCM Volume' 3 >/dev/null
-amixer -c "$CARD" cset name='Front Right Analog PCM Volume' 3 >/dev/null
-amixer -c "$CARD" cset name='Rear Left Analog PCM Volume' 3 >/dev/null
-amixer -c "$CARD" cset name='Rear Right Analog PCM Volume' 3 >/dev/null
-amixer -c "$CARD" cset name='Front Left Amplifier Mode' SPK >/dev/null 2>&1 || true
-amixer -c "$CARD" cset name='Front Right Amplifier Mode' SPK >/dev/null 2>&1 || true
-amixer -c "$CARD" cset name='Rear Left Amplifier Mode' SPK >/dev/null 2>&1 || true
-amixer -c "$CARD" cset name='Rear Right Amplifier Mode' SPK >/dev/null 2>&1 || true
-amixer -c "$CARD" cset name='Front Left DSP_RX1 Source' ASP_RX1 >/dev/null 2>&1 || true
-amixer -c "$CARD" cset name='Front Left DSP_RX2 Source' ASP_RX1 >/dev/null 2>&1 || true
-amixer -c "$CARD" cset name='Front Right DSP_RX1 Source' ASP_RX2 >/dev/null 2>&1 || true
-amixer -c "$CARD" cset name='Front Right DSP_RX2 Source' ASP_RX2 >/dev/null 2>&1 || true
-amixer -c "$CARD" cset name='Rear Left DSP_RX1 Source' ASP_RX1 >/dev/null 2>&1 || true
-amixer -c "$CARD" cset name='Rear Left DSP_RX2 Source' ASP_RX1 >/dev/null 2>&1 || true
-amixer -c "$CARD" cset name='Rear Right DSP_RX1 Source' ASP_RX2 >/dev/null 2>&1 || true
-amixer -c "$CARD" cset name='Rear Right DSP_RX2 Source' ASP_RX2 >/dev/null 2>&1 || true
+# Only rewrite volumes/mode on default full init (no orientation argument);
+# live rotation only updates channel routing to stay glitch-free.
+if [ $# -eq 0 ]; then
+    amixer -c "$CARD" cset name='Front Left Digital PCM Volume' 428 >/dev/null
+    amixer -c "$CARD" cset name='Front Right Digital PCM Volume' 428 >/dev/null
+    amixer -c "$CARD" cset name='Rear Left Digital PCM Volume' 428 >/dev/null
+    amixer -c "$CARD" cset name='Rear Right Digital PCM Volume' 428 >/dev/null
+    amixer -c "$CARD" cset name='Front Left Analog PCM Volume' 3 >/dev/null
+    amixer -c "$CARD" cset name='Front Right Analog PCM Volume' 3 >/dev/null
+    amixer -c "$CARD" cset name='Rear Left Analog PCM Volume' 3 >/dev/null
+    amixer -c "$CARD" cset name='Rear Right Analog PCM Volume' 3 >/dev/null
+    amixer -c "$CARD" cset name='Front Left Amplifier Mode' SPK >/dev/null 2>&1 || true
+    amixer -c "$CARD" cset name='Front Right Amplifier Mode' SPK >/dev/null 2>&1 || true
+    amixer -c "$CARD" cset name='Rear Left Amplifier Mode' SPK >/dev/null 2>&1 || true
+    amixer -c "$CARD" cset name='Rear Right Amplifier Mode' SPK >/dev/null 2>&1 || true
+fi
+
+amixer -c "$CARD" cset name='Front Left DSP_RX1 Source' "$FL_SLOT" >/dev/null 2>&1 || true
+amixer -c "$CARD" cset name='Front Left DSP_RX2 Source' "$FL_SLOT" >/dev/null 2>&1 || true
+amixer -c "$CARD" cset name='Front Right DSP_RX1 Source' "$FR_SLOT" >/dev/null 2>&1 || true
+amixer -c "$CARD" cset name='Front Right DSP_RX2 Source' "$FR_SLOT" >/dev/null 2>&1 || true
+amixer -c "$CARD" cset name='Rear Left DSP_RX1 Source' "$RL_SLOT" >/dev/null 2>&1 || true
+amixer -c "$CARD" cset name='Rear Left DSP_RX2 Source' "$RL_SLOT" >/dev/null 2>&1 || true
+amixer -c "$CARD" cset name='Rear Right DSP_RX1 Source' "$RR_SLOT" >/dev/null 2>&1 || true
+amixer -c "$CARD" cset name='Rear Right DSP_RX2 Source' "$RR_SLOT" >/dev/null 2>&1 || true
 
 # Use CS35L45 Halo DSP1 speaker protection (DSP_TX1) when firmware is preloaded;
 # otherwise fall back safely to direct ASP_RX1/ASP_RX2 bypass.
-for amp_slot in "Front Left:ASP_RX1" "Front Right:ASP_RX2" "Rear Left:ASP_RX1" "Rear Right:ASP_RX2"; do
+for amp_slot in "Front Left:$FL_SLOT" "Front Right:$FR_SLOT" "Rear Left:$RL_SLOT" "Rear Right:$RR_SLOT"; do
     amp="${amp_slot%:*}"
     slot="${amp_slot#*:}"
     if amixer -c "$CARD" cget name="$amp DSP1 Preload Switch" 2>/dev/null | grep -q 'values=on'; then

@@ -141,6 +141,9 @@ pub fn apply_profile(root: &SysRoot, profile: PowerProfile) -> io::Result<()> {
         let _ = root.write_line(urt, &params.uclamp_min_rt.to_string());
     }
 
+    // 3b. Per-slice cgroup v2 uclamp tiers (background/system caps + session floor)
+    apply_cgroup_uclamp(root, profile);
+
     // 4. cpuidle governor
     if params.cpuidle_teo {
         let gov = "/sys/devices/system/cpu/cpuidle/current_governor";
@@ -202,6 +205,48 @@ fn set_wifi_powersave(on: bool) {
             let _ = Command::new("iw")
                 .args(["dev", iface.trim(), "set", "power_save", mode])
                 .status();
+        }
+    }
+}
+
+/// Apply OEM-inspired cgroup v2 uclamp buckets across system.slice and active
+/// user session/background slices (requires CONFIG_UCLAMP_TASK_GROUP=y).
+pub fn apply_cgroup_uclamp(root: &SysRoot, profile: PowerProfile) {
+    let (sys_max, bg_max, sess_min) = match profile {
+        PowerProfile::Powersave => ("35.00", "20.00", "0.00"),
+        PowerProfile::Balanced => ("50.00", "30.00", "15.00"),
+        PowerProfile::Performance => ("max", "60.00", "20.00"),
+    };
+
+    let sys_node = "/sys/fs/cgroup/system.slice/cpu.uclamp.max";
+    if root.exists(sys_node) {
+        let _ = root.write_line(sys_node, sys_max);
+    }
+
+    let user_slice = root.path("/sys/fs/cgroup/user.slice");
+    let Ok(users) = fs::read_dir(user_slice) else {
+        return;
+    };
+    for u in users.flatten() {
+        let uname = u.file_name().to_string_lossy().to_string();
+        if !uname.starts_with("user-") || !uname.ends_with(".slice") {
+            continue;
+        }
+        let uid = &uname["user-".len()..uname.len() - ".slice".len()];
+        let svc_base = format!("/sys/fs/cgroup/user.slice/{uname}/user@{uid}.service");
+
+        let bg_node = format!("{svc_base}/background.slice/cpu.uclamp.max");
+        if root.exists(&bg_node) {
+            let _ = root.write_line(&bg_node, bg_max);
+        }
+
+        let sess_min_node = format!("{svc_base}/session.slice/cpu.uclamp.min");
+        let sess_max_node = format!("{svc_base}/session.slice/cpu.uclamp.max");
+        if root.exists(&sess_min_node) {
+            if root.exists(&sess_max_node) {
+                let _ = root.write_line(&sess_max_node, "max");
+            }
+            let _ = root.write_line(&sess_min_node, sess_min);
         }
     }
 }

@@ -37,10 +37,40 @@ static int pen_x_min = 0;
 static int pen_x_max = 23575;
 static int pen_y_min = 0;
 static int pen_y_max = 14724;
+/*
+ * Tilt-parallax compensation in digitizer units (100 units/mm) at 90 degrees:
+ * the EMR coil sits behind the physical nib tip and OLED/glass stack, so
+ * tilting the pen shifts the electromagnetic centroid along the tilt vector.
+ * Default 80 (~0.8 mm at 90 deg, ~0.4 mm at typical 30 deg writing angle);
+ * set to 0 via sysfs to disable or tune per preference.
+ */
+static int tilt_parallax_x = 80;
+static int tilt_parallax_y = 80;
 module_param(pen_x_min, int, 0644);
 module_param(pen_x_max, int, 0644);
 module_param(pen_y_min, int, 0644);
 module_param(pen_y_max, int, 0644);
+module_param(tilt_parallax_x, int, 0644);
+module_param(tilt_parallax_y, int, 0644);
+
+/* Q8 fixed-point sin(deg) lookup table for 0..64 degrees: round(256 * sin(d)). */
+static const u8 wez01_sin_q8[65] = {
+	  0,   4,   9,  13,  18,  22,  27,  31,  36,  40,
+	 44,  49,  53,  58,  62,  66,  71,  75,  79,  83,
+	 88,  92,  96, 100, 104, 108, 112, 116, 120, 124,
+	128, 132, 136, 139, 143, 147, 150, 154, 158, 161,
+	165, 168, 171, 175, 178, 181, 184, 187, 190, 193,
+	196, 199, 202, 204, 207, 210, 212, 215, 217, 219,
+	222, 224, 226, 228, 230,
+};
+
+static int wez01_parallax_offset(int tilt_deg, int gain)
+{
+	int deg = min(abs(tilt_deg), 64);
+	int mag = (gain * (int)wez01_sin_q8[deg]) >> 8;
+
+	return tilt_deg >= 0 ? mag : -mag;
+}
 
 #define WEZ01_COM_SURVEY_SCAN		0x2b
 #define WEZ01_COM_SURVEY_EXIT		0x2d
@@ -639,23 +669,28 @@ static irqreturn_t wacom_wez01_irq_handler(int irq, void *dev_id)
 	 */
 	{
 		int px, py;
+		int tx = (s8)data[9];
+		int ty = -(int)(s8)data[8];
 
 		px = get_unaligned_be16(&data[3]);
 		py = w->max_x - get_unaligned_be16(&data[1]);
+		/* Compensate cover-glass + coil-to-nib tilt parallax. */
+		px -= wez01_parallax_offset(tx, READ_ONCE(tilt_parallax_x));
+		py -= wez01_parallax_offset(ty, READ_ONCE(tilt_parallax_y));
 		px = clamp(px, pen_x_min, pen_x_max);
 		py = clamp(py, pen_y_min, pen_y_max);
 		input_report_abs(w->input, ABS_X, px);
 		input_report_abs(w->input, ABS_Y, py);
+		input_report_abs(w->input, ABS_PRESSURE,
+				 ((data[5] & 0x0f) << 8) | data[6]);
+		input_report_abs(w->input, ABS_DISTANCE, data[7]);
+		/*
+		 * Apply the same landscape rotation as X/Y coordinates:
+		 * raw tilt Y (+right) -> ABS_TILT_X, raw tilt X (+up) -> -ABS_TILT_Y.
+		 */
+		input_report_abs(w->input, ABS_TILT_X, tx);
+		input_report_abs(w->input, ABS_TILT_Y, ty);
 	}
-	input_report_abs(w->input, ABS_PRESSURE,
-			 ((data[5] & 0x0f) << 8) | data[6]);
-	input_report_abs(w->input, ABS_DISTANCE, data[7]);
-	/*
-	 * Apply the same landscape rotation as X/Y coordinates:
-	 * raw tilt Y (+right) -> ABS_TILT_X, raw tilt X (+up) -> -ABS_TILT_Y.
-	 */
-	input_report_abs(w->input, ABS_TILT_X, (s8)data[9]);
-	input_report_abs(w->input, ABS_TILT_Y, -(int)(s8)data[8]);
 	input_sync(w->input);
 	w->prox = true;
 	atomic_set(&wez01_pen_proximity, 1);
