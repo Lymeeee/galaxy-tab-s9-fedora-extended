@@ -132,6 +132,7 @@ config VIDEO_HI1337_GTS9U\
 \tdepends on I2C && VIDEO_DEV\
 \tdepends on MEDIA_CONTROLLER\
 \tdepends on OF\
+\tselect V4L2_FWNODE\
 ' drivers/media/i2c/Kconfig
 grep -q 'hi1337_gts9u.o' drivers/media/i2c/Makefile || \
     echo 'obj-$(CONFIG_VIDEO_HI1337_GTS9U)	+= hi1337_gts9u.o' >> drivers/media/i2c/Makefile

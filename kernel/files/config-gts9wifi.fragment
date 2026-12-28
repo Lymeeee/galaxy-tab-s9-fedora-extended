@@ -287,14 +287,19 @@ CONFIG_DRM_DISPLAY_DP_HELPER=y
 CONFIG_DRM_DISPLAY_DSC_HELPER=y
 
 # Cameras: 13 MP rear + 12 MP front Hynix HI1337 with a DW9808 AF actuator.
-# The whole V4L2 camera graph (camss, camcc, CCI) defaults to =m in mainline
-# and this port does not autoload modules, so the visible roots must be =y.
-# CONFIG_VIDEO_QCOM_CAMSS=y's selects pull VIDEOBUF2_DMA_SG/V4L2_FWNODE up too.
-CONFIG_VIDEO_QCOM_CAMSS=y
-CONFIG_I2C_QCOM_CCI=y
-CONFIG_SM_CAMCC_8550=y
-CONFIG_VIDEO_HI1337_GTS9U=y
-CONFIG_VIDEO_DW9808_VCM=y
+# Keep the V4L2 camera stack modular (matching mainline defconfig and
+# CONFIG_VIDEO_QCOM_IRIS=m): when built-in, camss_probe() runs on the early
+# deferred_probe queue *before* ufshcd and msm_dpu have taken over Samsung
+# ABL's active MDSS splash scanout on MMSS_NOC. Its runtime-resume vote on
+# BCM MM0 (0x50030, 2 GB/s) intermittently hangs inside AOP (issued=1,
+# compl=0 -> -ETIMEDOUT), wedging TCS[0] and deadlocking ufshcd/msm_dpu on a
+# black screen. Loading via udev after rootfs mount ensures msm_dpu already
+# owns MDSS/MMCX/MM0 cleanly, and every driver below carries OF modalias.
+CONFIG_VIDEO_QCOM_CAMSS=m
+CONFIG_I2C_QCOM_CCI=m
+CONFIG_SM_CAMCC_8550=m
+CONFIG_VIDEO_HI1337_GTS9U=m
+CONFIG_VIDEO_DW9808_VCM=m
 
 # Netfilter packet queueing, for zapret's nfqws (DPI bypass).  Mainline leaves
 # all three symbols unset, so only zapret's tpws mode could run on this port,
