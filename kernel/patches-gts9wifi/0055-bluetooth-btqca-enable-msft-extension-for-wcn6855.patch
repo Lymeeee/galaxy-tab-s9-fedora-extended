@@ -1,0 +1,31 @@
+Subject: [PATCH] Bluetooth: btqca: enable MSFT extension (0xFD70) for WCN6855
+
+WCN6855 running upstream linux-firmware (qca/wcnhpbtfw21.tlv,
+BTFW.HSP.2.1.0-00660-USB_UART_PATCHZ-6) natively supports Microsoft's
+Bluetooth HCI vendor extension at opcode 0xFD70 with feature mask 0x1F
+(including hardware LE Advertisement Monitor / controller-patterns
+offload) and "MSFT" event prefix.
+
+Register 0xFD70 for QCA_WCN6855 in qca_uart_setup() so BlueZ offloads
+BLE advertisement monitoring to the controller instead of falling back
+to continuous software scanning.
+
+--- a/drivers/bluetooth/btqca.c
++++ b/drivers/bluetooth/btqca.c
+@@ -956,7 +956,7 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
+ 		break;
+ 	}
+ 
+-	/* WCN399x and WCN6750 supports the Microsoft vendor extension with 0xFD70 as the
++	/* WCN399x, WCN6750 and WCN6855 support the Microsoft vendor extension with 0xFD70 as the
+ 	 * VsMsftOpCode.
+ 	 */
+ 	switch (soc_type) {
+@@ -966,6 +966,7 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
+ 	case QCA_WCN3991:
+ 	case QCA_WCN3998:
+ 	case QCA_WCN6750:
++	case QCA_WCN6855:
+ 		hci_set_msft_opcode(hdev, 0xFD70);
+ 		break;
+ 	default:
