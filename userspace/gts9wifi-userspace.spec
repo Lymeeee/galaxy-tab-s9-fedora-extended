@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.26
+Version:        0.18.27
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -456,6 +456,13 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Mon Dec 28 2026 Lymeeee <mr_xunyu@163.com> - 0.18.27-1
+- pipewire/91-gts9wifi-mic-aec.conf: move target.object="gts9wifi_speaker_eq"
+  from ignored playback.props to sink.props (required when monitor.mode=true)
+  and set node.dont-fallback=true on capture.props/sink.props so the internal
+  AEC module never monitors Bluetooth/AirPods outputs or keeps the internal
+  DMIC running while idle.
+
 * Mon Dec 28 2026 Lymeeee <mr_xunyu@163.com> - 0.18.26-1
 - gts9d/spen_remote: scope org.bluez D-Bus match rules to the paired S Pen
   object path namespace (only widening during active pairing), deduplicate
