@@ -127,6 +127,7 @@ struct samsung_pogo {
 static int samsung_pogo_input_event(struct input_dev *input,
 				    unsigned int type, unsigned int code, int value);
 static void samsung_pogo_set_data_irq(struct samsung_pogo *pogo, bool enable);
+static void samsung_pogo_unregister_input(struct samsung_pogo *pogo);
 static void samsung_pogo_release_keys(struct samsung_pogo *pogo);
 static void samsung_pogo_release_touchpad(struct samsung_pogo *pogo);
 

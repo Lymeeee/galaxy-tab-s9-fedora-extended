@@ -25,6 +25,7 @@
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
+#include <linux/spinlock.h>
 #include <linux/sysfs.h>
 #include <linux/timer.h>
 #include <linux/unaligned.h>

@@ -408,6 +408,7 @@ static irqreturn_t fts1ba90a_irq_handler(int irq, void *dev_id)
 static void fts1ba90a_read_events(struct fts1ba90a *ts)
 {
 	u8 cmd = FTS_READ_ONE_EVENT;
+	bool suppressed = false;
 	int count, i, ret;
 
 	ret = fts1ba90a_read(ts, &cmd, 1, ts->events, FTS_EVENT_SIZE);
@@ -427,8 +428,6 @@ static void fts1ba90a_read_events(struct fts1ba90a *ts)
 		if (ret)
 			count = 1;
 	}
-
-	bool suppressed = false;
 
 	for (i = 0; i < count; i++) {
 		const u8 *ev = ts->events + i * FTS_EVENT_SIZE;

@@ -18,6 +18,7 @@
 #include <linux/kstrtox.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
+#include <linux/mutex.h>
 #include <linux/power_supply.h>
 #include <linux/suspend.h>
 #include <linux/sysfs.h>
