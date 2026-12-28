@@ -1,17 +1,18 @@
 #!/usr/bin/python3
 # SPDX-License-Identifier: MIT
 """
-Import the OEM Samsung Chromatix colour matrices for the HI1337 camera.
+Import the OEM Samsung Chromatix colour matrices, Planckian AWB reference
+points, and 2D 17x13 lens shading meshes for the HI1337 cameras.
 
 The stock vendor partition ships per-model tuning blobs under
 /vendor/lib64/camera.  They are QTI Chromatix "Parameter Parser V3.5.1"
-descriptors with a 60-byte node table.  The colour-correction node
-(mod_cc14_trigger_data) carries one 3x3 matrix per colour-temperature
-range; this helper extracts those matrices and writes the libcamera
-software-ISP tuning file for the HI1337.
+descriptors with a 60-byte node table.  This helper extracts:
+  - 3x3 colour-correction matrices (mod_cc14_trigger_data / mod_cc13_trigger_data)
+  - 10-point Planckian AWB locus (refPtV1 scaled by MWBGainV1)
+  - 4-CT 17x13 per-channel 2D LSC meshes (mod_lsc42_trigger_data)
 
-The operation is read-only on /vendor and only replaces the libcamera
-tuning file, so it does not need a kernel or libcamera update.
+When updating an existing libcamera tuning file, all non-CCM scalar AWB/LSC/Agc
+parameters (including any user-tuned AWB bias from Tab9 Settings) are preserved.
 """
 
 import argparse
@@ -19,6 +20,7 @@ import datetime
 import hashlib
 import math
 import os
+import re
 import shutil
 import struct
 import sys
@@ -55,6 +57,51 @@ DESCRIPTORS = {
     ),
 }
 CCM_NODE_NAMES = ("mod_cc14_trigger_data", "mod_cc13_trigger_data")
+LSC_NODE_NAMES = ("mod_lsc42_trigger_data",)
+LSC_W = 17
+LSC_H = 13
+LSC_SIZE = LSC_W * LSC_H
+REF_PT_CTS = (10000, 7500, 6500, 5000, 4100, 4000, 3500, 2856, 2300, 2000)
+
+DEFAULT_AWB_PARAMS = {
+    "rear": (
+        ("awbEmaAlpha", "0.22"),
+        ("rGainScale", "1.02"),
+        ("bGainScale", "0.96"),
+        ("maxBlueGain", "2.4"),
+        ("minRbProduct", "2.95"),
+        ("minRedGain", "1.15"),
+        ("lscK1", "0.85"),
+        ("lscK2", "0.25"),
+        ("lscMaxGain", "1.45"),
+        ("lscMaxLumaGain", "1.85"),
+    ),
+    "front": (
+        ("awbEmaAlpha", "0.22"),
+        ("rGainScale", "1.02"),
+        ("bGainScale", "0.95"),
+        ("maxBlueGain", "2.4"),
+        ("minRbProduct", "2.95"),
+        ("minRedGain", "1.15"),
+        ("lscK1", "0.0"),
+        ("lscK2", "0.60"),
+        ("lscMaxGain", "1.38"),
+        ("lscMaxLumaGain", "1.65"),
+    ),
+}
+
+DEFAULT_AGC_PARAMS = {
+    "rear": (
+        ("targetSrgb", "0.45"),
+        ("highlightGuardRatio", "0.05"),
+        ("antiBandingHz", "50"),
+    ),
+    "front": (
+        ("targetSrgb", "0.47"),
+        ("highlightGuardRatio", "0.05"),
+        ("antiBandingHz", "50"),
+    ),
+}
 
 
 class CalibrationError(Exception):
@@ -162,6 +209,179 @@ def collect_ccms(nodes, root_id):
     return pairs
 
 
+def extract_ref_points(nodes):
+    """Extract module-scaled Planckian (rg, bg, ct) points from refPtV1 + MWBGainV1."""
+    ref_payload = None
+    mwb_payload = None
+    for _nid, (name, payload) in nodes.items():
+        if name == "refPtV1" and len(payload) >= 24 + len(REF_PT_CTS) * 8:
+            ref_payload = payload
+        elif name == "MWBGainV1" and len(payload) >= 24 + 36:
+            mwb_payload = payload
+    if ref_payload is None:
+        return []
+
+    raw_floats = struct.unpack_from("<%df" % (len(REF_PT_CTS) * 2), ref_payload, 24)
+    pairs = []
+    for idx, ct in enumerate(REF_PT_CTS):
+        rg = raw_floats[idx * 2]
+        bg = raw_floats[idx * 2 + 1]
+        if not (math.isfinite(rg) and math.isfinite(bg)) or rg <= 0.05 or bg <= 0.05:
+            return []
+        pairs.append((rg, bg, ct))
+
+    r_scale = 1.0
+    b_scale = 1.0
+    if mwb_payload is not None:
+        mwb = struct.unpack_from("<9f", mwb_payload, 24)
+        d65_r_gain = mwb[6]
+        d65_b_gain = mwb[8]
+        d65_ref = pairs[2]  # 6500K reference point
+        if (math.isfinite(d65_r_gain) and math.isfinite(d65_b_gain) and
+                0.5 < d65_r_gain < 6.0 and 0.5 < d65_b_gain < 6.0):
+            r_scale = (1.0 / d65_r_gain) / d65_ref[0]
+            b_scale = (1.0 / d65_b_gain) / d65_ref[1]
+
+    scaled = [(rg * r_scale, bg * b_scale, ct) for rg, bg, ct in pairs]
+    scaled.sort(key=lambda item: item[2])
+    return scaled
+
+
+def _resample_plane(plane, u0, u1, v0, v1):
+    """Bilinearly resample a 17x13 LSC plane onto normalized crop [u0..u1]x[v0..v1]."""
+    out = [0.0] * LSC_SIZE
+    for row in range(LSC_H):
+        v = v0 + (v1 - v0) * (row / float(LSC_H - 1))
+        gy = v * (LSC_H - 1)
+        y0 = max(0, min(LSC_H - 1, int(math.floor(gy))))
+        y1 = min(LSC_H - 1, y0 + 1)
+        wy = gy - y0
+        for col in range(LSC_W):
+            u = u0 + (u1 - u0) * (col / float(LSC_W - 1))
+            gx = u * (LSC_W - 1)
+            x0 = max(0, min(LSC_W - 1, int(math.floor(gx))))
+            x1 = min(LSC_W - 1, x0 + 1)
+            wx = gx - x0
+            p00 = plane[y0 * LSC_W + x0]
+            p10 = plane[y0 * LSC_W + x1]
+            p01 = plane[y1 * LSC_W + x0]
+            p11 = plane[y1 * LSC_W + x1]
+            top = p00 * (1.0 - wx) + p10 * wx
+            bot = p01 * (1.0 - wx) + p11 * wx
+            out[row * LSC_W + col] = top * (1.0 - wy) + bot * wy
+    return out
+
+
+def _lsc_planes_from_region(payload, crop_front=False):
+    """Parse 4x221 float LSC planes (R, Gr, Gb, B) and return center-normalized (r, g, b)."""
+    if len(payload) < LSC_SIZE * 4 * 4:
+        return None
+    vals = struct.unpack_from("<%df" % (LSC_SIZE * 4), payload, 0)
+    if any(not math.isfinite(v) or v <= 0.1 or v > 20.0 for v in vals):
+        return None
+    r_plane = list(vals[0:LSC_SIZE])
+    gr_plane = vals[LSC_SIZE:LSC_SIZE * 2]
+    gb_plane = vals[LSC_SIZE * 2:LSC_SIZE * 3]
+    b_plane = list(vals[LSC_SIZE * 3:LSC_SIZE * 4])
+    g_plane = [0.5 * (a + b) for a, b in zip(gr_plane, gb_plane)]
+
+    if crop_front:
+        # Front active sensor 3408x2556 is an exact center crop of 4128x3096.
+        u0, u1 = 360.0 / 4128.0, 3768.0 / 4128.0
+        v0, v1 = 270.0 / 3096.0, 2826.0 / 3096.0
+        r_plane = _resample_plane(r_plane, u0, u1, v0, v1)
+        g_plane = _resample_plane(g_plane, u0, u1, v0, v1)
+        b_plane = _resample_plane(b_plane, u0, u1, v0, v1)
+
+    center = (LSC_H // 2) * LSC_W + (LSC_W // 2)
+    r_c = max(r_plane[center], 1e-4)
+    g_c = max(g_plane[center], 1e-4)
+    b_c = max(b_plane[center], 1e-4)
+    r_norm = [v / r_c for v in r_plane]
+    g_norm = [v / g_c for v in g_plane]
+    b_norm = [v / b_c for v in b_plane]
+    if max(g_norm) < 1.05:
+        return None
+    return r_norm, g_norm, b_norm
+
+
+def extract_lsc_meshes(nodes, sensor="rear"):
+    """Extract CT-keyed 17x13 (r, g, b) LSC meshes from mod_lsc42_trigger_data."""
+    crop_front = (sensor == "front")
+    best_by_ct = {}
+
+    for root_id, (name, payload) in sorted(nodes.items()):
+        if name not in LSC_NODE_NAMES or not payload or len(payload) % 24:
+            continue
+
+        leaves = []
+        seen = set()
+
+        def walk(tid, ranges, depth):
+            if depth > 6 or tid in seen:
+                return
+            seen.add(tid)
+            tname, tpay = nodes.get(tid, ("", b""))
+            if tname != "trigger" or not tpay or len(tpay) % 24:
+                return
+            for off in range(0, len(tpay), 24):
+                lo, hi = struct.unpack_from("<2f", tpay, off)
+                _z, sub, cnt, reg = struct.unpack_from("<4I", tpay, off + 8)
+                cur = ranges + [(lo, hi)]
+                if cnt == 1 and reg in nodes:
+                    rname, rpay = nodes[reg]
+                    if rname == "region" and len(rpay) >= LSC_SIZE * 4 * 4:
+                        leaves.append((cur, rpay))
+                if sub:
+                    walk(sub, cur, depth + 1)
+
+        for off in range(0, len(payload), 24):
+            lo, hi = struct.unpack_from("<2f", payload, off)
+            _z, sub, _cnt, _reg = struct.unpack_from("<4I", payload, off + 8)
+            walk(sub, [(lo, hi)], 1)
+
+        # Group leaves by CT range, preferring normal indoor lux (~220..360) and low gain.
+        cand = {}
+        for ranges, rpay in leaves:
+            ct_range = None
+            lux_range = None
+            gain_lo = 0.0
+            for lo, hi in ranges:
+                if hi >= 3000.0 and lo <= 8000.0:
+                    ct_range = (lo, hi)
+                elif 150.0 <= hi <= 1000.0 and lo >= 1.0:
+                    lux_range = (lo, hi)
+                elif hi <= 260.0 and lo >= 0.0:
+                    gain_lo = lo
+            if ct_range is None or (ct_range[0] <= 10.0 and ct_range[1] >= 9000.0):
+                continue
+
+            lo_ct, hi_ct = ct_range
+            if hi_ct <= 3400.0:
+                ct = 2875
+            elif hi_ct <= 4300.0:
+                ct = 4000
+            elif hi_ct <= 5900.0:
+                ct = 5100
+            else:
+                ct = 7500
+
+            # Rank: prefer indoor lux band (200..380) and low-gain branch (gain_lo < 10).
+            lux_mid = (lux_range[0] + lux_range[1]) * 0.5 if lux_range else 300.0
+            score = abs(lux_mid - 290.0) + (0.0 if gain_lo < 10.0 else 500.0)
+            if ct not in cand or score < cand[ct][0]:
+                planes = _lsc_planes_from_region(rpay, crop_front=crop_front)
+                if planes is not None:
+                    cand[ct] = (score, planes)
+
+        if len(cand) > len(best_by_ct):
+            best_by_ct = {ct: planes for ct, (_sc, planes) in cand.items()}
+        if len(best_by_ct) >= 4:
+            break
+
+    return sorted(best_by_ct.items(), key=lambda item: item[0])
+
+
 def extract(path):
     """Return (sha256, [(ct, matrix)]) for the best CCM tree in path."""
     with open(path, "rb") as stream:
@@ -196,7 +416,63 @@ def extract(path):
     return digest, unique
 
 
-def render_yaml(path, digest, points):
+def extract_all(path, sensor="rear"):
+    """Return (sha256, ccms, ref_points, lsc_meshes) from a Chromatix descriptor."""
+    with open(path, "rb") as stream:
+        blob = stream.read()
+    digest = hashlib.sha256(blob).hexdigest()
+    nodes = descriptor_nodes(blob)
+    _digest, ccms = extract(path)
+    ref_points = extract_ref_points(nodes)
+    lsc_meshes = extract_lsc_meshes(nodes, sensor=sensor)
+    return digest, ccms, ref_points, lsc_meshes
+
+
+def parse_existing_scalars(yaml_text):
+    """Parse scalar keys under Awb: and Agc: from an existing tuning YAML."""
+    awb = {}
+    agc = {}
+    section = None
+    scalar_re = re.compile(r"^      ([A-Za-z0-9_]+):\s*([^\s#]+)\s*(?:#.*)?$")
+    for line in yaml_text.splitlines():
+        if line.startswith("  - "):
+            name = line[4:].split(":", 1)[0].strip()
+            section = name
+            continue
+        if section in ("Awb", "Agc"):
+            match = scalar_re.match(line)
+            if match:
+                key, val = match.group(1), match.group(2)
+                if key not in ("algorithm", "refPoints", "lscMeshes"):
+                    if section == "Awb":
+                        awb[key] = val
+                    else:
+                        agc[key] = val
+    return awb, agc
+
+
+def _format_plane(indent, label, values):
+    lines = []
+    for row in range(LSC_H):
+        chunk = ", ".join("%.3f" % v for v in values[row * LSC_W:(row + 1) * LSC_W])
+        if row == 0:
+            prefix = "%s%s: [ " % (indent, label)
+        else:
+            prefix = "%s%s    " % (indent, " " * len(label))
+        suffix = " ]" if row == LSC_H - 1 else ","
+        lines.append("%s%s%s" % (prefix, chunk, suffix))
+    return lines
+
+
+def render_yaml(path, digest, points, sensor=None, ref_points=None,
+                lsc_meshes=None, existing_yaml=None):
+    profile = "front" if sensor in ("front", "front-full") else "rear"
+    awb_defaults = DEFAULT_AWB_PARAMS[profile]
+    agc_defaults = DEFAULT_AGC_PARAMS[profile]
+    saved_awb, saved_agc = (
+        parse_existing_scalars(existing_yaml) if existing_yaml else ({}, {})
+    )
+
     lines = [
         "# SPDX-License-Identifier: CC0-1.0",
         "%YAML 1.1",
@@ -209,9 +485,35 @@ def render_yaml(path, digest, points):
         "  - BlackLevel:",
         "  - Awb:",
         "      algorithm: grey",
+    ]
+
+    # Preserve existing AWB/LSC scalars (e.g. user tuning) or emit sensor defaults.
+    emitted_awb = set()
+    for key, default_val in awb_defaults:
+        val = saved_awb.get(key, default_val)
+        lines.append("      %s: %s" % (key, val))
+        emitted_awb.add(key)
+    for key, val in saved_awb.items():
+        if key not in emitted_awb:
+            lines.append("      %s: %s" % (key, val))
+
+    if ref_points:
+        lines.append("      refPoints:")
+        for rg, bg, ct in ref_points:
+            lines.append("        - [ %.4f, %.4f, %d ]" % (rg, bg, int(ct)))
+
+    if lsc_meshes:
+        lines.append("      lscMeshes:")
+        for ct, (r_plane, g_plane, b_plane) in lsc_meshes:
+            lines.append("        - ct: %d" % int(ct))
+            lines.extend(_format_plane("          ", "r", r_plane))
+            lines.extend(_format_plane("          ", "g", g_plane))
+            lines.extend(_format_plane("          ", "b", b_plane))
+
+    lines.extend([
         "  - Ccm:",
         "      ccms:",
-    ]
+    ])
     for ct, matrix in points:
         lines.extend([
             "        - ct: %d" % ct,
@@ -223,7 +525,21 @@ def render_yaml(path, digest, points):
             (matrix[6], matrix[7], matrix[8]),
             "          offsets: [ 0, 0, 0 ]",
         ])
-    lines.extend(["  - Adjust:", "  - Agc:", "...", ""])
+
+    lines.extend([
+        "  - Adjust:",
+        "  - Agc:",
+    ])
+    emitted_agc = set()
+    for key, default_val in agc_defaults:
+        val = saved_agc.get(key, default_val)
+        lines.append("      %s: %s" % (key, val))
+        emitted_agc.add(key)
+    for key, val in saved_agc.items():
+        if key not in emitted_agc:
+            lines.append("      %s: %s" % (key, val))
+
+    lines.extend(["...", ""])
     return "\n".join(lines)
 
 
@@ -296,24 +612,36 @@ def main():
         for sensor in sensors:
             try:
                 path = args.input or find_descriptor(sensor)
-                digest, points = extract(path)
-                yaml_text = render_yaml(path, digest, points)
+                digest, points, ref_points, lsc_meshes = extract_all(
+                    path, sensor=sensor)
+                existing_yaml = None
+                primary_target = TARGETS[sensor][0]
+                if os.path.isfile(primary_target):
+                    try:
+                        with open(primary_target, "r", encoding="utf-8") as f:
+                            existing_yaml = f.read()
+                    except OSError:
+                        existing_yaml = None
+                yaml_text = render_yaml(
+                    path, digest, points, sensor=sensor,
+                    ref_points=ref_points, lsc_meshes=lsc_meshes,
+                    existing_yaml=existing_yaml)
             except CalibrationError as error:
                 if len(sensors) == 1 or args.input:
                     raise
                 print("跳过 %s 相机：%s" % (sensor, error), file=sys.stderr)
                 continue
-            results.append((sensor, path, points, yaml_text))
+            results.append((sensor, path, points, ref_points, lsc_meshes, yaml_text))
 
         if not results:
             raise CalibrationError("没有可导入的相机调校")
         if args.output:
             with open(args.output, "w", encoding="utf-8") as stream:
-                stream.write(results[0][3])
+                stream.write(results[0][5])
             print("已写入 %s" % args.output)
             return 0
         if args.dry_run:
-            for sensor, path, _points, yaml_text in results:
+            for sensor, path, _points, _rp, _lsc, yaml_text in results:
                 sys.stdout.write("# %s: %s\n" % (sensor, path))
                 sys.stdout.write(yaml_text)
             return 0
@@ -321,12 +649,24 @@ def main():
             print("需要 root 权限；请通过 pkexec 或 sudo 运行。", file=sys.stderr)
             return 1
 
-        for sensor, path, points, yaml_text in results:
+        for sensor, path, points, ref_points, lsc_meshes, yaml_text in results:
             print("已从 %s" % path)
-            print("提取 %d 组 CCM：色温 %s" %
-                  (len(points), ", ".join(str(ct) for ct, _ in points)))
+            print("提取 %d 组 CCM（色温 %s），%d 个 Planckian 参考点，%d 组 2D LSC 网格" %
+                  (len(points), ", ".join(str(ct) for ct, _ in points),
+                   len(ref_points), len(lsc_meshes)))
             for target in TARGETS[sensor]:
-                backup, generated = install(yaml_text, target)
+                existing_yaml = None
+                if os.path.isfile(target):
+                    try:
+                        with open(target, "r", encoding="utf-8") as f:
+                            existing_yaml = f.read()
+                    except OSError:
+                        existing_yaml = None
+                target_yaml = render_yaml(
+                    path, digest, points, sensor=sensor,
+                    ref_points=ref_points, lsc_meshes=lsc_meshes,
+                    existing_yaml=existing_yaml)
+                backup, generated = install(target_yaml, target)
                 print("写入 %s" % target)
                 if backup:
                     print("备份 %s" % backup)

@@ -1,0 +1,1414 @@
+diff --git a/include/libcamera/internal/software_isp/debayer_params.h b/include/libcamera/internal/software_isp/debayer_params.h
+index cacd7c3..29deb66 100644
+--- a/include/libcamera/internal/software_isp/debayer_params.h
++++ b/include/libcamera/internal/software_isp/debayer_params.h
+@@ -10,6 +10,7 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <stdint.h>
+ 
+ #include "libcamera/internal/matrix.h"
+@@ -18,6 +19,10 @@
+ namespace libcamera {
+ 
+ struct DebayerParams {
++	static constexpr unsigned int kLscWidth = 17;
++	static constexpr unsigned int kLscHeight = 13;
++	static constexpr unsigned int kLscSize = kLscWidth * kLscHeight;
++
+ 	Matrix<float, 3, 3> combinedMatrix = { { 1.0, 0.0, 0.0,
+ 						 0.0, 1.0, 0.0,
+ 						 0.0, 0.0, 1.0 } };
+@@ -26,9 +31,14 @@ struct DebayerParams {
+ 	float contrastExp = 1.0;
+ 	RGB<float> gains = RGB<float>({ 1.0, 1.0, 1.0 });
+ 	float analogueGain = 1.0;
++	float chromaSat = 1.0;
+ 	float lscK1 = 0.0;
+ 	float lscK2 = 0.0;
+ 	float lscMaxGain = 1.0;
++	bool lscMeshValid = false;
++	float lscMeshMin = 1.0;
++	float lscMeshScale = 0.0;
++	std::array<uint8_t, kLscSize * 3> lscMesh{};
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/include/libcamera/internal/software_isp/swisp_stats.h b/include/libcamera/internal/software_isp/swisp_stats.h
+index 606bdf9..a03febe 100644
+--- a/include/libcamera/internal/software_isp/swisp_stats.h
++++ b/include/libcamera/internal/software_isp/swisp_stats.h
+@@ -62,6 +62,19 @@ struct SwIspStats {
+ 	uint64_t centerSumG;
+ 	uint64_t centerSumB;
+ 	uint64_t centerSamples;
++	/**
++	 * \brief 16x12 spatial grid of unclipped colour sums for Planckian AWB
++	 */
++	static constexpr unsigned int kGridCols = 16;
++	static constexpr unsigned int kGridRows = 12;
++	static constexpr unsigned int kGridCells = kGridCols * kGridRows;
++	struct GridCell {
++		uint64_t sumR;
++		uint64_t sumG;
++		uint64_t sumB;
++		uint32_t samples;
++	};
++	std::array<GridCell, kGridCells> awbGrid;
+ 	/**
+ 	 * \brief Number of bins in the yHistogram
+ 	 */
+diff --git a/src/ipa/simple/algorithms/awb.cpp b/src/ipa/simple/algorithms/awb.cpp
+index 50a40ba..f89f350 100644
+--- a/src/ipa/simple/algorithms/awb.cpp
++++ b/src/ipa/simple/algorithms/awb.cpp
+@@ -41,20 +41,208 @@ int Awb::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
+ 		tuningData["lscK2"].get<double>().value_or(0.0));
+ 	lscMaxGain_ = static_cast<float>(
+ 		tuningData["lscMaxGain"].get<double>().value_or(1.0));
++	lscMaxLumaGain_ = std::clamp(static_cast<float>(
++		tuningData["lscMaxLumaGain"].get<double>().value_or(1.85)), 1.05f, 3.5f);
+ 	minRbProduct_ = static_cast<float>(
+ 		tuningData["minRbProduct"].get<double>().value_or(2.75));
+ 	minRedGain_ = static_cast<float>(
+ 		tuningData["minRedGain"].get<double>().value_or(1.15));
+ 
++	refPoints_.clear();
++	const ValueNode &refNode = tuningData["refPoints"];
++	if (refNode.isList()) {
++		for (const ValueNode &pt : refNode.asList()) {
++			if (!pt.isList() || pt.size() < 3)
++				continue;
++			auto rg = pt[0].get<double>();
++			auto bg = pt[1].get<double>();
++			auto ct = pt[2].get<double>();
++			if (rg && bg && ct && *rg > 0.05 && *bg > 0.05 && *ct >= 1000.0) {
++				refPoints_.push_back({
++					static_cast<float>(*rg),
++					static_cast<float>(*bg),
++					static_cast<float>(*ct),
++				});
++			}
++		}
++		std::sort(refPoints_.begin(), refPoints_.end(),
++			  [](const RefPoint &a, const RefPoint &b) {
++				  return a.ct < b.ct;
++			  });
++	}
++
++	lscMeshes_.clear();
++	const ValueNode &meshNode = tuningData["lscMeshes"];
++	if (meshNode.isList()) {
++		auto readPlane = [](const ValueNode &arr,
++				    std::array<float, DebayerParams::kLscSize> &dst) -> bool {
++			if (!arr.isList() || arr.size() != DebayerParams::kLscSize)
++				return false;
++			unsigned int idx = 0;
++			for (const ValueNode &v : arr.asList()) {
++				auto d = v.get<double>();
++				if (!d || *d <= 0.0)
++					return false;
++				dst[idx++] = static_cast<float>(*d);
++			}
++			return idx == DebayerParams::kLscSize;
++		};
++		for (const ValueNode &entry : meshNode.asList()) {
++			auto ct = entry["ct"].get<double>();
++			if (!ct)
++				continue;
++			LscMeshEntry m{};
++			m.ct = static_cast<float>(*ct);
++			if (readPlane(entry["r"], m.r) &&
++			    readPlane(entry["g"], m.g) &&
++			    readPlane(entry["b"], m.b))
++				lscMeshes_.push_back(m);
++		}
++		std::sort(lscMeshes_.begin(), lscMeshes_.end(),
++			  [](const LscMeshEntry &a, const LscMeshEntry &b) {
++				  return a.ct < b.ct;
++			  });
++	}
++
+ 	return 0;
+ }
+ 
++float Awb::planckianDistanceSq(float rg, float bg, float *nearestCt) const
++{
++	if (refPoints_.empty()) {
++		if (nearestCt)
++			*nearestCt = 5000.0f;
++		return 0.0f;
++	}
++	if (refPoints_.size() == 1) {
++		if (nearestCt)
++			*nearestCt = refPoints_[0].ct;
++		float dr = rg - refPoints_[0].rg;
++		float db = bg - refPoints_[0].bg;
++		return dr * dr + db * db;
++	}
++
++	float bestD2 = 1e9f;
++	float bestCt = 5000.0f;
++	for (std::size_t i = 0; i + 1 < refPoints_.size(); i++) {
++		const RefPoint &a = refPoints_[i];
++		const RefPoint &b = refPoints_[i + 1];
++		float vx = b.rg - a.rg;
++		float vy = b.bg - a.bg;
++		float len2 = vx * vx + vy * vy;
++		float t = 0.0f;
++		if (len2 > 1e-8f) {
++			t = ((rg - a.rg) * vx + (bg - a.bg) * vy) / len2;
++			t = std::clamp(t, 0.0f, 1.0f);
++		}
++		float px = a.rg + t * vx;
++		float py = a.bg + t * vy;
++		float dr = rg - px;
++		float db = bg - py;
++		float d2 = dr * dr + db * db;
++		if (d2 < bestD2) {
++			bestD2 = d2;
++			bestCt = a.ct + t * (b.ct - a.ct);
++		}
++	}
++	if (nearestCt)
++		*nearestCt = bestCt;
++	return bestD2;
++}
++
++void Awb::buildLscMesh(float ct, float again)
++{
++	if (lscMeshes_.empty()) {
++		lscCacheValid_ = false;
++		return;
++	}
++
++	/* Locate bracketing CT meshes and interpolate linearly. */
++	std::size_t lo = 0;
++	std::size_t hi = 0;
++	float alpha = 0.0f;
++	if (ct <= lscMeshes_.front().ct) {
++		lo = hi = 0;
++	} else if (ct >= lscMeshes_.back().ct) {
++		lo = hi = lscMeshes_.size() - 1;
++	} else {
++		for (std::size_t i = 0; i + 1 < lscMeshes_.size(); i++) {
++			if (ct >= lscMeshes_[i].ct && ct <= lscMeshes_[i + 1].ct) {
++				lo = i;
++				hi = i + 1;
++				float span = lscMeshes_[hi].ct - lscMeshes_[lo].ct;
++				alpha = (span > 1.0f) ? (ct - lscMeshes_[lo].ct) / span : 0.0f;
++				break;
++			}
++		}
++	}
++
++	const LscMeshEntry &mLo = lscMeshes_[lo];
++	const LscMeshEntry &mHi = lscMeshes_[hi];
++
++	/*
++	 * Factor OEM 2D LSC into luminance gain (G) and per-channel color shading
++	 * ratios (R/G, B/G). Preserve 100% of the OEM R/G and B/G color shading
++	 * ratios at all ISOs so corners never develop green/magenta casts, while
++	 * softly shouldering and ISO-attenuating luminance gain so high-ISO
++	 * corners stay clean and noise-free.
++	 */
++	const float gainT = std::clamp(
++		static_cast<float>(std::log2(std::max(again, 1.0f)) / std::log2(12.0)),
++		0.0f, 1.0f);
++	const float lumaStrength = 1.0f - 0.62f * gainT;
++	const float maxLuma = 1.0f + (lscMaxLumaGain_ - 1.0f) * lumaStrength;
++	const float maxDelta = std::max(maxLuma - 1.0f, 0.05f);
++
++	std::array<float, DebayerParams::kLscSize * 3> rgb{};
++	float minVal = 1e9f;
++	float maxVal = 0.0f;
++
++	for (unsigned int i = 0; i < DebayerParams::kLscSize; i++) {
++		float rawR = mLo.r[i] * (1.0f - alpha) + mHi.r[i] * alpha;
++		float rawG = mLo.g[i] * (1.0f - alpha) + mHi.g[i] * alpha;
++		float rawB = mLo.b[i] * (1.0f - alpha) + mHi.b[i] * alpha;
++
++		float safeG = std::max(rawG, 0.1f);
++		float ratioR = std::clamp(rawR / safeG, 0.75f, 1.45f);
++		float ratioB = std::clamp(rawB / safeG, 0.75f, 1.45f);
++
++		/* Smooth hyperbolic shoulder on excess luminance gain above 1.0. */
++		float excess = std::max(safeG - 1.0f, 0.0f) * lumaStrength;
++		float lumaGain = 1.0f + (excess * maxDelta) / (excess + maxDelta);
++
++		float gR = lumaGain * ratioR;
++		float gG = lumaGain;
++		float gB = lumaGain * ratioB;
++
++		rgb[i * 3 + 0] = gR;
++		rgb[i * 3 + 1] = gG;
++		rgb[i * 3 + 2] = gB;
++
++		minVal = std::min({ minVal, gR, gG, gB });
++		maxVal = std::max({ maxVal, gR, gG, gB });
++	}
++
++	float scale = std::max(maxVal - minVal, 1e-3f);
++	for (unsigned int i = 0; i < DebayerParams::kLscSize * 3; i++) {
++		float norm = std::clamp((rgb[i] - minVal) / scale, 0.0f, 1.0f);
++		lscMeshQuant_[i] = static_cast<uint8_t>(std::lround(norm * 255.0f));
++	}
++
++	lscMeshMin_ = minVal;
++	lscMeshScale_ = scale;
++	lscCachedCt_ = ct;
++	lscCachedGain_ = again;
++	lscCacheValid_ = true;
++}
++
+ int Awb::configure(IPAContext &context,
+ 		   [[maybe_unused]] const IPAConfigInfo &configInfo)
+ {
+ 	auto &gains = context.activeState.awb.gains;
+ 	gains = { { 1.0, 1.0, 1.0 } };
+ 	initialized_ = false;
++	lscCacheValid_ = false;
+ 
+ 	return 0;
+ }
+@@ -71,6 +259,23 @@ void Awb::prepare(IPAContext &context,
+ 	params->lscK1 = lscK1_;
+ 	params->lscK2 = lscK2_;
+ 	params->lscMaxGain = lscMaxGain_;
++
++	if (!lscMeshes_.empty()) {
++		const float ct = static_cast<float>(context.activeState.awb.temperatureK);
++		const float again = static_cast<float>(std::max(context.activeState.agc.again, 1.0));
++		if (!lscCacheValid_ ||
++		    std::abs(ct - lscCachedCt_) >= 100.0f ||
++		    std::abs(again - lscCachedGain_) >= 0.25f * std::max(lscCachedGain_, 1.0f))
++			buildLscMesh(ct, again);
++
++		params->lscMeshValid = lscCacheValid_;
++		params->lscMeshMin = lscMeshMin_;
++		params->lscMeshScale = lscMeshScale_;
++		params->lscMesh = lscMeshQuant_;
++	} else {
++		params->lscMeshValid = false;
++		params->lscMeshScale = 0.0f;
++	}
+ }
+ 
+ void Awb::process(IPAContext &context,
+@@ -88,59 +293,85 @@ void Awb::process(IPAContext &context,
+ 	if (!stats->valid)
+ 		return;
+ 
+-	/*
+-	 * Black level must be subtracted to get the correct AWB ratios, they
+-	 * would be off if they were computed from the whole brightness range
+-	 * rather than from the sensor range.
+-	 */
+ 	const uint64_t nPixels = std::accumulate(
+ 		histogram.begin(), histogram.end(), uint64_t(0));
+ 	const uint64_t nUnclipped = stats->unclippedSamples;
+ 	const uint64_t minValid = 1;
+ 
+-	/*
+-	 * Clipped highlights (bright lamps, specular reflections) saturate the
+-	 * channels at different levels and dominate a grey-world average,
+-	 * tinting the whole scene.  Prefer the average of the samples below the
+-	 * saturation threshold.  If too few samples qualify, the frame is
+-	 * mostly clipped: keep the previous gains instead of following the
+-	 * clipped light.
+-	 */
+ 	if (nUnclipped * 8 < nPixels)
+ 		return;
+ 
+ 	const uint64_t offset = blackLevel * nUnclipped;
+-	/*
+-	 * Make sure the sums are at least minValid, while preventing unsigned
+-	 * integer underflow.
+-	 */
+ 	const RGB<uint64_t> sum =
+ 		stats->sumUnclipped_.max(offset + minValid) - offset;
+ 
++	/* Global unclipped grey-world baseline. */
++	const float gwR = sum.r() <= sum.g() / 4 ? 4.0f : static_cast<float>(sum.g()) / sum.r();
++	const float gwB = sum.b() <= sum.g() / 4 ? 4.0f : static_cast<float>(sum.g()) / sum.b();
++
++	float rawR = gwR;
++	float rawB = gwB;
++
+ 	/*
+-	 * Calculate red and blue gains for AWB.
+-	 * Apply optional per-camera tuning bias/limits (e.g. to counter
+-	 * grey-world blue shift on front selfie cameras) and clamp gains.
++	 * 16x12 spatial grid Planckian-locus AWB: evaluate each tile's raw (R/G, B/G)
++	 * chromaticity against Samsung's factory-calibrated HI1337 illuminant curve.
++	 * Neutral surfaces (white/grey walls, paper, clouds, neutral highlights) lie
++	 * near the locus and dominate, while strongly coloured objects (wood desks,
++	 * foliage, skin) are smoothly suppressed.
+ 	 */
+-	const float rawR = sum.r() <= sum.g() / 4 ? 4.0f : static_cast<float>(sum.g()) / sum.r();
+-	const float rawB = sum.b() <= sum.g() / 4 ? 4.0f : static_cast<float>(sum.g()) / sum.b();
++	if (refPoints_.size() >= 2) {
++		constexpr float kSigma = 0.11f;
++		constexpr float kInvTwoSigma2 = 1.0f / (2.0f * kSigma * kSigma);
++		double wSum = 0.0;
++		double wRg = 0.0;
++		double wBg = 0.0;
++
++		for (const auto &cell : stats->awbGrid) {
++			if (cell.samples < 8)
++				continue;
++			double n = static_cast<double>(cell.samples);
++			double rMean = static_cast<double>(cell.sumR) / n - blackLevel;
++			double gMean = static_cast<double>(cell.sumG) / n - blackLevel;
++			double bMean = static_cast<double>(cell.sumB) / n - blackLevel;
++			if (gMean < 8.0 || rMean < 2.0 || bMean < 2.0)
++				continue;
++
++			float rg = static_cast<float>(rMean / gMean);
++			float bg = static_cast<float>(bMean / gMean);
++			float d2 = planckianDistanceSq(rg, bg);
++			float wDist = std::exp(-d2 * kInvTwoSigma2);
++			if (wDist < 0.02f)
++				continue;
++
++			/* Mild mid-tone brightness preference avoids noisy dark cells. */
++			double lumaW = std::clamp(gMean / 96.0, 0.25, 1.0);
++			double w = static_cast<double>(wDist) * lumaW * std::sqrt(n);
++			wSum += w;
++			wRg += w * rg;
++			wBg += w * bg;
++		}
++
++		if (wSum > 1.0) {
++			float pRg = static_cast<float>(wRg / wSum);
++			float pBg = static_cast<float>(wBg / wSum);
++			float planckR = std::clamp(1.0f / std::max(pRg, 0.15f), 0.6f, 4.0f);
++			float planckB = std::clamp(1.0f / std::max(pBg, 0.15f), 0.6f, 4.0f);
++			float conf = std::clamp(static_cast<float>(wSum / (wSum + 45.0)), 0.0f, 0.88f);
++			rawR = gwR * (1.0f - conf) + planckR * conf;
++			rawB = gwB * (1.0f - conf) + planckB * conf;
++		}
++	}
++
+ 	float targetR = std::clamp(rawR * rGainScale_, minRedGain_, 4.0f);
+ 	float targetB = std::clamp(rawB * bGainScale_, 0.8f, maxBlueGain_);
+ 
+-	/*
+-	 * Planckian green-tint guard: natural light sources trade red against
+-	 * blue along a roughly constant rGain*bGain locus. When a large warm
+-	 * yellow/orange object dominates grey-world while blue is capped,
+-	 * rGain*bGain collapses and leaves a strong green cast on neutral greys.
+-	 * Gently lift both R and B (suppressing excess green) back toward the
+-	 * Planckian locus, weighting R slightly more to restore natural warmth.
+-	 */
+ 	if (minRbProduct_ > 0.0f && targetR * targetB < minRbProduct_) {
+ 		float deficit = minRbProduct_ / std::max(targetR * targetB, 0.25f);
+ 		float boost = std::min(std::sqrt(deficit), 1.35f);
+ 		targetR = std::clamp(targetR * boost * 1.04f, minRedGain_, 4.0f);
+ 		targetB = std::clamp(targetB * boost * 0.96f, 0.8f, maxBlueGain_);
+ 	}
++
+ 	auto &gains = context.activeState.awb.gains;
+ 	if (!initialized_) {
+ 		gains = { { targetR, 1.0f, targetB } };
+@@ -154,8 +385,16 @@ void Awb::process(IPAContext &context,
+ 		} };
+ 	}
+ 
+-	RGB<double> rgbGains{ { 1 / gains.r(), 1 / gains.g(), 1 / gains.b() } };
+-	context.activeState.awb.temperatureK = estimateCCT(rgbGains);
++	if (refPoints_.size() >= 2) {
++		float estCt = 5000.0f;
++		planckianDistanceSq(1.0f / std::max(gains.r(), 0.25f),
++				    1.0f / std::max(gains.b(), 0.25f),
++				    &estCt);
++		context.activeState.awb.temperatureK = static_cast<unsigned int>(std::lround(estCt));
++	} else {
++		RGB<double> rgbGains{ { 1 / gains.r(), 1 / gains.g(), 1 / gains.b() } };
++		context.activeState.awb.temperatureK = estimateCCT(rgbGains);
++	}
+ 	metadata.set(controls::ColourTemperature, context.activeState.awb.temperatureK);
+ 
+ 	LOG(IPASoftAwb, Debug)
+diff --git a/src/ipa/simple/algorithms/awb.h b/src/ipa/simple/algorithms/awb.h
+index a9418d5..d162fbc 100644
+--- a/src/ipa/simple/algorithms/awb.h
++++ b/src/ipa/simple/algorithms/awb.h
+@@ -7,6 +7,11 @@
+ 
+ #pragma once
+ 
++#include <array>
++#include <vector>
++
++#include "libcamera/internal/software_isp/debayer_params.h"
++
+ #include "algorithm.h"
+ 
+ namespace libcamera {
+@@ -32,6 +37,22 @@ public:
+ 		     ControlList &metadata) override;
+ 
+ private:
++	struct RefPoint {
++		float rg;
++		float bg;
++		float ct;
++	};
++
++	struct LscMeshEntry {
++		float ct;
++		std::array<float, DebayerParams::kLscSize> r;
++		std::array<float, DebayerParams::kLscSize> g;
++		std::array<float, DebayerParams::kLscSize> b;
++	};
++
++	float planckianDistanceSq(float rg, float bg, float *nearestCt = nullptr) const;
++	void buildLscMesh(float ct, float again);
++
+ 	float rGainScale_ = 1.0f;
+ 	float bGainScale_ = 1.0f;
+ 	float maxBlueGain_ = 4.0f;
+@@ -40,8 +61,18 @@ private:
+ 	float lscK1_ = 0.0f;
+ 	float lscK2_ = 0.0f;
+ 	float lscMaxGain_ = 1.0f;
++	float lscMaxLumaGain_ = 1.85f;
+ 	float minRbProduct_ = 2.75f;
+ 	float minRedGain_ = 1.15f;
++
++	std::vector<RefPoint> refPoints_;
++	std::vector<LscMeshEntry> lscMeshes_;
++	bool lscCacheValid_ = false;
++	float lscCachedCt_ = 0.0f;
++	float lscCachedGain_ = 0.0f;
++	float lscMeshMin_ = 1.0f;
++	float lscMeshScale_ = 0.0f;
++	std::array<uint8_t, DebayerParams::kLscSize * 3> lscMeshQuant_{};
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+diff --git a/src/ipa/simple/algorithms/ccm.cpp b/src/ipa/simple/algorithms/ccm.cpp
+index 59cf876..a8cee2d 100644
+--- a/src/ipa/simple/algorithms/ccm.cpp
++++ b/src/ipa/simple/algorithms/ccm.cpp
+@@ -45,7 +45,7 @@ int Ccm::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
+ }
+ 
+ void Ccm::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+-		  IPAFrameContext &frameContext, [[maybe_unused]] DebayerParams *params)
++		  IPAFrameContext &frameContext, DebayerParams *params)
+ {
+ 	const unsigned int ct = context.activeState.awb.temperatureK;
+ 
+@@ -57,25 +57,20 @@ void Ccm::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 	}
+ 
+ 	/*
+-	 * High-gain indoor/low-light frames carry heavy R/B shot noise that
+-	 * aggressive OEM CCM off-diagonals amplify into chroma speckles.
+-	 * Smoothly blend the CCM toward identity as analogue gain rises from
+-	 * 2x to 12x; every row still sums to 1 so neutral greys stay neutral.
++	 * Preserve the calibrated OEM CCM hue accuracy across ISO, and apply
++	 * clean luminance-preserving chroma desaturation in the GPU shader at
++	 * high gain (>3x) to suppress chroma shot noise without hue shifts.
+ 	 */
+-	Matrix<float, 3, 3> ccm = currentCcm_.value();
++	const Matrix<float, 3, 3> &ccm = currentCcm_.value();
+ 	const double again = context.activeState.agc.again;
+-	if (again > 4.0) {
++	float chromaSat = 1.0f;
++	if (again > 3.0) {
+ 		const float t = static_cast<float>(
+-			(std::log2(again) - 2.0) / (std::log2(14.0) - 2.0));
+-		const float strength = 1.0f - 0.22f * std::clamp(t, 0.0f, 1.0f);
+-		for (unsigned int r = 0; r < 3; r++) {
+-			for (unsigned int c = 0; c < 3; c++) {
+-				const float id = (r == c) ? 1.0f : 0.0f;
+-				ccm[r][c] = strength * ccm[r][c] +
+-					    (1.0f - strength) * id;
+-			}
+-		}
++			(std::log2(again) - std::log2(3.0)) /
++			(std::log2(14.0) - std::log2(3.0)));
++		chromaSat = 1.0f - 0.22f * std::clamp(t, 0.0f, 1.0f);
+ 	}
++	params->chromaSat = chromaSat;
+ 
+ 	context.activeState.combinedMatrix =
+ 		ccm * context.activeState.combinedMatrix;
+diff --git a/src/ipa/simple/data/hi1337-gts9u-front.yaml b/src/ipa/simple/data/hi1337-gts9u-front.yaml
+index f520711..2e0573a 100644
+--- a/src/ipa/simple/data/hi1337-gts9u-front.yaml
++++ b/src/ipa/simple/data/hi1337-gts9u-front.yaml
+@@ -6,17 +6,190 @@ algorithms:
+   - BlackLevel:
+   - Awb:
+       algorithm: grey
+-      # Counter grey-world blue cast on warm skin tones and front optics.
+-      rGainScale: 1.08
+-      bGainScale: 0.88
+-      maxBlueGain: 2.2
+-      minRbProduct: 2.80
+-      minRedGain: 1.22
+       awbEmaAlpha: 0.22
+-      # 4:3 radial LSC fit extracted from OEM com.samsung.tuned.hynix_hi1337_front.bin.
++      rGainScale: 1.02
++      bGainScale: 0.95
++      maxBlueGain: 2.4
++      minRbProduct: 2.95
++      minRedGain: 1.15
+       lscK1: 0.0
+       lscK2: 0.60
+       lscMaxGain: 1.38
++      lscMaxLumaGain: 1.65
++      # OEM HI1337 Planckian locus reference points [R/G, B/G, CCT] from com.samsung.tuned.hynix_hi1337_front.bin.
++      refPoints:
++        - [ 1.2617, 0.2160, 2000 ]
++        - [ 0.9430, 0.3016, 2300 ]
++        - [ 0.7579, 0.3561, 2856 ]
++        - [ 0.5467, 0.4480, 3500 ]
++        - [ 0.5035, 0.4342, 4000 ]
++        - [ 0.4794, 0.4338, 4100 ]
++        - [ 0.4781, 0.5566, 5000 ]
++        - [ 0.4272, 0.6654, 6500 ]
++        - [ 0.3969, 0.7109, 7500 ]
++        - [ 0.2229, 1.0705, 10000 ]
++      # OEM 17x13 per-channel 2D LSC meshes from com.samsung.tuned.hynix_hi1337_front.bin (lsc42_ife_v2).
++      lscMeshes:
++        - ct: 2875
++          r: [ 7.212, 3.769, 2.773, 2.321, 2.025, 1.821, 1.690, 1.617, 1.586, 1.618, 1.688, 1.820, 2.031, 2.342, 2.826, 3.802, 7.293,
++               4.612, 2.974, 2.319, 1.970, 1.724, 1.553, 1.443, 1.380, 1.354, 1.381, 1.441, 1.553, 1.720, 1.955, 2.317, 2.976, 4.516,
++               3.512, 2.517, 2.004, 1.720, 1.512, 1.369, 1.278, 1.225, 1.206, 1.226, 1.275, 1.366, 1.510, 1.715, 2.002, 2.537, 3.501,
++               2.952, 2.213, 1.790, 1.542, 1.364, 1.243, 1.166, 1.122, 1.107, 1.122, 1.163, 1.241, 1.363, 1.541, 1.798, 2.228, 2.967,
++               2.639, 2.015, 1.653, 1.424, 1.268, 1.162, 1.095, 1.058, 1.046, 1.057, 1.093, 1.161, 1.268, 1.424, 1.664, 2.019, 2.636,
++               2.480, 1.910, 1.577, 1.360, 1.215, 1.116, 1.054, 1.024, 1.013, 1.022, 1.053, 1.115, 1.215, 1.364, 1.578, 1.917, 2.483,
++               2.418, 1.871, 1.549, 1.336, 1.194, 1.098, 1.039, 1.011, 1.000, 1.009, 1.040, 1.099, 1.194, 1.335, 1.548, 1.872, 2.419,
++               2.485, 1.907, 1.572, 1.357, 1.210, 1.111, 1.049, 1.018, 1.008, 1.018, 1.050, 1.111, 1.209, 1.355, 1.569, 1.906, 2.480,
++               2.639, 2.004, 1.638, 1.415, 1.259, 1.151, 1.083, 1.048, 1.036, 1.050, 1.085, 1.152, 1.259, 1.414, 1.637, 2.004, 2.641,
++               2.955, 2.187, 1.763, 1.515, 1.345, 1.227, 1.150, 1.109, 1.093, 1.109, 1.151, 1.228, 1.346, 1.516, 1.765, 2.187, 2.950,
++               3.532, 2.489, 1.965, 1.675, 1.479, 1.344, 1.256, 1.207, 1.189, 1.205, 1.256, 1.346, 1.481, 1.676, 1.968, 2.488, 3.494,
++               4.640, 2.976, 2.285, 1.923, 1.678, 1.514, 1.411, 1.351, 1.331, 1.348, 1.409, 1.517, 1.680, 1.920, 2.283, 2.978, 4.607,
++               7.120, 3.852, 2.827, 2.316, 1.976, 1.763, 1.635, 1.562, 1.534, 1.559, 1.634, 1.768, 1.978, 2.297, 2.804, 3.843, 7.441 ]
++          g: [ 6.615, 3.456, 2.567, 2.161, 1.898, 1.718, 1.599, 1.532, 1.505, 1.534, 1.604, 1.723, 1.909, 2.189, 2.622, 3.514, 6.923,
++               4.248, 2.748, 2.163, 1.847, 1.631, 1.483, 1.385, 1.326, 1.303, 1.329, 1.385, 1.483, 1.632, 1.846, 2.166, 2.776, 4.207,
++               3.245, 2.339, 1.883, 1.624, 1.443, 1.319, 1.239, 1.191, 1.172, 1.191, 1.238, 1.318, 1.446, 1.635, 1.896, 2.380, 3.259,
++               2.747, 2.071, 1.695, 1.469, 1.312, 1.207, 1.140, 1.101, 1.086, 1.100, 1.141, 1.209, 1.317, 1.479, 1.718, 2.103, 2.796,
++               2.473, 1.902, 1.577, 1.368, 1.229, 1.136, 1.077, 1.045, 1.035, 1.046, 1.080, 1.141, 1.234, 1.374, 1.597, 1.919, 2.510,
++               2.331, 1.812, 1.510, 1.313, 1.183, 1.096, 1.043, 1.016, 1.008, 1.017, 1.047, 1.102, 1.190, 1.323, 1.522, 1.833, 2.364,
++               2.278, 1.781, 1.485, 1.292, 1.166, 1.082, 1.031, 1.006, 1.000, 1.009, 1.035, 1.087, 1.172, 1.302, 1.496, 1.805, 2.316,
++               2.335, 1.812, 1.505, 1.313, 1.183, 1.095, 1.041, 1.015, 1.009, 1.018, 1.046, 1.101, 1.190, 1.324, 1.522, 1.841, 2.377,
++               2.485, 1.901, 1.570, 1.367, 1.228, 1.133, 1.073, 1.042, 1.033, 1.046, 1.080, 1.140, 1.236, 1.380, 1.589, 1.930, 2.529,
++               2.780, 2.070, 1.687, 1.461, 1.306, 1.200, 1.133, 1.096, 1.083, 1.099, 1.140, 1.211, 1.319, 1.478, 1.709, 2.105, 2.820,
++               3.293, 2.348, 1.874, 1.607, 1.427, 1.306, 1.229, 1.185, 1.170, 1.188, 1.237, 1.320, 1.446, 1.628, 1.897, 2.391, 3.318,
++               4.262, 2.802, 2.167, 1.828, 1.609, 1.464, 1.370, 1.317, 1.300, 1.322, 1.381, 1.481, 1.633, 1.855, 2.190, 2.842, 4.318,
++               6.493, 3.611, 2.661, 2.188, 1.887, 1.695, 1.579, 1.516, 1.492, 1.518, 1.591, 1.716, 1.916, 2.226, 2.700, 3.643, 6.885 ]
++          b: [ 6.859, 3.547, 2.611, 2.213, 1.939, 1.749, 1.622, 1.547, 1.515, 1.547, 1.627, 1.759, 1.956, 2.242, 2.672, 3.649, 7.082,
++               4.316, 2.796, 2.179, 1.869, 1.654, 1.499, 1.394, 1.332, 1.311, 1.340, 1.401, 1.508, 1.668, 1.890, 2.202, 2.840, 4.277,
++               3.266, 2.356, 1.893, 1.638, 1.455, 1.330, 1.246, 1.196, 1.179, 1.197, 1.250, 1.337, 1.471, 1.666, 1.922, 2.411, 3.313,
++               2.745, 2.075, 1.704, 1.477, 1.319, 1.213, 1.144, 1.104, 1.090, 1.104, 1.147, 1.220, 1.333, 1.499, 1.733, 2.117, 2.818,
++               2.459, 1.902, 1.582, 1.372, 1.232, 1.137, 1.078, 1.046, 1.036, 1.048, 1.082, 1.146, 1.245, 1.387, 1.604, 1.924, 2.505,
++               2.320, 1.813, 1.512, 1.316, 1.184, 1.096, 1.043, 1.017, 1.010, 1.019, 1.048, 1.107, 1.199, 1.334, 1.530, 1.832, 2.361,
++               2.280, 1.785, 1.486, 1.298, 1.168, 1.082, 1.031, 1.007, 1.000, 1.009, 1.037, 1.094, 1.184, 1.314, 1.509, 1.810, 2.309,
++               2.343, 1.818, 1.514, 1.318, 1.186, 1.096, 1.041, 1.016, 1.009, 1.020, 1.050, 1.108, 1.199, 1.334, 1.531, 1.842, 2.368,
++               2.500, 1.916, 1.583, 1.374, 1.235, 1.138, 1.076, 1.044, 1.035, 1.048, 1.084, 1.149, 1.248, 1.394, 1.609, 1.946, 2.541,
++               2.813, 2.103, 1.708, 1.477, 1.320, 1.209, 1.138, 1.099, 1.087, 1.103, 1.147, 1.222, 1.334, 1.497, 1.737, 2.125, 2.852,
++               3.366, 2.404, 1.908, 1.636, 1.448, 1.318, 1.235, 1.189, 1.174, 1.193, 1.247, 1.334, 1.464, 1.654, 1.932, 2.416, 3.376,
++               4.428, 2.879, 2.216, 1.868, 1.635, 1.479, 1.379, 1.320, 1.302, 1.327, 1.391, 1.496, 1.654, 1.888, 2.237, 2.902, 4.456,
++               6.903, 3.720, 2.716, 2.234, 1.914, 1.711, 1.587, 1.516, 1.493, 1.523, 1.599, 1.733, 1.945, 2.267, 2.754, 3.778, 7.302 ]
++        - ct: 4000
++          r: [ 7.326, 3.820, 2.806, 2.345, 2.044, 1.836, 1.702, 1.629, 1.597, 1.630, 1.700, 1.835, 2.050, 2.367, 2.859, 3.853, 7.409,
++               4.679, 3.010, 2.343, 1.988, 1.737, 1.563, 1.451, 1.387, 1.360, 1.388, 1.449, 1.563, 1.733, 1.972, 2.341, 3.013, 4.580,
++               3.559, 2.545, 2.023, 1.733, 1.521, 1.376, 1.283, 1.229, 1.210, 1.230, 1.280, 1.373, 1.519, 1.728, 2.020, 2.566, 3.547,
++               2.988, 2.235, 1.805, 1.552, 1.370, 1.248, 1.170, 1.125, 1.109, 1.125, 1.166, 1.245, 1.370, 1.550, 1.813, 2.251, 3.003,
++               2.669, 2.034, 1.665, 1.432, 1.273, 1.165, 1.096, 1.059, 1.047, 1.058, 1.095, 1.164, 1.273, 1.431, 1.676, 2.038, 2.666,
++               2.507, 1.927, 1.587, 1.366, 1.219, 1.118, 1.055, 1.024, 1.014, 1.022, 1.054, 1.117, 1.219, 1.370, 1.589, 1.934, 2.511,
++               2.444, 1.887, 1.559, 1.342, 1.198, 1.099, 1.040, 1.011, 1.000, 1.009, 1.041, 1.101, 1.198, 1.341, 1.558, 1.888, 2.445,
++               2.512, 1.924, 1.582, 1.364, 1.214, 1.113, 1.050, 1.019, 1.009, 1.019, 1.051, 1.113, 1.213, 1.361, 1.579, 1.923, 2.507,
++               2.670, 2.022, 1.650, 1.423, 1.264, 1.154, 1.085, 1.049, 1.037, 1.050, 1.087, 1.155, 1.264, 1.422, 1.649, 2.023, 2.671,
++               2.991, 2.209, 1.777, 1.525, 1.352, 1.231, 1.153, 1.111, 1.095, 1.111, 1.154, 1.232, 1.353, 1.526, 1.779, 2.209, 2.986,
++               3.579, 2.516, 1.983, 1.687, 1.488, 1.351, 1.261, 1.211, 1.193, 1.209, 1.261, 1.352, 1.490, 1.689, 1.986, 2.515, 3.540,
++               4.707, 3.012, 2.309, 1.940, 1.690, 1.524, 1.418, 1.357, 1.337, 1.354, 1.417, 1.526, 1.693, 1.937, 2.306, 3.015, 4.673,
++               7.232, 3.905, 2.861, 2.340, 1.994, 1.777, 1.647, 1.572, 1.543, 1.570, 1.646, 1.782, 1.996, 2.321, 2.837, 3.896, 7.559 ]
++          g: [ 6.887, 3.575, 2.643, 2.217, 1.941, 1.752, 1.628, 1.557, 1.530, 1.560, 1.633, 1.758, 1.953, 2.246, 2.701, 3.635, 7.210,
++               4.405, 2.833, 2.219, 1.888, 1.662, 1.507, 1.404, 1.342, 1.318, 1.345, 1.404, 1.506, 1.662, 1.887, 2.222, 2.862, 4.362,
++               3.354, 2.403, 1.926, 1.654, 1.464, 1.334, 1.250, 1.201, 1.180, 1.200, 1.250, 1.334, 1.467, 1.666, 1.940, 2.446, 3.369,
++               2.831, 2.123, 1.729, 1.491, 1.327, 1.217, 1.146, 1.106, 1.091, 1.105, 1.148, 1.219, 1.332, 1.502, 1.753, 2.156, 2.883,
++               2.545, 1.945, 1.605, 1.386, 1.240, 1.142, 1.081, 1.048, 1.036, 1.048, 1.084, 1.148, 1.246, 1.392, 1.626, 1.963, 2.583,
++               2.396, 1.851, 1.535, 1.328, 1.191, 1.101, 1.045, 1.017, 1.009, 1.018, 1.049, 1.107, 1.199, 1.338, 1.547, 1.873, 2.430,
++               2.340, 1.818, 1.509, 1.307, 1.174, 1.086, 1.032, 1.006, 1.000, 1.009, 1.037, 1.091, 1.181, 1.317, 1.520, 1.843, 2.380,
++               2.399, 1.851, 1.530, 1.328, 1.191, 1.099, 1.043, 1.016, 1.009, 1.018, 1.048, 1.105, 1.199, 1.339, 1.547, 1.882, 2.443,
++               2.556, 1.945, 1.597, 1.384, 1.239, 1.139, 1.076, 1.044, 1.034, 1.048, 1.084, 1.147, 1.248, 1.398, 1.618, 1.975, 2.603,
++               2.866, 2.122, 1.720, 1.483, 1.321, 1.210, 1.139, 1.101, 1.088, 1.104, 1.147, 1.221, 1.334, 1.501, 1.743, 2.158, 2.908,
++               3.404, 2.414, 1.916, 1.636, 1.448, 1.321, 1.240, 1.194, 1.178, 1.197, 1.248, 1.336, 1.468, 1.659, 1.941, 2.458, 3.430,
++               4.420, 2.889, 2.224, 1.868, 1.639, 1.486, 1.388, 1.332, 1.314, 1.337, 1.399, 1.504, 1.664, 1.896, 2.248, 2.931, 4.478,
++               6.758, 3.738, 2.741, 2.246, 1.930, 1.728, 1.607, 1.541, 1.516, 1.543, 1.619, 1.751, 1.961, 2.285, 2.782, 3.771, 7.169 ]
++          b: [ 6.962, 3.592, 2.639, 2.234, 1.955, 1.762, 1.633, 1.557, 1.524, 1.557, 1.638, 1.772, 1.973, 2.264, 2.702, 3.695, 7.189,
++               4.374, 2.827, 2.200, 1.884, 1.665, 1.508, 1.401, 1.338, 1.316, 1.346, 1.408, 1.517, 1.680, 1.905, 2.223, 2.873, 4.334,
++               3.306, 2.380, 1.909, 1.649, 1.463, 1.335, 1.251, 1.199, 1.182, 1.201, 1.254, 1.343, 1.479, 1.678, 1.938, 2.436, 3.354,
++               2.775, 2.094, 1.716, 1.485, 1.324, 1.216, 1.147, 1.106, 1.091, 1.106, 1.150, 1.224, 1.339, 1.508, 1.745, 2.137, 2.850,
++               2.484, 1.918, 1.593, 1.379, 1.236, 1.140, 1.080, 1.047, 1.036, 1.048, 1.083, 1.149, 1.249, 1.394, 1.615, 1.940, 2.531,
++               2.343, 1.828, 1.521, 1.321, 1.187, 1.098, 1.043, 1.017, 1.010, 1.019, 1.049, 1.108, 1.203, 1.340, 1.539, 1.847, 2.385,
++               2.303, 1.798, 1.495, 1.303, 1.171, 1.083, 1.031, 1.007, 1.000, 1.009, 1.038, 1.096, 1.187, 1.320, 1.518, 1.824, 2.332,
++               2.367, 1.832, 1.523, 1.324, 1.189, 1.098, 1.042, 1.016, 1.010, 1.021, 1.051, 1.110, 1.203, 1.340, 1.541, 1.857, 2.392,
++               2.527, 1.932, 1.593, 1.380, 1.239, 1.140, 1.077, 1.044, 1.036, 1.049, 1.086, 1.151, 1.253, 1.401, 1.619, 1.963, 2.568,
++               2.845, 2.122, 1.720, 1.486, 1.325, 1.213, 1.140, 1.101, 1.089, 1.105, 1.150, 1.226, 1.340, 1.506, 1.750, 2.145, 2.885,
++               3.408, 2.429, 1.924, 1.647, 1.456, 1.324, 1.239, 1.193, 1.177, 1.196, 1.251, 1.340, 1.472, 1.666, 1.949, 2.441, 3.418,
++               4.488, 2.912, 2.238, 1.883, 1.646, 1.488, 1.386, 1.326, 1.308, 1.333, 1.398, 1.504, 1.665, 1.904, 2.258, 2.936, 4.516,
++               7.007, 3.767, 2.747, 2.256, 1.930, 1.724, 1.598, 1.525, 1.502, 1.532, 1.609, 1.746, 1.962, 2.290, 2.785, 3.827, 7.413 ]
++        - ct: 5100
++          r: [ 7.388, 3.848, 2.823, 2.358, 2.054, 1.845, 1.709, 1.635, 1.602, 1.636, 1.707, 1.844, 2.061, 2.380, 2.877, 3.881, 7.472,
++               4.715, 3.030, 2.356, 1.997, 1.744, 1.569, 1.455, 1.391, 1.364, 1.392, 1.454, 1.568, 1.741, 1.982, 2.355, 3.032, 4.615,
++               3.584, 2.560, 2.033, 1.740, 1.526, 1.380, 1.286, 1.231, 1.212, 1.232, 1.282, 1.377, 1.524, 1.735, 2.031, 2.581, 3.572,
++               3.008, 2.247, 1.812, 1.557, 1.374, 1.250, 1.171, 1.126, 1.110, 1.126, 1.168, 1.248, 1.374, 1.556, 1.821, 2.263, 3.023,
++               2.685, 2.044, 1.672, 1.436, 1.276, 1.166, 1.097, 1.060, 1.047, 1.059, 1.096, 1.166, 1.276, 1.436, 1.683, 2.048, 2.683,
++               2.522, 1.936, 1.593, 1.370, 1.221, 1.119, 1.055, 1.024, 1.014, 1.022, 1.055, 1.118, 1.221, 1.374, 1.595, 1.943, 2.525,
++               2.459, 1.896, 1.565, 1.346, 1.200, 1.100, 1.040, 1.012, 1.000, 1.009, 1.041, 1.102, 1.200, 1.345, 1.563, 1.897, 2.459,
++               2.527, 1.933, 1.588, 1.367, 1.216, 1.114, 1.050, 1.019, 1.009, 1.019, 1.052, 1.114, 1.215, 1.365, 1.585, 1.932, 2.522,
++               2.686, 2.032, 1.657, 1.427, 1.266, 1.155, 1.086, 1.049, 1.037, 1.051, 1.087, 1.157, 1.266, 1.426, 1.656, 2.033, 2.688,
++               3.011, 2.221, 1.785, 1.530, 1.355, 1.233, 1.154, 1.112, 1.096, 1.112, 1.155, 1.234, 1.356, 1.531, 1.786, 2.220, 3.005,
++               3.604, 2.531, 1.993, 1.694, 1.493, 1.354, 1.264, 1.213, 1.195, 1.211, 1.263, 1.355, 1.495, 1.696, 1.996, 2.530, 3.564,
++               4.743, 3.032, 2.321, 1.949, 1.697, 1.529, 1.422, 1.361, 1.341, 1.358, 1.421, 1.531, 1.699, 1.946, 2.319, 3.035, 4.709,
++               7.293, 3.933, 2.879, 2.353, 2.003, 1.784, 1.653, 1.578, 1.549, 1.575, 1.652, 1.790, 2.006, 2.334, 2.855, 3.924, 7.624 ]
++          g: [ 6.887, 3.575, 2.643, 2.217, 1.941, 1.752, 1.628, 1.557, 1.530, 1.560, 1.633, 1.758, 1.953, 2.246, 2.701, 3.635, 7.210,
++               4.405, 2.833, 2.219, 1.888, 1.662, 1.507, 1.404, 1.342, 1.318, 1.345, 1.404, 1.506, 1.662, 1.887, 2.222, 2.862, 4.362,
++               3.354, 2.403, 1.926, 1.654, 1.464, 1.334, 1.250, 1.201, 1.180, 1.200, 1.250, 1.334, 1.467, 1.666, 1.940, 2.446, 3.369,
++               2.831, 2.123, 1.729, 1.491, 1.327, 1.217, 1.146, 1.106, 1.091, 1.105, 1.148, 1.219, 1.332, 1.502, 1.753, 2.156, 2.883,
++               2.545, 1.945, 1.605, 1.386, 1.240, 1.142, 1.081, 1.048, 1.036, 1.048, 1.084, 1.148, 1.246, 1.392, 1.626, 1.963, 2.583,
++               2.396, 1.851, 1.535, 1.328, 1.191, 1.101, 1.045, 1.017, 1.009, 1.018, 1.049, 1.107, 1.199, 1.338, 1.547, 1.873, 2.430,
++               2.340, 1.818, 1.509, 1.307, 1.174, 1.086, 1.032, 1.006, 1.000, 1.009, 1.037, 1.091, 1.181, 1.317, 1.520, 1.843, 2.380,
++               2.399, 1.851, 1.530, 1.328, 1.191, 1.099, 1.043, 1.016, 1.009, 1.018, 1.048, 1.105, 1.199, 1.339, 1.547, 1.882, 2.443,
++               2.556, 1.945, 1.597, 1.384, 1.239, 1.139, 1.076, 1.044, 1.034, 1.048, 1.084, 1.147, 1.248, 1.398, 1.618, 1.975, 2.603,
++               2.866, 2.122, 1.720, 1.483, 1.321, 1.210, 1.139, 1.101, 1.088, 1.104, 1.147, 1.221, 1.334, 1.501, 1.743, 2.158, 2.908,
++               3.404, 2.414, 1.916, 1.636, 1.448, 1.321, 1.240, 1.194, 1.178, 1.197, 1.248, 1.336, 1.468, 1.659, 1.941, 2.458, 3.430,
++               4.420, 2.889, 2.224, 1.868, 1.639, 1.486, 1.388, 1.332, 1.314, 1.337, 1.399, 1.504, 1.664, 1.896, 2.248, 2.931, 4.478,
++               6.758, 3.738, 2.741, 2.246, 1.930, 1.728, 1.607, 1.541, 1.516, 1.543, 1.619, 1.751, 1.961, 2.285, 2.782, 3.771, 7.169 ]
++          b: [ 7.022, 3.618, 2.655, 2.247, 1.965, 1.769, 1.640, 1.562, 1.530, 1.562, 1.644, 1.780, 1.983, 2.276, 2.719, 3.722, 7.252,
++               4.408, 2.846, 2.212, 1.893, 1.672, 1.513, 1.405, 1.342, 1.319, 1.349, 1.412, 1.522, 1.687, 1.915, 2.236, 2.892, 4.368,
++               3.329, 2.394, 1.918, 1.656, 1.468, 1.339, 1.253, 1.201, 1.183, 1.203, 1.257, 1.346, 1.484, 1.685, 1.948, 2.450, 3.377,
++               2.793, 2.105, 1.723, 1.490, 1.328, 1.219, 1.148, 1.107, 1.092, 1.107, 1.151, 1.226, 1.342, 1.513, 1.753, 2.148, 2.869,
++               2.499, 1.927, 1.599, 1.382, 1.238, 1.141, 1.080, 1.047, 1.037, 1.049, 1.084, 1.150, 1.252, 1.398, 1.621, 1.949, 2.547,
++               2.357, 1.836, 1.526, 1.324, 1.189, 1.099, 1.044, 1.018, 1.010, 1.019, 1.050, 1.109, 1.205, 1.343, 1.545, 1.856, 2.399,
++               2.316, 1.807, 1.500, 1.306, 1.173, 1.084, 1.032, 1.007, 1.000, 1.009, 1.038, 1.097, 1.189, 1.323, 1.523, 1.832, 2.345,
++               2.380, 1.841, 1.528, 1.327, 1.191, 1.098, 1.042, 1.016, 1.010, 1.021, 1.052, 1.111, 1.205, 1.343, 1.546, 1.865, 2.406,
++               2.542, 1.941, 1.599, 1.384, 1.241, 1.142, 1.078, 1.045, 1.036, 1.049, 1.087, 1.153, 1.255, 1.405, 1.625, 1.972, 2.584,
++               2.864, 2.134, 1.728, 1.490, 1.328, 1.215, 1.142, 1.102, 1.090, 1.106, 1.152, 1.228, 1.343, 1.511, 1.757, 2.156, 2.904,
++               3.432, 2.444, 1.933, 1.654, 1.461, 1.327, 1.242, 1.194, 1.179, 1.198, 1.254, 1.343, 1.477, 1.672, 1.958, 2.455, 3.442,
++               4.523, 2.931, 2.250, 1.892, 1.653, 1.493, 1.389, 1.329, 1.311, 1.336, 1.402, 1.509, 1.672, 1.913, 2.271, 2.955, 4.552,
++               7.067, 3.795, 2.764, 2.268, 1.939, 1.731, 1.604, 1.530, 1.507, 1.537, 1.616, 1.753, 1.972, 2.303, 2.803, 3.855, 7.478 ]
++        - ct: 7500
++          r: [ 7.388, 3.848, 2.823, 2.358, 2.054, 1.845, 1.709, 1.635, 1.602, 1.636, 1.707, 1.844, 2.061, 2.380, 2.877, 3.881, 7.472,
++               4.715, 3.030, 2.356, 1.997, 1.744, 1.569, 1.455, 1.391, 1.364, 1.392, 1.454, 1.568, 1.741, 1.982, 2.355, 3.032, 4.615,
++               3.584, 2.560, 2.033, 1.740, 1.526, 1.380, 1.286, 1.231, 1.212, 1.232, 1.282, 1.377, 1.524, 1.735, 2.031, 2.581, 3.572,
++               3.008, 2.247, 1.812, 1.557, 1.374, 1.250, 1.171, 1.126, 1.110, 1.126, 1.168, 1.248, 1.374, 1.556, 1.821, 2.263, 3.023,
++               2.685, 2.044, 1.672, 1.436, 1.276, 1.166, 1.097, 1.060, 1.047, 1.059, 1.096, 1.166, 1.276, 1.436, 1.683, 2.048, 2.683,
++               2.522, 1.936, 1.593, 1.370, 1.221, 1.119, 1.055, 1.024, 1.014, 1.022, 1.055, 1.118, 1.221, 1.374, 1.595, 1.943, 2.525,
++               2.459, 1.896, 1.565, 1.346, 1.200, 1.100, 1.040, 1.012, 1.000, 1.009, 1.041, 1.102, 1.200, 1.345, 1.563, 1.897, 2.459,
++               2.527, 1.933, 1.588, 1.367, 1.216, 1.114, 1.050, 1.019, 1.009, 1.019, 1.052, 1.114, 1.215, 1.365, 1.585, 1.932, 2.522,
++               2.686, 2.032, 1.657, 1.427, 1.266, 1.155, 1.086, 1.049, 1.037, 1.051, 1.087, 1.157, 1.266, 1.426, 1.656, 2.033, 2.688,
++               3.011, 2.221, 1.785, 1.530, 1.355, 1.233, 1.154, 1.112, 1.096, 1.112, 1.155, 1.234, 1.356, 1.531, 1.786, 2.220, 3.005,
++               3.604, 2.531, 1.993, 1.694, 1.493, 1.354, 1.264, 1.213, 1.195, 1.211, 1.263, 1.355, 1.495, 1.696, 1.996, 2.530, 3.564,
++               4.743, 3.032, 2.321, 1.949, 1.697, 1.529, 1.422, 1.361, 1.341, 1.358, 1.421, 1.531, 1.699, 1.946, 2.319, 3.035, 4.709,
++               7.293, 3.933, 2.879, 2.353, 2.003, 1.784, 1.653, 1.578, 1.549, 1.575, 1.652, 1.790, 2.006, 2.334, 2.855, 3.924, 7.624 ]
++          g: [ 6.887, 3.575, 2.643, 2.217, 1.941, 1.752, 1.628, 1.557, 1.530, 1.560, 1.633, 1.758, 1.953, 2.246, 2.701, 3.635, 7.210,
++               4.405, 2.833, 2.219, 1.888, 1.662, 1.507, 1.404, 1.342, 1.318, 1.345, 1.404, 1.506, 1.662, 1.887, 2.222, 2.862, 4.362,
++               3.354, 2.403, 1.926, 1.654, 1.464, 1.334, 1.250, 1.201, 1.180, 1.200, 1.250, 1.334, 1.467, 1.666, 1.940, 2.446, 3.369,
++               2.831, 2.123, 1.729, 1.491, 1.327, 1.217, 1.146, 1.106, 1.091, 1.105, 1.148, 1.219, 1.332, 1.502, 1.753, 2.156, 2.883,
++               2.545, 1.945, 1.605, 1.386, 1.240, 1.142, 1.081, 1.048, 1.036, 1.048, 1.084, 1.148, 1.246, 1.392, 1.626, 1.963, 2.583,
++               2.396, 1.851, 1.535, 1.328, 1.191, 1.101, 1.045, 1.017, 1.009, 1.018, 1.049, 1.107, 1.199, 1.338, 1.547, 1.873, 2.430,
++               2.340, 1.818, 1.509, 1.307, 1.174, 1.086, 1.032, 1.006, 1.000, 1.009, 1.037, 1.091, 1.181, 1.317, 1.520, 1.843, 2.380,
++               2.399, 1.851, 1.530, 1.328, 1.191, 1.099, 1.043, 1.016, 1.009, 1.018, 1.048, 1.105, 1.199, 1.339, 1.547, 1.882, 2.443,
++               2.556, 1.945, 1.597, 1.384, 1.239, 1.139, 1.076, 1.044, 1.034, 1.048, 1.084, 1.147, 1.248, 1.398, 1.618, 1.975, 2.603,
++               2.866, 2.122, 1.720, 1.483, 1.321, 1.210, 1.139, 1.101, 1.088, 1.104, 1.147, 1.221, 1.334, 1.501, 1.743, 2.158, 2.908,
++               3.404, 2.414, 1.916, 1.636, 1.448, 1.321, 1.240, 1.194, 1.178, 1.197, 1.248, 1.336, 1.468, 1.659, 1.941, 2.458, 3.430,
++               4.420, 2.889, 2.224, 1.868, 1.639, 1.486, 1.388, 1.332, 1.314, 1.337, 1.399, 1.504, 1.664, 1.896, 2.248, 2.931, 4.478,
++               6.758, 3.738, 2.741, 2.246, 1.930, 1.728, 1.607, 1.541, 1.516, 1.543, 1.619, 1.751, 1.961, 2.285, 2.782, 3.771, 7.169 ]
++          b: [ 7.082, 3.645, 2.672, 2.259, 1.975, 1.777, 1.646, 1.568, 1.535, 1.568, 1.650, 1.788, 1.993, 2.289, 2.736, 3.750, 7.314,
++               4.442, 2.864, 2.224, 1.902, 1.679, 1.518, 1.409, 1.345, 1.323, 1.353, 1.416, 1.527, 1.693, 1.924, 2.248, 2.910, 4.402,
++               3.352, 2.408, 1.927, 1.662, 1.473, 1.342, 1.256, 1.203, 1.185, 1.205, 1.259, 1.350, 1.489, 1.692, 1.957, 2.465, 3.401,
++               2.811, 2.116, 1.731, 1.495, 1.331, 1.221, 1.150, 1.108, 1.093, 1.108, 1.153, 1.229, 1.346, 1.518, 1.761, 2.160, 2.887,
++               2.514, 1.936, 1.605, 1.386, 1.240, 1.143, 1.081, 1.048, 1.037, 1.049, 1.085, 1.152, 1.254, 1.402, 1.627, 1.959, 2.562,
++               2.371, 1.844, 1.531, 1.328, 1.191, 1.100, 1.044, 1.018, 1.010, 1.019, 1.050, 1.111, 1.207, 1.347, 1.550, 1.864, 2.413,
++               2.329, 1.815, 1.505, 1.310, 1.175, 1.085, 1.032, 1.007, 1.000, 1.009, 1.039, 1.098, 1.191, 1.326, 1.528, 1.840, 2.358,
++               2.394, 1.849, 1.534, 1.330, 1.193, 1.099, 1.043, 1.017, 1.010, 1.021, 1.052, 1.112, 1.207, 1.347, 1.552, 1.874, 2.420,
++               2.558, 1.950, 1.605, 1.388, 1.244, 1.143, 1.079, 1.045, 1.036, 1.050, 1.088, 1.154, 1.258, 1.409, 1.632, 1.982, 2.600,
++               2.882, 2.145, 1.735, 1.495, 1.332, 1.217, 1.143, 1.103, 1.091, 1.107, 1.153, 1.230, 1.347, 1.516, 1.765, 2.168, 2.923,
++               3.456, 2.458, 1.942, 1.661, 1.465, 1.331, 1.244, 1.196, 1.180, 1.200, 1.256, 1.347, 1.482, 1.679, 1.968, 2.470, 3.467,
++               4.559, 2.951, 2.263, 1.901, 1.659, 1.498, 1.393, 1.333, 1.314, 1.340, 1.406, 1.515, 1.679, 1.922, 2.284, 2.975, 4.587,
++               7.128, 3.823, 2.782, 2.281, 1.949, 1.738, 1.610, 1.536, 1.512, 1.543, 1.622, 1.761, 1.981, 2.316, 2.821, 3.884, 7.542 ]
+   - Ccm:
+       # Front module. Matrices extracted from the OEM
+       # Chromatix tuning; every row sums to one so neutral scenes stay
+@@ -49,7 +222,7 @@ algorithms:
+           offsets: [ 0, 0, 0 ]
+   - Adjust:
+   - Agc:
+-      targetSrgb: 0.51
++      targetSrgb: 0.47
+       highlightGuardRatio: 0.06
+       antiBandingHz: 50
+ ...
+diff --git a/src/ipa/simple/data/hi1337-gts9u-rear.yaml b/src/ipa/simple/data/hi1337-gts9u-rear.yaml
+index 2ad4a55..537ce03 100644
+--- a/src/ipa/simple/data/hi1337-gts9u-rear.yaml
++++ b/src/ipa/simple/data/hi1337-gts9u-rear.yaml
+@@ -7,15 +7,189 @@ algorithms:
+   - Awb:
+       algorithm: grey
+       awbEmaAlpha: 0.22
+-      rGainScale: 1.18
+-      bGainScale: 0.80
+-      maxBlueGain: 2.2
+-      minRbProduct: 2.85
+-      minRedGain: 1.25
+-      # 4:3 radial LSC fit extracted from OEM com.samsung.tuned.hynix_hi1337.bin.
++      rGainScale: 1.02
++      bGainScale: 0.96
++      maxBlueGain: 2.4
++      minRbProduct: 2.95
++      minRedGain: 1.15
+       lscK1: 0.85
+       lscK2: 0.25
+       lscMaxGain: 1.45
++      lscMaxLumaGain: 1.85
++      # OEM HI1337 Planckian locus reference points [R/G, B/G, CCT] from com.samsung.tuned.hynix_hi1337.bin.
++      refPoints:
++        - [ 1.3420, 0.2112, 2000 ]
++        - [ 1.0030, 0.2949, 2300 ]
++        - [ 0.8061, 0.3482, 2856 ]
++        - [ 0.5814, 0.4380, 3500 ]
++        - [ 0.5356, 0.4245, 4000 ]
++        - [ 0.5099, 0.4242, 4100 ]
++        - [ 0.5086, 0.5442, 5000 ]
++        - [ 0.4544, 0.6506, 6500 ]
++        - [ 0.4221, 0.6950, 7500 ]
++        - [ 0.2371, 1.0467, 10000 ]
++      # OEM 17x13 per-channel 2D LSC meshes from com.samsung.tuned.hynix_hi1337.bin (lsc42_ife_v2).
++      lscMeshes:
++        - ct: 2875
++          r: [ 3.714, 3.251, 2.711, 2.376, 2.126, 1.958, 1.844, 1.768, 1.742, 1.764, 1.838, 1.966, 2.132, 2.362, 2.715, 3.231, 3.714,
++               3.369, 2.894, 2.438, 2.124, 1.908, 1.743, 1.624, 1.554, 1.535, 1.551, 1.618, 1.740, 1.912, 2.131, 2.441, 2.869, 3.425,
++               3.048, 2.563, 2.202, 1.915, 1.702, 1.533, 1.423, 1.357, 1.328, 1.347, 1.414, 1.531, 1.700, 1.916, 2.203, 2.572, 3.043,
++               2.750, 2.366, 2.015, 1.754, 1.543, 1.380, 1.262, 1.197, 1.172, 1.190, 1.255, 1.367, 1.527, 1.734, 2.008, 2.346, 2.803,
++               2.575, 2.217, 1.890, 1.638, 1.427, 1.271, 1.155, 1.095, 1.072, 1.090, 1.150, 1.257, 1.414, 1.623, 1.886, 2.212, 2.623,
++               2.499, 2.144, 1.831, 1.572, 1.364, 1.208, 1.097, 1.040, 1.018, 1.033, 1.092, 1.194, 1.349, 1.551, 1.805, 2.126, 2.530,
++               2.465, 2.144, 1.816, 1.550, 1.346, 1.192, 1.085, 1.025, 1.000, 1.017, 1.073, 1.172, 1.322, 1.530, 1.786, 2.105, 2.494,
++               2.498, 2.146, 1.836, 1.574, 1.365, 1.211, 1.103, 1.045, 1.021, 1.037, 1.091, 1.193, 1.347, 1.554, 1.818, 2.126, 2.531,
++               2.588, 2.223, 1.910, 1.643, 1.437, 1.282, 1.168, 1.105, 1.083, 1.101, 1.153, 1.265, 1.413, 1.619, 1.878, 2.211, 2.611,
++               2.779, 2.369, 2.029, 1.765, 1.550, 1.394, 1.273, 1.207, 1.184, 1.200, 1.262, 1.372, 1.528, 1.735, 1.995, 2.351, 2.788,
++               3.012, 2.572, 2.198, 1.930, 1.713, 1.553, 1.432, 1.366, 1.335, 1.359, 1.418, 1.528, 1.687, 1.905, 2.183, 2.556, 3.064,
++               3.363, 2.889, 2.436, 2.142, 1.921, 1.757, 1.634, 1.562, 1.540, 1.560, 1.626, 1.734, 1.907, 2.128, 2.411, 2.864, 3.373,
++               3.644, 3.251, 2.737, 2.399, 2.160, 1.971, 1.856, 1.791, 1.752, 1.774, 1.851, 1.964, 2.153, 2.385, 2.715, 3.225, 3.587 ]
++          g: [ 3.223, 2.833, 2.385, 2.108, 1.912, 1.772, 1.676, 1.624, 1.604, 1.622, 1.677, 1.771, 1.915, 2.103, 2.387, 2.806, 3.227,
++               2.953, 2.524, 2.150, 1.910, 1.725, 1.595, 1.506, 1.450, 1.433, 1.448, 1.502, 1.596, 1.734, 1.914, 2.161, 2.527, 3.007,
++               2.639, 2.270, 1.953, 1.735, 1.556, 1.429, 1.338, 1.285, 1.267, 1.284, 1.338, 1.427, 1.563, 1.738, 1.963, 2.274, 2.711,
++               2.433, 2.096, 1.814, 1.598, 1.432, 1.303, 1.213, 1.158, 1.140, 1.157, 1.211, 1.301, 1.429, 1.601, 1.825, 2.112, 2.512,
++               2.286, 1.990, 1.720, 1.512, 1.343, 1.217, 1.124, 1.075, 1.059, 1.073, 1.125, 1.218, 1.344, 1.515, 1.729, 2.008, 2.359,
++               2.215, 1.934, 1.671, 1.461, 1.293, 1.167, 1.080, 1.032, 1.014, 1.028, 1.077, 1.166, 1.294, 1.463, 1.675, 1.943, 2.286,
++               2.198, 1.916, 1.654, 1.447, 1.279, 1.151, 1.066, 1.017, 1.000, 1.017, 1.063, 1.149, 1.277, 1.445, 1.660, 1.923, 2.262,
++               2.214, 1.937, 1.674, 1.463, 1.299, 1.172, 1.084, 1.035, 1.020, 1.035, 1.083, 1.171, 1.298, 1.463, 1.675, 1.952, 2.293,
++               2.300, 2.001, 1.728, 1.520, 1.353, 1.228, 1.139, 1.088, 1.073, 1.087, 1.137, 1.227, 1.355, 1.517, 1.737, 2.009, 2.381,
++               2.446, 2.103, 1.823, 1.608, 1.445, 1.314, 1.226, 1.173, 1.156, 1.173, 1.225, 1.318, 1.442, 1.612, 1.837, 2.121, 2.526,
++               2.658, 2.277, 1.966, 1.746, 1.571, 1.443, 1.353, 1.302, 1.284, 1.302, 1.353, 1.446, 1.577, 1.749, 1.982, 2.294, 2.744,
++               2.935, 2.539, 2.170, 1.918, 1.742, 1.610, 1.518, 1.468, 1.450, 1.469, 1.524, 1.617, 1.749, 1.936, 2.181, 2.558, 3.012,
++               3.164, 2.850, 2.434, 2.134, 1.933, 1.801, 1.708, 1.658, 1.633, 1.662, 1.714, 1.814, 1.962, 2.150, 2.450, 2.844, 3.220 ]
++          b: [ 3.239, 2.847, 2.393, 2.097, 1.917, 1.770, 1.668, 1.617, 1.596, 1.616, 1.674, 1.775, 1.934, 2.119, 2.420, 2.820, 3.243,
++               2.936, 2.527, 2.157, 1.913, 1.731, 1.600, 1.503, 1.444, 1.427, 1.449, 1.508, 1.604, 1.743, 1.933, 2.174, 2.541, 2.976,
++               2.651, 2.273, 1.953, 1.732, 1.563, 1.437, 1.342, 1.287, 1.271, 1.292, 1.347, 1.445, 1.575, 1.747, 1.975, 2.286, 2.712,
++               2.415, 2.082, 1.800, 1.594, 1.435, 1.310, 1.217, 1.163, 1.145, 1.166, 1.222, 1.311, 1.445, 1.602, 1.824, 2.099, 2.484,
++               2.254, 1.964, 1.705, 1.505, 1.341, 1.218, 1.129, 1.080, 1.062, 1.079, 1.132, 1.223, 1.349, 1.506, 1.719, 1.980, 2.325,
++               2.186, 1.916, 1.661, 1.454, 1.292, 1.168, 1.082, 1.033, 1.015, 1.029, 1.080, 1.168, 1.292, 1.456, 1.664, 1.932, 2.246,
++               2.164, 1.898, 1.646, 1.441, 1.277, 1.154, 1.068, 1.017, 1.000, 1.015, 1.067, 1.152, 1.278, 1.439, 1.641, 1.915, 2.229,
++               2.191, 1.921, 1.663, 1.459, 1.298, 1.175, 1.086, 1.036, 1.018, 1.033, 1.084, 1.172, 1.293, 1.456, 1.668, 1.931, 2.253,
++               2.270, 1.984, 1.719, 1.518, 1.357, 1.232, 1.143, 1.088, 1.073, 1.088, 1.137, 1.231, 1.350, 1.513, 1.725, 1.995, 2.347,
++               2.423, 2.094, 1.824, 1.610, 1.443, 1.318, 1.227, 1.173, 1.153, 1.174, 1.227, 1.318, 1.442, 1.616, 1.826, 2.105, 2.499,
++               2.651, 2.279, 1.973, 1.748, 1.572, 1.443, 1.347, 1.297, 1.274, 1.295, 1.348, 1.447, 1.575, 1.750, 1.979, 2.277, 2.705,
++               2.928, 2.559, 2.176, 1.928, 1.738, 1.610, 1.506, 1.451, 1.436, 1.456, 1.509, 1.611, 1.752, 1.927, 2.181, 2.562, 2.991,
++               3.182, 2.847, 2.444, 2.131, 1.931, 1.793, 1.681, 1.625, 1.604, 1.633, 1.684, 1.798, 1.950, 2.137, 2.447, 2.859, 3.188 ]
++        - ct: 4000
++          r: [ 3.463, 3.043, 2.553, 2.249, 2.022, 1.869, 1.766, 1.697, 1.673, 1.693, 1.761, 1.876, 2.027, 2.236, 2.556, 3.024, 3.463,
++               3.150, 2.719, 2.305, 2.020, 1.824, 1.674, 1.566, 1.502, 1.486, 1.500, 1.561, 1.671, 1.827, 2.026, 2.307, 2.696, 3.201,
++               2.859, 2.418, 2.090, 1.831, 1.637, 1.484, 1.384, 1.324, 1.298, 1.315, 1.376, 1.482, 1.635, 1.831, 2.092, 2.426, 2.854,
++               2.588, 2.240, 1.921, 1.684, 1.492, 1.344, 1.238, 1.179, 1.156, 1.173, 1.231, 1.333, 1.478, 1.666, 1.915, 2.221, 2.636,
++               2.429, 2.104, 1.808, 1.579, 1.388, 1.246, 1.141, 1.086, 1.066, 1.081, 1.136, 1.233, 1.376, 1.565, 1.804, 2.100, 2.472,
++               2.360, 2.038, 1.754, 1.519, 1.330, 1.189, 1.088, 1.036, 1.016, 1.030, 1.083, 1.176, 1.317, 1.500, 1.731, 2.022, 2.388,
++               2.329, 2.038, 1.741, 1.499, 1.314, 1.174, 1.077, 1.022, 1.000, 1.015, 1.066, 1.156, 1.292, 1.481, 1.713, 2.003, 2.356,
++               2.359, 2.040, 1.759, 1.521, 1.332, 1.191, 1.094, 1.041, 1.019, 1.033, 1.083, 1.175, 1.314, 1.502, 1.742, 2.022, 2.390,
++               2.441, 2.110, 1.826, 1.584, 1.396, 1.256, 1.152, 1.096, 1.076, 1.091, 1.139, 1.240, 1.375, 1.562, 1.797, 2.098, 2.462,
++               2.614, 2.242, 1.933, 1.694, 1.499, 1.358, 1.248, 1.188, 1.167, 1.182, 1.238, 1.338, 1.479, 1.667, 1.903, 2.226, 2.622,
++               2.826, 2.426, 2.087, 1.844, 1.647, 1.501, 1.392, 1.332, 1.304, 1.326, 1.379, 1.479, 1.624, 1.821, 2.074, 2.412, 2.873,
++               3.144, 2.714, 2.303, 2.037, 1.836, 1.687, 1.575, 1.510, 1.490, 1.508, 1.568, 1.666, 1.823, 2.024, 2.281, 2.692, 3.153,
++               3.399, 3.043, 2.577, 2.269, 2.053, 1.881, 1.777, 1.717, 1.682, 1.703, 1.772, 1.875, 2.046, 2.257, 2.556, 3.019, 3.348 ]
++          g: [ 3.223, 2.833, 2.385, 2.108, 1.912, 1.772, 1.676, 1.624, 1.604, 1.622, 1.677, 1.771, 1.915, 2.103, 2.387, 2.806, 3.227,
++               2.953, 2.524, 2.150, 1.910, 1.725, 1.595, 1.506, 1.450, 1.433, 1.448, 1.502, 1.596, 1.734, 1.914, 2.161, 2.527, 3.007,
++               2.639, 2.270, 1.953, 1.735, 1.556, 1.429, 1.338, 1.285, 1.267, 1.284, 1.338, 1.427, 1.563, 1.738, 1.963, 2.274, 2.711,
++               2.433, 2.096, 1.814, 1.598, 1.432, 1.303, 1.213, 1.158, 1.140, 1.157, 1.211, 1.301, 1.429, 1.601, 1.825, 2.112, 2.512,
++               2.286, 1.990, 1.720, 1.512, 1.343, 1.217, 1.124, 1.075, 1.059, 1.073, 1.125, 1.218, 1.344, 1.515, 1.729, 2.008, 2.359,
++               2.215, 1.934, 1.671, 1.461, 1.293, 1.167, 1.080, 1.032, 1.014, 1.028, 1.077, 1.166, 1.294, 1.463, 1.675, 1.943, 2.286,
++               2.198, 1.916, 1.654, 1.447, 1.279, 1.151, 1.066, 1.017, 1.000, 1.017, 1.063, 1.149, 1.277, 1.445, 1.660, 1.923, 2.262,
++               2.214, 1.937, 1.674, 1.463, 1.299, 1.172, 1.084, 1.035, 1.020, 1.035, 1.083, 1.171, 1.298, 1.463, 1.675, 1.952, 2.293,
++               2.300, 2.001, 1.728, 1.520, 1.353, 1.228, 1.139, 1.088, 1.073, 1.087, 1.137, 1.227, 1.355, 1.517, 1.737, 2.009, 2.381,
++               2.446, 2.103, 1.823, 1.608, 1.445, 1.314, 1.226, 1.173, 1.156, 1.173, 1.225, 1.318, 1.442, 1.612, 1.837, 2.121, 2.526,
++               2.658, 2.277, 1.966, 1.746, 1.571, 1.443, 1.353, 1.302, 1.284, 1.302, 1.353, 1.446, 1.577, 1.749, 1.982, 2.294, 2.744,
++               2.935, 2.539, 2.170, 1.918, 1.742, 1.610, 1.518, 1.468, 1.450, 1.469, 1.524, 1.617, 1.749, 1.936, 2.181, 2.558, 3.012,
++               3.164, 2.850, 2.434, 2.134, 1.933, 1.801, 1.708, 1.658, 1.633, 1.662, 1.714, 1.814, 1.962, 2.150, 2.450, 2.844, 3.220 ]
++          b: [ 3.150, 2.773, 2.337, 2.053, 1.880, 1.739, 1.641, 1.592, 1.572, 1.591, 1.647, 1.744, 1.897, 2.074, 2.363, 2.747, 3.153,
++               2.858, 2.466, 2.110, 1.877, 1.701, 1.576, 1.483, 1.426, 1.410, 1.431, 1.487, 1.580, 1.713, 1.895, 2.127, 2.479, 2.897,
++               2.585, 2.222, 1.915, 1.703, 1.541, 1.420, 1.329, 1.276, 1.260, 1.280, 1.333, 1.427, 1.552, 1.717, 1.936, 2.234, 2.643,
++               2.358, 2.039, 1.768, 1.571, 1.418, 1.297, 1.208, 1.156, 1.139, 1.159, 1.213, 1.298, 1.427, 1.578, 1.791, 2.055, 2.424,
++               2.204, 1.926, 1.677, 1.485, 1.327, 1.209, 1.124, 1.076, 1.060, 1.076, 1.127, 1.214, 1.335, 1.486, 1.690, 1.941, 2.272,
++               2.139, 1.879, 1.635, 1.436, 1.280, 1.161, 1.079, 1.031, 1.014, 1.028, 1.077, 1.161, 1.281, 1.438, 1.637, 1.894, 2.196,
++               2.117, 1.862, 1.620, 1.424, 1.266, 1.148, 1.065, 1.016, 1.000, 1.015, 1.064, 1.146, 1.267, 1.421, 1.616, 1.878, 2.180,
++               2.144, 1.884, 1.636, 1.441, 1.286, 1.168, 1.082, 1.034, 1.017, 1.032, 1.081, 1.165, 1.282, 1.438, 1.642, 1.893, 2.203,
++               2.220, 1.944, 1.690, 1.497, 1.343, 1.223, 1.137, 1.085, 1.070, 1.085, 1.131, 1.222, 1.336, 1.492, 1.696, 1.955, 2.293,
++               2.366, 2.051, 1.791, 1.585, 1.425, 1.305, 1.218, 1.166, 1.147, 1.167, 1.218, 1.306, 1.424, 1.592, 1.793, 2.060, 2.439,
++               2.585, 2.227, 1.934, 1.718, 1.549, 1.426, 1.333, 1.285, 1.263, 1.284, 1.334, 1.429, 1.552, 1.720, 1.940, 2.226, 2.637,
++               2.851, 2.496, 2.129, 1.891, 1.709, 1.586, 1.485, 1.433, 1.419, 1.438, 1.488, 1.587, 1.722, 1.890, 2.134, 2.500, 2.912,
++               3.095, 2.773, 2.386, 2.086, 1.893, 1.761, 1.654, 1.600, 1.580, 1.608, 1.656, 1.766, 1.912, 2.092, 2.389, 2.784, 3.100 ]
++        - ct: 5100
++          r: [ 3.664, 3.210, 2.680, 2.351, 2.105, 1.940, 1.829, 1.753, 1.728, 1.750, 1.823, 1.948, 2.111, 2.336, 2.683, 3.189, 3.664,
++               3.326, 2.859, 2.411, 2.103, 1.891, 1.730, 1.612, 1.543, 1.525, 1.541, 1.607, 1.726, 1.895, 2.110, 2.414, 2.834, 3.380,
++               3.010, 2.534, 2.180, 1.898, 1.689, 1.523, 1.415, 1.350, 1.322, 1.340, 1.406, 1.522, 1.687, 1.899, 2.181, 2.543, 3.005,
++               2.717, 2.341, 1.997, 1.740, 1.533, 1.373, 1.257, 1.194, 1.169, 1.187, 1.250, 1.361, 1.517, 1.720, 1.990, 2.321, 2.769,
++               2.546, 2.194, 1.874, 1.626, 1.419, 1.266, 1.153, 1.093, 1.071, 1.088, 1.147, 1.252, 1.407, 1.611, 1.870, 2.189, 2.592,
++               2.472, 2.122, 1.816, 1.561, 1.357, 1.204, 1.095, 1.039, 1.018, 1.032, 1.090, 1.190, 1.343, 1.541, 1.790, 2.105, 2.501,
++               2.438, 2.122, 1.801, 1.540, 1.340, 1.189, 1.083, 1.024, 1.000, 1.016, 1.071, 1.169, 1.316, 1.521, 1.771, 2.085, 2.467,
++               2.470, 2.125, 1.820, 1.563, 1.359, 1.207, 1.101, 1.044, 1.021, 1.036, 1.089, 1.189, 1.340, 1.543, 1.803, 2.105, 2.503,
++               2.558, 2.201, 1.893, 1.631, 1.429, 1.277, 1.165, 1.103, 1.082, 1.099, 1.150, 1.260, 1.405, 1.608, 1.862, 2.188, 2.582,
++               2.746, 2.344, 2.010, 1.751, 1.540, 1.387, 1.268, 1.203, 1.181, 1.197, 1.257, 1.365, 1.518, 1.721, 1.977, 2.326, 2.754,
++               2.975, 2.543, 2.176, 1.913, 1.700, 1.542, 1.424, 1.359, 1.329, 1.353, 1.410, 1.518, 1.675, 1.888, 2.161, 2.527, 3.026,
++               3.319, 2.854, 2.410, 2.121, 1.904, 1.743, 1.622, 1.552, 1.530, 1.549, 1.615, 1.720, 1.890, 2.107, 2.385, 2.830, 3.329,
++               3.595, 3.210, 2.705, 2.373, 2.139, 1.953, 1.840, 1.776, 1.738, 1.760, 1.835, 1.946, 2.132, 2.360, 2.683, 3.184, 3.539 ]
++          g: [ 3.223, 2.833, 2.385, 2.108, 1.912, 1.772, 1.676, 1.624, 1.604, 1.622, 1.677, 1.771, 1.915, 2.103, 2.387, 2.806, 3.227,
++               2.953, 2.524, 2.150, 1.910, 1.725, 1.595, 1.506, 1.450, 1.433, 1.448, 1.502, 1.596, 1.734, 1.914, 2.161, 2.527, 3.007,
++               2.639, 2.270, 1.953, 1.735, 1.556, 1.429, 1.338, 1.285, 1.267, 1.284, 1.338, 1.427, 1.563, 1.738, 1.963, 2.274, 2.711,
++               2.433, 2.096, 1.814, 1.598, 1.432, 1.303, 1.213, 1.158, 1.140, 1.157, 1.211, 1.301, 1.429, 1.601, 1.825, 2.112, 2.512,
++               2.286, 1.990, 1.720, 1.512, 1.343, 1.217, 1.124, 1.075, 1.059, 1.073, 1.125, 1.218, 1.344, 1.515, 1.729, 2.008, 2.359,
++               2.215, 1.934, 1.671, 1.461, 1.293, 1.167, 1.080, 1.032, 1.014, 1.028, 1.077, 1.166, 1.294, 1.463, 1.675, 1.943, 2.286,
++               2.198, 1.916, 1.654, 1.447, 1.279, 1.151, 1.066, 1.017, 1.000, 1.017, 1.063, 1.149, 1.277, 1.445, 1.660, 1.923, 2.262,
++               2.214, 1.937, 1.674, 1.463, 1.299, 1.172, 1.084, 1.035, 1.020, 1.035, 1.083, 1.171, 1.298, 1.463, 1.675, 1.952, 2.293,
++               2.300, 2.001, 1.728, 1.520, 1.353, 1.228, 1.139, 1.088, 1.073, 1.087, 1.137, 1.227, 1.355, 1.517, 1.737, 2.009, 2.381,
++               2.446, 2.103, 1.823, 1.608, 1.445, 1.314, 1.226, 1.173, 1.156, 1.173, 1.225, 1.318, 1.442, 1.612, 1.837, 2.121, 2.526,
++               2.658, 2.277, 1.966, 1.746, 1.571, 1.443, 1.353, 1.302, 1.284, 1.302, 1.353, 1.446, 1.577, 1.749, 1.982, 2.294, 2.744,
++               2.935, 2.539, 2.170, 1.918, 1.742, 1.610, 1.518, 1.468, 1.450, 1.469, 1.524, 1.617, 1.749, 1.936, 2.181, 2.558, 3.012,
++               3.164, 2.850, 2.434, 2.134, 1.933, 1.801, 1.708, 1.658, 1.633, 1.662, 1.714, 1.814, 1.962, 2.150, 2.450, 2.844, 3.220 ]
++          b: [ 3.239, 2.847, 2.393, 2.097, 1.917, 1.770, 1.668, 1.617, 1.596, 1.616, 1.674, 1.775, 1.934, 2.119, 2.420, 2.820, 3.243,
++               2.936, 2.527, 2.157, 1.913, 1.731, 1.600, 1.503, 1.444, 1.427, 1.449, 1.508, 1.604, 1.743, 1.933, 2.174, 2.541, 2.976,
++               2.651, 2.273, 1.953, 1.732, 1.563, 1.437, 1.342, 1.287, 1.271, 1.292, 1.347, 1.445, 1.575, 1.747, 1.975, 2.286, 2.712,
++               2.415, 2.082, 1.800, 1.594, 1.435, 1.310, 1.217, 1.163, 1.145, 1.166, 1.222, 1.311, 1.445, 1.602, 1.824, 2.099, 2.484,
++               2.254, 1.964, 1.705, 1.505, 1.341, 1.218, 1.129, 1.080, 1.062, 1.079, 1.132, 1.223, 1.349, 1.506, 1.719, 1.980, 2.325,
++               2.186, 1.916, 1.661, 1.454, 1.292, 1.168, 1.082, 1.033, 1.015, 1.029, 1.080, 1.168, 1.292, 1.456, 1.664, 1.932, 2.246,
++               2.164, 1.898, 1.646, 1.441, 1.277, 1.154, 1.068, 1.017, 1.000, 1.015, 1.067, 1.152, 1.278, 1.439, 1.641, 1.915, 2.229,
++               2.191, 1.921, 1.663, 1.459, 1.298, 1.175, 1.086, 1.036, 1.018, 1.033, 1.084, 1.172, 1.293, 1.456, 1.668, 1.931, 2.253,
++               2.270, 1.984, 1.719, 1.518, 1.357, 1.232, 1.143, 1.088, 1.073, 1.088, 1.137, 1.231, 1.350, 1.513, 1.725, 1.995, 2.347,
++               2.423, 2.094, 1.824, 1.610, 1.443, 1.318, 1.227, 1.173, 1.153, 1.174, 1.227, 1.318, 1.442, 1.616, 1.826, 2.105, 2.499,
++               2.651, 2.279, 1.973, 1.748, 1.572, 1.443, 1.347, 1.297, 1.274, 1.295, 1.348, 1.447, 1.575, 1.750, 1.979, 2.277, 2.705,
++               2.928, 2.559, 2.176, 1.928, 1.738, 1.610, 1.506, 1.451, 1.436, 1.456, 1.509, 1.611, 1.752, 1.927, 2.181, 2.562, 2.991,
++               3.182, 2.847, 2.444, 2.131, 1.931, 1.793, 1.681, 1.625, 1.604, 1.633, 1.684, 1.798, 1.950, 2.137, 2.447, 2.859, 3.188 ]
++        - ct: 7500
++          r: [ 3.689, 3.231, 2.695, 2.364, 2.116, 1.949, 1.836, 1.761, 1.735, 1.757, 1.831, 1.957, 2.121, 2.349, 2.699, 3.210, 3.689,
++               3.348, 2.876, 2.424, 2.113, 1.900, 1.736, 1.618, 1.548, 1.530, 1.546, 1.613, 1.733, 1.903, 2.120, 2.428, 2.852, 3.403,
++               3.029, 2.548, 2.191, 1.907, 1.696, 1.528, 1.419, 1.353, 1.325, 1.344, 1.410, 1.527, 1.694, 1.908, 2.192, 2.557, 3.024,
++               2.734, 2.353, 2.006, 1.747, 1.538, 1.376, 1.260, 1.196, 1.170, 1.189, 1.252, 1.364, 1.522, 1.727, 1.999, 2.333, 2.786,
++               2.561, 2.206, 1.882, 1.632, 1.423, 1.269, 1.154, 1.094, 1.072, 1.089, 1.149, 1.255, 1.410, 1.617, 1.878, 2.201, 2.607,
++               2.485, 2.133, 1.823, 1.567, 1.360, 1.206, 1.096, 1.040, 1.018, 1.032, 1.091, 1.192, 1.346, 1.546, 1.798, 2.116, 2.516,
++               2.451, 2.133, 1.809, 1.545, 1.343, 1.190, 1.084, 1.024, 1.000, 1.016, 1.072, 1.171, 1.319, 1.525, 1.779, 2.095, 2.480,
++               2.484, 2.135, 1.828, 1.568, 1.362, 1.209, 1.102, 1.044, 1.021, 1.036, 1.090, 1.191, 1.343, 1.548, 1.811, 2.116, 2.517,
++               2.573, 2.212, 1.901, 1.637, 1.433, 1.279, 1.166, 1.104, 1.083, 1.100, 1.152, 1.262, 1.409, 1.613, 1.870, 2.199, 2.597,
++               2.763, 2.356, 2.019, 1.758, 1.545, 1.390, 1.271, 1.205, 1.183, 1.199, 1.259, 1.369, 1.523, 1.728, 1.986, 2.339, 2.771,
++               2.994, 2.557, 2.187, 1.921, 1.707, 1.547, 1.428, 1.362, 1.332, 1.356, 1.414, 1.523, 1.681, 1.896, 2.172, 2.541, 3.045,
++               3.341, 2.872, 2.423, 2.132, 1.912, 1.750, 1.628, 1.557, 1.535, 1.555, 1.621, 1.727, 1.899, 2.118, 2.398, 2.847, 3.351,
++               3.619, 3.231, 2.721, 2.386, 2.149, 1.962, 1.848, 1.783, 1.745, 1.767, 1.843, 1.955, 2.142, 2.373, 2.699, 3.204, 3.563 ]
++          g: [ 3.223, 2.833, 2.385, 2.108, 1.912, 1.772, 1.676, 1.624, 1.604, 1.622, 1.677, 1.771, 1.915, 2.103, 2.387, 2.806, 3.227,
++               2.953, 2.524, 2.150, 1.910, 1.725, 1.595, 1.506, 1.450, 1.433, 1.448, 1.502, 1.596, 1.734, 1.914, 2.161, 2.527, 3.007,
++               2.639, 2.270, 1.953, 1.735, 1.556, 1.429, 1.338, 1.285, 1.267, 1.284, 1.338, 1.427, 1.563, 1.738, 1.963, 2.274, 2.711,
++               2.433, 2.096, 1.814, 1.598, 1.432, 1.303, 1.213, 1.158, 1.140, 1.157, 1.211, 1.301, 1.429, 1.601, 1.825, 2.112, 2.512,
++               2.286, 1.990, 1.720, 1.512, 1.343, 1.217, 1.124, 1.075, 1.059, 1.073, 1.125, 1.218, 1.344, 1.515, 1.729, 2.008, 2.359,
++               2.215, 1.934, 1.671, 1.461, 1.293, 1.167, 1.080, 1.032, 1.014, 1.028, 1.077, 1.166, 1.294, 1.463, 1.675, 1.943, 2.286,
++               2.198, 1.916, 1.654, 1.447, 1.279, 1.151, 1.066, 1.017, 1.000, 1.017, 1.063, 1.149, 1.277, 1.445, 1.660, 1.923, 2.262,
++               2.214, 1.937, 1.674, 1.463, 1.299, 1.172, 1.084, 1.035, 1.020, 1.035, 1.083, 1.171, 1.298, 1.463, 1.675, 1.952, 2.293,
++               2.300, 2.001, 1.728, 1.520, 1.353, 1.228, 1.139, 1.088, 1.073, 1.087, 1.137, 1.227, 1.355, 1.517, 1.737, 2.009, 2.381,
++               2.446, 2.103, 1.823, 1.608, 1.445, 1.314, 1.226, 1.173, 1.156, 1.173, 1.225, 1.318, 1.442, 1.612, 1.837, 2.121, 2.526,
++               2.658, 2.277, 1.966, 1.746, 1.571, 1.443, 1.353, 1.302, 1.284, 1.302, 1.353, 1.446, 1.577, 1.749, 1.982, 2.294, 2.744,
++               2.935, 2.539, 2.170, 1.918, 1.742, 1.610, 1.518, 1.468, 1.450, 1.469, 1.524, 1.617, 1.749, 1.936, 2.181, 2.558, 3.012,
++               3.164, 2.850, 2.434, 2.134, 1.933, 1.801, 1.708, 1.658, 1.633, 1.662, 1.714, 1.814, 1.962, 2.150, 2.450, 2.844, 3.220 ]
++          b: [ 3.239, 2.847, 2.393, 2.097, 1.917, 1.770, 1.668, 1.617, 1.596, 1.616, 1.674, 1.775, 1.934, 2.119, 2.420, 2.820, 3.243,
++               2.936, 2.527, 2.157, 1.913, 1.731, 1.600, 1.503, 1.444, 1.427, 1.449, 1.508, 1.604, 1.743, 1.933, 2.174, 2.541, 2.976,
++               2.651, 2.273, 1.953, 1.732, 1.563, 1.437, 1.342, 1.287, 1.271, 1.292, 1.347, 1.445, 1.575, 1.747, 1.975, 2.286, 2.712,
++               2.415, 2.082, 1.800, 1.594, 1.435, 1.310, 1.217, 1.163, 1.145, 1.166, 1.222, 1.311, 1.445, 1.602, 1.824, 2.099, 2.484,
++               2.254, 1.964, 1.705, 1.505, 1.341, 1.218, 1.129, 1.080, 1.062, 1.079, 1.132, 1.223, 1.349, 1.506, 1.719, 1.980, 2.325,
++               2.186, 1.916, 1.661, 1.454, 1.292, 1.168, 1.082, 1.033, 1.015, 1.029, 1.080, 1.168, 1.292, 1.456, 1.664, 1.932, 2.246,
++               2.164, 1.898, 1.646, 1.441, 1.277, 1.154, 1.068, 1.017, 1.000, 1.015, 1.067, 1.152, 1.278, 1.439, 1.641, 1.915, 2.229,
++               2.191, 1.921, 1.663, 1.459, 1.298, 1.175, 1.086, 1.036, 1.018, 1.033, 1.084, 1.172, 1.293, 1.456, 1.668, 1.931, 2.253,
++               2.270, 1.984, 1.719, 1.518, 1.357, 1.232, 1.143, 1.088, 1.073, 1.088, 1.137, 1.231, 1.350, 1.513, 1.725, 1.995, 2.347,
++               2.423, 2.094, 1.824, 1.610, 1.443, 1.318, 1.227, 1.173, 1.153, 1.174, 1.227, 1.318, 1.442, 1.616, 1.826, 2.105, 2.499,
++               2.651, 2.279, 1.973, 1.748, 1.572, 1.443, 1.347, 1.297, 1.274, 1.295, 1.348, 1.447, 1.575, 1.750, 1.979, 2.277, 2.705,
++               2.928, 2.559, 2.176, 1.928, 1.738, 1.610, 1.506, 1.451, 1.436, 1.456, 1.509, 1.611, 1.752, 1.927, 2.181, 2.562, 2.991,
++               3.182, 2.847, 2.444, 2.131, 1.931, 1.793, 1.681, 1.625, 1.604, 1.633, 1.684, 1.798, 1.950, 2.137, 2.447, 2.859, 3.188 ]
+   - Ccm:
+       # Rear module. Matrices extracted from the OEM
+       # Chromatix tuning; every row sums to one so neutral scenes stay
+@@ -48,7 +222,7 @@ algorithms:
+           offsets: [ 0, 0, 0 ]
+   - Adjust:
+   - Agc:
+-      targetSrgb: 0.49
++      targetSrgb: 0.45
+       highlightGuardRatio: 0.05
+       antiBandingHz: 50
+ ...
+diff --git a/src/ipa/simple/data/hi1337-gts9u.yaml b/src/ipa/simple/data/hi1337-gts9u.yaml
+index 290426b..537ce03 100644
+--- a/src/ipa/simple/data/hi1337-gts9u.yaml
++++ b/src/ipa/simple/data/hi1337-gts9u.yaml
+@@ -6,10 +6,194 @@ algorithms:
+   - BlackLevel:
+   - Awb:
+       algorithm: grey
++      awbEmaAlpha: 0.22
++      rGainScale: 1.02
++      bGainScale: 0.96
++      maxBlueGain: 2.4
++      minRbProduct: 2.95
++      minRedGain: 1.15
++      lscK1: 0.85
++      lscK2: 0.25
++      lscMaxGain: 1.45
++      lscMaxLumaGain: 1.85
++      # OEM HI1337 Planckian locus reference points [R/G, B/G, CCT] from com.samsung.tuned.hynix_hi1337.bin.
++      refPoints:
++        - [ 1.3420, 0.2112, 2000 ]
++        - [ 1.0030, 0.2949, 2300 ]
++        - [ 0.8061, 0.3482, 2856 ]
++        - [ 0.5814, 0.4380, 3500 ]
++        - [ 0.5356, 0.4245, 4000 ]
++        - [ 0.5099, 0.4242, 4100 ]
++        - [ 0.5086, 0.5442, 5000 ]
++        - [ 0.4544, 0.6506, 6500 ]
++        - [ 0.4221, 0.6950, 7500 ]
++        - [ 0.2371, 1.0467, 10000 ]
++      # OEM 17x13 per-channel 2D LSC meshes from com.samsung.tuned.hynix_hi1337.bin (lsc42_ife_v2).
++      lscMeshes:
++        - ct: 2875
++          r: [ 3.714, 3.251, 2.711, 2.376, 2.126, 1.958, 1.844, 1.768, 1.742, 1.764, 1.838, 1.966, 2.132, 2.362, 2.715, 3.231, 3.714,
++               3.369, 2.894, 2.438, 2.124, 1.908, 1.743, 1.624, 1.554, 1.535, 1.551, 1.618, 1.740, 1.912, 2.131, 2.441, 2.869, 3.425,
++               3.048, 2.563, 2.202, 1.915, 1.702, 1.533, 1.423, 1.357, 1.328, 1.347, 1.414, 1.531, 1.700, 1.916, 2.203, 2.572, 3.043,
++               2.750, 2.366, 2.015, 1.754, 1.543, 1.380, 1.262, 1.197, 1.172, 1.190, 1.255, 1.367, 1.527, 1.734, 2.008, 2.346, 2.803,
++               2.575, 2.217, 1.890, 1.638, 1.427, 1.271, 1.155, 1.095, 1.072, 1.090, 1.150, 1.257, 1.414, 1.623, 1.886, 2.212, 2.623,
++               2.499, 2.144, 1.831, 1.572, 1.364, 1.208, 1.097, 1.040, 1.018, 1.033, 1.092, 1.194, 1.349, 1.551, 1.805, 2.126, 2.530,
++               2.465, 2.144, 1.816, 1.550, 1.346, 1.192, 1.085, 1.025, 1.000, 1.017, 1.073, 1.172, 1.322, 1.530, 1.786, 2.105, 2.494,
++               2.498, 2.146, 1.836, 1.574, 1.365, 1.211, 1.103, 1.045, 1.021, 1.037, 1.091, 1.193, 1.347, 1.554, 1.818, 2.126, 2.531,
++               2.588, 2.223, 1.910, 1.643, 1.437, 1.282, 1.168, 1.105, 1.083, 1.101, 1.153, 1.265, 1.413, 1.619, 1.878, 2.211, 2.611,
++               2.779, 2.369, 2.029, 1.765, 1.550, 1.394, 1.273, 1.207, 1.184, 1.200, 1.262, 1.372, 1.528, 1.735, 1.995, 2.351, 2.788,
++               3.012, 2.572, 2.198, 1.930, 1.713, 1.553, 1.432, 1.366, 1.335, 1.359, 1.418, 1.528, 1.687, 1.905, 2.183, 2.556, 3.064,
++               3.363, 2.889, 2.436, 2.142, 1.921, 1.757, 1.634, 1.562, 1.540, 1.560, 1.626, 1.734, 1.907, 2.128, 2.411, 2.864, 3.373,
++               3.644, 3.251, 2.737, 2.399, 2.160, 1.971, 1.856, 1.791, 1.752, 1.774, 1.851, 1.964, 2.153, 2.385, 2.715, 3.225, 3.587 ]
++          g: [ 3.223, 2.833, 2.385, 2.108, 1.912, 1.772, 1.676, 1.624, 1.604, 1.622, 1.677, 1.771, 1.915, 2.103, 2.387, 2.806, 3.227,
++               2.953, 2.524, 2.150, 1.910, 1.725, 1.595, 1.506, 1.450, 1.433, 1.448, 1.502, 1.596, 1.734, 1.914, 2.161, 2.527, 3.007,
++               2.639, 2.270, 1.953, 1.735, 1.556, 1.429, 1.338, 1.285, 1.267, 1.284, 1.338, 1.427, 1.563, 1.738, 1.963, 2.274, 2.711,
++               2.433, 2.096, 1.814, 1.598, 1.432, 1.303, 1.213, 1.158, 1.140, 1.157, 1.211, 1.301, 1.429, 1.601, 1.825, 2.112, 2.512,
++               2.286, 1.990, 1.720, 1.512, 1.343, 1.217, 1.124, 1.075, 1.059, 1.073, 1.125, 1.218, 1.344, 1.515, 1.729, 2.008, 2.359,
++               2.215, 1.934, 1.671, 1.461, 1.293, 1.167, 1.080, 1.032, 1.014, 1.028, 1.077, 1.166, 1.294, 1.463, 1.675, 1.943, 2.286,
++               2.198, 1.916, 1.654, 1.447, 1.279, 1.151, 1.066, 1.017, 1.000, 1.017, 1.063, 1.149, 1.277, 1.445, 1.660, 1.923, 2.262,
++               2.214, 1.937, 1.674, 1.463, 1.299, 1.172, 1.084, 1.035, 1.020, 1.035, 1.083, 1.171, 1.298, 1.463, 1.675, 1.952, 2.293,
++               2.300, 2.001, 1.728, 1.520, 1.353, 1.228, 1.139, 1.088, 1.073, 1.087, 1.137, 1.227, 1.355, 1.517, 1.737, 2.009, 2.381,
++               2.446, 2.103, 1.823, 1.608, 1.445, 1.314, 1.226, 1.173, 1.156, 1.173, 1.225, 1.318, 1.442, 1.612, 1.837, 2.121, 2.526,
++               2.658, 2.277, 1.966, 1.746, 1.571, 1.443, 1.353, 1.302, 1.284, 1.302, 1.353, 1.446, 1.577, 1.749, 1.982, 2.294, 2.744,
++               2.935, 2.539, 2.170, 1.918, 1.742, 1.610, 1.518, 1.468, 1.450, 1.469, 1.524, 1.617, 1.749, 1.936, 2.181, 2.558, 3.012,
++               3.164, 2.850, 2.434, 2.134, 1.933, 1.801, 1.708, 1.658, 1.633, 1.662, 1.714, 1.814, 1.962, 2.150, 2.450, 2.844, 3.220 ]
++          b: [ 3.239, 2.847, 2.393, 2.097, 1.917, 1.770, 1.668, 1.617, 1.596, 1.616, 1.674, 1.775, 1.934, 2.119, 2.420, 2.820, 3.243,
++               2.936, 2.527, 2.157, 1.913, 1.731, 1.600, 1.503, 1.444, 1.427, 1.449, 1.508, 1.604, 1.743, 1.933, 2.174, 2.541, 2.976,
++               2.651, 2.273, 1.953, 1.732, 1.563, 1.437, 1.342, 1.287, 1.271, 1.292, 1.347, 1.445, 1.575, 1.747, 1.975, 2.286, 2.712,
++               2.415, 2.082, 1.800, 1.594, 1.435, 1.310, 1.217, 1.163, 1.145, 1.166, 1.222, 1.311, 1.445, 1.602, 1.824, 2.099, 2.484,
++               2.254, 1.964, 1.705, 1.505, 1.341, 1.218, 1.129, 1.080, 1.062, 1.079, 1.132, 1.223, 1.349, 1.506, 1.719, 1.980, 2.325,
++               2.186, 1.916, 1.661, 1.454, 1.292, 1.168, 1.082, 1.033, 1.015, 1.029, 1.080, 1.168, 1.292, 1.456, 1.664, 1.932, 2.246,
++               2.164, 1.898, 1.646, 1.441, 1.277, 1.154, 1.068, 1.017, 1.000, 1.015, 1.067, 1.152, 1.278, 1.439, 1.641, 1.915, 2.229,
++               2.191, 1.921, 1.663, 1.459, 1.298, 1.175, 1.086, 1.036, 1.018, 1.033, 1.084, 1.172, 1.293, 1.456, 1.668, 1.931, 2.253,
++               2.270, 1.984, 1.719, 1.518, 1.357, 1.232, 1.143, 1.088, 1.073, 1.088, 1.137, 1.231, 1.350, 1.513, 1.725, 1.995, 2.347,
++               2.423, 2.094, 1.824, 1.610, 1.443, 1.318, 1.227, 1.173, 1.153, 1.174, 1.227, 1.318, 1.442, 1.616, 1.826, 2.105, 2.499,
++               2.651, 2.279, 1.973, 1.748, 1.572, 1.443, 1.347, 1.297, 1.274, 1.295, 1.348, 1.447, 1.575, 1.750, 1.979, 2.277, 2.705,
++               2.928, 2.559, 2.176, 1.928, 1.738, 1.610, 1.506, 1.451, 1.436, 1.456, 1.509, 1.611, 1.752, 1.927, 2.181, 2.562, 2.991,
++               3.182, 2.847, 2.444, 2.131, 1.931, 1.793, 1.681, 1.625, 1.604, 1.633, 1.684, 1.798, 1.950, 2.137, 2.447, 2.859, 3.188 ]
++        - ct: 4000
++          r: [ 3.463, 3.043, 2.553, 2.249, 2.022, 1.869, 1.766, 1.697, 1.673, 1.693, 1.761, 1.876, 2.027, 2.236, 2.556, 3.024, 3.463,
++               3.150, 2.719, 2.305, 2.020, 1.824, 1.674, 1.566, 1.502, 1.486, 1.500, 1.561, 1.671, 1.827, 2.026, 2.307, 2.696, 3.201,
++               2.859, 2.418, 2.090, 1.831, 1.637, 1.484, 1.384, 1.324, 1.298, 1.315, 1.376, 1.482, 1.635, 1.831, 2.092, 2.426, 2.854,
++               2.588, 2.240, 1.921, 1.684, 1.492, 1.344, 1.238, 1.179, 1.156, 1.173, 1.231, 1.333, 1.478, 1.666, 1.915, 2.221, 2.636,
++               2.429, 2.104, 1.808, 1.579, 1.388, 1.246, 1.141, 1.086, 1.066, 1.081, 1.136, 1.233, 1.376, 1.565, 1.804, 2.100, 2.472,
++               2.360, 2.038, 1.754, 1.519, 1.330, 1.189, 1.088, 1.036, 1.016, 1.030, 1.083, 1.176, 1.317, 1.500, 1.731, 2.022, 2.388,
++               2.329, 2.038, 1.741, 1.499, 1.314, 1.174, 1.077, 1.022, 1.000, 1.015, 1.066, 1.156, 1.292, 1.481, 1.713, 2.003, 2.356,
++               2.359, 2.040, 1.759, 1.521, 1.332, 1.191, 1.094, 1.041, 1.019, 1.033, 1.083, 1.175, 1.314, 1.502, 1.742, 2.022, 2.390,
++               2.441, 2.110, 1.826, 1.584, 1.396, 1.256, 1.152, 1.096, 1.076, 1.091, 1.139, 1.240, 1.375, 1.562, 1.797, 2.098, 2.462,
++               2.614, 2.242, 1.933, 1.694, 1.499, 1.358, 1.248, 1.188, 1.167, 1.182, 1.238, 1.338, 1.479, 1.667, 1.903, 2.226, 2.622,
++               2.826, 2.426, 2.087, 1.844, 1.647, 1.501, 1.392, 1.332, 1.304, 1.326, 1.379, 1.479, 1.624, 1.821, 2.074, 2.412, 2.873,
++               3.144, 2.714, 2.303, 2.037, 1.836, 1.687, 1.575, 1.510, 1.490, 1.508, 1.568, 1.666, 1.823, 2.024, 2.281, 2.692, 3.153,
++               3.399, 3.043, 2.577, 2.269, 2.053, 1.881, 1.777, 1.717, 1.682, 1.703, 1.772, 1.875, 2.046, 2.257, 2.556, 3.019, 3.348 ]
++          g: [ 3.223, 2.833, 2.385, 2.108, 1.912, 1.772, 1.676, 1.624, 1.604, 1.622, 1.677, 1.771, 1.915, 2.103, 2.387, 2.806, 3.227,
++               2.953, 2.524, 2.150, 1.910, 1.725, 1.595, 1.506, 1.450, 1.433, 1.448, 1.502, 1.596, 1.734, 1.914, 2.161, 2.527, 3.007,
++               2.639, 2.270, 1.953, 1.735, 1.556, 1.429, 1.338, 1.285, 1.267, 1.284, 1.338, 1.427, 1.563, 1.738, 1.963, 2.274, 2.711,
++               2.433, 2.096, 1.814, 1.598, 1.432, 1.303, 1.213, 1.158, 1.140, 1.157, 1.211, 1.301, 1.429, 1.601, 1.825, 2.112, 2.512,
++               2.286, 1.990, 1.720, 1.512, 1.343, 1.217, 1.124, 1.075, 1.059, 1.073, 1.125, 1.218, 1.344, 1.515, 1.729, 2.008, 2.359,
++               2.215, 1.934, 1.671, 1.461, 1.293, 1.167, 1.080, 1.032, 1.014, 1.028, 1.077, 1.166, 1.294, 1.463, 1.675, 1.943, 2.286,
++               2.198, 1.916, 1.654, 1.447, 1.279, 1.151, 1.066, 1.017, 1.000, 1.017, 1.063, 1.149, 1.277, 1.445, 1.660, 1.923, 2.262,
++               2.214, 1.937, 1.674, 1.463, 1.299, 1.172, 1.084, 1.035, 1.020, 1.035, 1.083, 1.171, 1.298, 1.463, 1.675, 1.952, 2.293,
++               2.300, 2.001, 1.728, 1.520, 1.353, 1.228, 1.139, 1.088, 1.073, 1.087, 1.137, 1.227, 1.355, 1.517, 1.737, 2.009, 2.381,
++               2.446, 2.103, 1.823, 1.608, 1.445, 1.314, 1.226, 1.173, 1.156, 1.173, 1.225, 1.318, 1.442, 1.612, 1.837, 2.121, 2.526,
++               2.658, 2.277, 1.966, 1.746, 1.571, 1.443, 1.353, 1.302, 1.284, 1.302, 1.353, 1.446, 1.577, 1.749, 1.982, 2.294, 2.744,
++               2.935, 2.539, 2.170, 1.918, 1.742, 1.610, 1.518, 1.468, 1.450, 1.469, 1.524, 1.617, 1.749, 1.936, 2.181, 2.558, 3.012,
++               3.164, 2.850, 2.434, 2.134, 1.933, 1.801, 1.708, 1.658, 1.633, 1.662, 1.714, 1.814, 1.962, 2.150, 2.450, 2.844, 3.220 ]
++          b: [ 3.150, 2.773, 2.337, 2.053, 1.880, 1.739, 1.641, 1.592, 1.572, 1.591, 1.647, 1.744, 1.897, 2.074, 2.363, 2.747, 3.153,
++               2.858, 2.466, 2.110, 1.877, 1.701, 1.576, 1.483, 1.426, 1.410, 1.431, 1.487, 1.580, 1.713, 1.895, 2.127, 2.479, 2.897,
++               2.585, 2.222, 1.915, 1.703, 1.541, 1.420, 1.329, 1.276, 1.260, 1.280, 1.333, 1.427, 1.552, 1.717, 1.936, 2.234, 2.643,
++               2.358, 2.039, 1.768, 1.571, 1.418, 1.297, 1.208, 1.156, 1.139, 1.159, 1.213, 1.298, 1.427, 1.578, 1.791, 2.055, 2.424,
++               2.204, 1.926, 1.677, 1.485, 1.327, 1.209, 1.124, 1.076, 1.060, 1.076, 1.127, 1.214, 1.335, 1.486, 1.690, 1.941, 2.272,
++               2.139, 1.879, 1.635, 1.436, 1.280, 1.161, 1.079, 1.031, 1.014, 1.028, 1.077, 1.161, 1.281, 1.438, 1.637, 1.894, 2.196,
++               2.117, 1.862, 1.620, 1.424, 1.266, 1.148, 1.065, 1.016, 1.000, 1.015, 1.064, 1.146, 1.267, 1.421, 1.616, 1.878, 2.180,
++               2.144, 1.884, 1.636, 1.441, 1.286, 1.168, 1.082, 1.034, 1.017, 1.032, 1.081, 1.165, 1.282, 1.438, 1.642, 1.893, 2.203,
++               2.220, 1.944, 1.690, 1.497, 1.343, 1.223, 1.137, 1.085, 1.070, 1.085, 1.131, 1.222, 1.336, 1.492, 1.696, 1.955, 2.293,
++               2.366, 2.051, 1.791, 1.585, 1.425, 1.305, 1.218, 1.166, 1.147, 1.167, 1.218, 1.306, 1.424, 1.592, 1.793, 2.060, 2.439,
++               2.585, 2.227, 1.934, 1.718, 1.549, 1.426, 1.333, 1.285, 1.263, 1.284, 1.334, 1.429, 1.552, 1.720, 1.940, 2.226, 2.637,
++               2.851, 2.496, 2.129, 1.891, 1.709, 1.586, 1.485, 1.433, 1.419, 1.438, 1.488, 1.587, 1.722, 1.890, 2.134, 2.500, 2.912,
++               3.095, 2.773, 2.386, 2.086, 1.893, 1.761, 1.654, 1.600, 1.580, 1.608, 1.656, 1.766, 1.912, 2.092, 2.389, 2.784, 3.100 ]
++        - ct: 5100
++          r: [ 3.664, 3.210, 2.680, 2.351, 2.105, 1.940, 1.829, 1.753, 1.728, 1.750, 1.823, 1.948, 2.111, 2.336, 2.683, 3.189, 3.664,
++               3.326, 2.859, 2.411, 2.103, 1.891, 1.730, 1.612, 1.543, 1.525, 1.541, 1.607, 1.726, 1.895, 2.110, 2.414, 2.834, 3.380,
++               3.010, 2.534, 2.180, 1.898, 1.689, 1.523, 1.415, 1.350, 1.322, 1.340, 1.406, 1.522, 1.687, 1.899, 2.181, 2.543, 3.005,
++               2.717, 2.341, 1.997, 1.740, 1.533, 1.373, 1.257, 1.194, 1.169, 1.187, 1.250, 1.361, 1.517, 1.720, 1.990, 2.321, 2.769,
++               2.546, 2.194, 1.874, 1.626, 1.419, 1.266, 1.153, 1.093, 1.071, 1.088, 1.147, 1.252, 1.407, 1.611, 1.870, 2.189, 2.592,
++               2.472, 2.122, 1.816, 1.561, 1.357, 1.204, 1.095, 1.039, 1.018, 1.032, 1.090, 1.190, 1.343, 1.541, 1.790, 2.105, 2.501,
++               2.438, 2.122, 1.801, 1.540, 1.340, 1.189, 1.083, 1.024, 1.000, 1.016, 1.071, 1.169, 1.316, 1.521, 1.771, 2.085, 2.467,
++               2.470, 2.125, 1.820, 1.563, 1.359, 1.207, 1.101, 1.044, 1.021, 1.036, 1.089, 1.189, 1.340, 1.543, 1.803, 2.105, 2.503,
++               2.558, 2.201, 1.893, 1.631, 1.429, 1.277, 1.165, 1.103, 1.082, 1.099, 1.150, 1.260, 1.405, 1.608, 1.862, 2.188, 2.582,
++               2.746, 2.344, 2.010, 1.751, 1.540, 1.387, 1.268, 1.203, 1.181, 1.197, 1.257, 1.365, 1.518, 1.721, 1.977, 2.326, 2.754,
++               2.975, 2.543, 2.176, 1.913, 1.700, 1.542, 1.424, 1.359, 1.329, 1.353, 1.410, 1.518, 1.675, 1.888, 2.161, 2.527, 3.026,
++               3.319, 2.854, 2.410, 2.121, 1.904, 1.743, 1.622, 1.552, 1.530, 1.549, 1.615, 1.720, 1.890, 2.107, 2.385, 2.830, 3.329,
++               3.595, 3.210, 2.705, 2.373, 2.139, 1.953, 1.840, 1.776, 1.738, 1.760, 1.835, 1.946, 2.132, 2.360, 2.683, 3.184, 3.539 ]
++          g: [ 3.223, 2.833, 2.385, 2.108, 1.912, 1.772, 1.676, 1.624, 1.604, 1.622, 1.677, 1.771, 1.915, 2.103, 2.387, 2.806, 3.227,
++               2.953, 2.524, 2.150, 1.910, 1.725, 1.595, 1.506, 1.450, 1.433, 1.448, 1.502, 1.596, 1.734, 1.914, 2.161, 2.527, 3.007,
++               2.639, 2.270, 1.953, 1.735, 1.556, 1.429, 1.338, 1.285, 1.267, 1.284, 1.338, 1.427, 1.563, 1.738, 1.963, 2.274, 2.711,
++               2.433, 2.096, 1.814, 1.598, 1.432, 1.303, 1.213, 1.158, 1.140, 1.157, 1.211, 1.301, 1.429, 1.601, 1.825, 2.112, 2.512,
++               2.286, 1.990, 1.720, 1.512, 1.343, 1.217, 1.124, 1.075, 1.059, 1.073, 1.125, 1.218, 1.344, 1.515, 1.729, 2.008, 2.359,
++               2.215, 1.934, 1.671, 1.461, 1.293, 1.167, 1.080, 1.032, 1.014, 1.028, 1.077, 1.166, 1.294, 1.463, 1.675, 1.943, 2.286,
++               2.198, 1.916, 1.654, 1.447, 1.279, 1.151, 1.066, 1.017, 1.000, 1.017, 1.063, 1.149, 1.277, 1.445, 1.660, 1.923, 2.262,
++               2.214, 1.937, 1.674, 1.463, 1.299, 1.172, 1.084, 1.035, 1.020, 1.035, 1.083, 1.171, 1.298, 1.463, 1.675, 1.952, 2.293,
++               2.300, 2.001, 1.728, 1.520, 1.353, 1.228, 1.139, 1.088, 1.073, 1.087, 1.137, 1.227, 1.355, 1.517, 1.737, 2.009, 2.381,
++               2.446, 2.103, 1.823, 1.608, 1.445, 1.314, 1.226, 1.173, 1.156, 1.173, 1.225, 1.318, 1.442, 1.612, 1.837, 2.121, 2.526,
++               2.658, 2.277, 1.966, 1.746, 1.571, 1.443, 1.353, 1.302, 1.284, 1.302, 1.353, 1.446, 1.577, 1.749, 1.982, 2.294, 2.744,
++               2.935, 2.539, 2.170, 1.918, 1.742, 1.610, 1.518, 1.468, 1.450, 1.469, 1.524, 1.617, 1.749, 1.936, 2.181, 2.558, 3.012,
++               3.164, 2.850, 2.434, 2.134, 1.933, 1.801, 1.708, 1.658, 1.633, 1.662, 1.714, 1.814, 1.962, 2.150, 2.450, 2.844, 3.220 ]
++          b: [ 3.239, 2.847, 2.393, 2.097, 1.917, 1.770, 1.668, 1.617, 1.596, 1.616, 1.674, 1.775, 1.934, 2.119, 2.420, 2.820, 3.243,
++               2.936, 2.527, 2.157, 1.913, 1.731, 1.600, 1.503, 1.444, 1.427, 1.449, 1.508, 1.604, 1.743, 1.933, 2.174, 2.541, 2.976,
++               2.651, 2.273, 1.953, 1.732, 1.563, 1.437, 1.342, 1.287, 1.271, 1.292, 1.347, 1.445, 1.575, 1.747, 1.975, 2.286, 2.712,
++               2.415, 2.082, 1.800, 1.594, 1.435, 1.310, 1.217, 1.163, 1.145, 1.166, 1.222, 1.311, 1.445, 1.602, 1.824, 2.099, 2.484,
++               2.254, 1.964, 1.705, 1.505, 1.341, 1.218, 1.129, 1.080, 1.062, 1.079, 1.132, 1.223, 1.349, 1.506, 1.719, 1.980, 2.325,
++               2.186, 1.916, 1.661, 1.454, 1.292, 1.168, 1.082, 1.033, 1.015, 1.029, 1.080, 1.168, 1.292, 1.456, 1.664, 1.932, 2.246,
++               2.164, 1.898, 1.646, 1.441, 1.277, 1.154, 1.068, 1.017, 1.000, 1.015, 1.067, 1.152, 1.278, 1.439, 1.641, 1.915, 2.229,
++               2.191, 1.921, 1.663, 1.459, 1.298, 1.175, 1.086, 1.036, 1.018, 1.033, 1.084, 1.172, 1.293, 1.456, 1.668, 1.931, 2.253,
++               2.270, 1.984, 1.719, 1.518, 1.357, 1.232, 1.143, 1.088, 1.073, 1.088, 1.137, 1.231, 1.350, 1.513, 1.725, 1.995, 2.347,
++               2.423, 2.094, 1.824, 1.610, 1.443, 1.318, 1.227, 1.173, 1.153, 1.174, 1.227, 1.318, 1.442, 1.616, 1.826, 2.105, 2.499,
++               2.651, 2.279, 1.973, 1.748, 1.572, 1.443, 1.347, 1.297, 1.274, 1.295, 1.348, 1.447, 1.575, 1.750, 1.979, 2.277, 2.705,
++               2.928, 2.559, 2.176, 1.928, 1.738, 1.610, 1.506, 1.451, 1.436, 1.456, 1.509, 1.611, 1.752, 1.927, 2.181, 2.562, 2.991,
++               3.182, 2.847, 2.444, 2.131, 1.931, 1.793, 1.681, 1.625, 1.604, 1.633, 1.684, 1.798, 1.950, 2.137, 2.447, 2.859, 3.188 ]
++        - ct: 7500
++          r: [ 3.689, 3.231, 2.695, 2.364, 2.116, 1.949, 1.836, 1.761, 1.735, 1.757, 1.831, 1.957, 2.121, 2.349, 2.699, 3.210, 3.689,
++               3.348, 2.876, 2.424, 2.113, 1.900, 1.736, 1.618, 1.548, 1.530, 1.546, 1.613, 1.733, 1.903, 2.120, 2.428, 2.852, 3.403,
++               3.029, 2.548, 2.191, 1.907, 1.696, 1.528, 1.419, 1.353, 1.325, 1.344, 1.410, 1.527, 1.694, 1.908, 2.192, 2.557, 3.024,
++               2.734, 2.353, 2.006, 1.747, 1.538, 1.376, 1.260, 1.196, 1.170, 1.189, 1.252, 1.364, 1.522, 1.727, 1.999, 2.333, 2.786,
++               2.561, 2.206, 1.882, 1.632, 1.423, 1.269, 1.154, 1.094, 1.072, 1.089, 1.149, 1.255, 1.410, 1.617, 1.878, 2.201, 2.607,
++               2.485, 2.133, 1.823, 1.567, 1.360, 1.206, 1.096, 1.040, 1.018, 1.032, 1.091, 1.192, 1.346, 1.546, 1.798, 2.116, 2.516,
++               2.451, 2.133, 1.809, 1.545, 1.343, 1.190, 1.084, 1.024, 1.000, 1.016, 1.072, 1.171, 1.319, 1.525, 1.779, 2.095, 2.480,
++               2.484, 2.135, 1.828, 1.568, 1.362, 1.209, 1.102, 1.044, 1.021, 1.036, 1.090, 1.191, 1.343, 1.548, 1.811, 2.116, 2.517,
++               2.573, 2.212, 1.901, 1.637, 1.433, 1.279, 1.166, 1.104, 1.083, 1.100, 1.152, 1.262, 1.409, 1.613, 1.870, 2.199, 2.597,
++               2.763, 2.356, 2.019, 1.758, 1.545, 1.390, 1.271, 1.205, 1.183, 1.199, 1.259, 1.369, 1.523, 1.728, 1.986, 2.339, 2.771,
++               2.994, 2.557, 2.187, 1.921, 1.707, 1.547, 1.428, 1.362, 1.332, 1.356, 1.414, 1.523, 1.681, 1.896, 2.172, 2.541, 3.045,
++               3.341, 2.872, 2.423, 2.132, 1.912, 1.750, 1.628, 1.557, 1.535, 1.555, 1.621, 1.727, 1.899, 2.118, 2.398, 2.847, 3.351,
++               3.619, 3.231, 2.721, 2.386, 2.149, 1.962, 1.848, 1.783, 1.745, 1.767, 1.843, 1.955, 2.142, 2.373, 2.699, 3.204, 3.563 ]
++          g: [ 3.223, 2.833, 2.385, 2.108, 1.912, 1.772, 1.676, 1.624, 1.604, 1.622, 1.677, 1.771, 1.915, 2.103, 2.387, 2.806, 3.227,
++               2.953, 2.524, 2.150, 1.910, 1.725, 1.595, 1.506, 1.450, 1.433, 1.448, 1.502, 1.596, 1.734, 1.914, 2.161, 2.527, 3.007,
++               2.639, 2.270, 1.953, 1.735, 1.556, 1.429, 1.338, 1.285, 1.267, 1.284, 1.338, 1.427, 1.563, 1.738, 1.963, 2.274, 2.711,
++               2.433, 2.096, 1.814, 1.598, 1.432, 1.303, 1.213, 1.158, 1.140, 1.157, 1.211, 1.301, 1.429, 1.601, 1.825, 2.112, 2.512,
++               2.286, 1.990, 1.720, 1.512, 1.343, 1.217, 1.124, 1.075, 1.059, 1.073, 1.125, 1.218, 1.344, 1.515, 1.729, 2.008, 2.359,
++               2.215, 1.934, 1.671, 1.461, 1.293, 1.167, 1.080, 1.032, 1.014, 1.028, 1.077, 1.166, 1.294, 1.463, 1.675, 1.943, 2.286,
++               2.198, 1.916, 1.654, 1.447, 1.279, 1.151, 1.066, 1.017, 1.000, 1.017, 1.063, 1.149, 1.277, 1.445, 1.660, 1.923, 2.262,
++               2.214, 1.937, 1.674, 1.463, 1.299, 1.172, 1.084, 1.035, 1.020, 1.035, 1.083, 1.171, 1.298, 1.463, 1.675, 1.952, 2.293,
++               2.300, 2.001, 1.728, 1.520, 1.353, 1.228, 1.139, 1.088, 1.073, 1.087, 1.137, 1.227, 1.355, 1.517, 1.737, 2.009, 2.381,
++               2.446, 2.103, 1.823, 1.608, 1.445, 1.314, 1.226, 1.173, 1.156, 1.173, 1.225, 1.318, 1.442, 1.612, 1.837, 2.121, 2.526,
++               2.658, 2.277, 1.966, 1.746, 1.571, 1.443, 1.353, 1.302, 1.284, 1.302, 1.353, 1.446, 1.577, 1.749, 1.982, 2.294, 2.744,
++               2.935, 2.539, 2.170, 1.918, 1.742, 1.610, 1.518, 1.468, 1.450, 1.469, 1.524, 1.617, 1.749, 1.936, 2.181, 2.558, 3.012,
++               3.164, 2.850, 2.434, 2.134, 1.933, 1.801, 1.708, 1.658, 1.633, 1.662, 1.714, 1.814, 1.962, 2.150, 2.450, 2.844, 3.220 ]
++          b: [ 3.239, 2.847, 2.393, 2.097, 1.917, 1.770, 1.668, 1.617, 1.596, 1.616, 1.674, 1.775, 1.934, 2.119, 2.420, 2.820, 3.243,
++               2.936, 2.527, 2.157, 1.913, 1.731, 1.600, 1.503, 1.444, 1.427, 1.449, 1.508, 1.604, 1.743, 1.933, 2.174, 2.541, 2.976,
++               2.651, 2.273, 1.953, 1.732, 1.563, 1.437, 1.342, 1.287, 1.271, 1.292, 1.347, 1.445, 1.575, 1.747, 1.975, 2.286, 2.712,
++               2.415, 2.082, 1.800, 1.594, 1.435, 1.310, 1.217, 1.163, 1.145, 1.166, 1.222, 1.311, 1.445, 1.602, 1.824, 2.099, 2.484,
++               2.254, 1.964, 1.705, 1.505, 1.341, 1.218, 1.129, 1.080, 1.062, 1.079, 1.132, 1.223, 1.349, 1.506, 1.719, 1.980, 2.325,
++               2.186, 1.916, 1.661, 1.454, 1.292, 1.168, 1.082, 1.033, 1.015, 1.029, 1.080, 1.168, 1.292, 1.456, 1.664, 1.932, 2.246,
++               2.164, 1.898, 1.646, 1.441, 1.277, 1.154, 1.068, 1.017, 1.000, 1.015, 1.067, 1.152, 1.278, 1.439, 1.641, 1.915, 2.229,
++               2.191, 1.921, 1.663, 1.459, 1.298, 1.175, 1.086, 1.036, 1.018, 1.033, 1.084, 1.172, 1.293, 1.456, 1.668, 1.931, 2.253,
++               2.270, 1.984, 1.719, 1.518, 1.357, 1.232, 1.143, 1.088, 1.073, 1.088, 1.137, 1.231, 1.350, 1.513, 1.725, 1.995, 2.347,
++               2.423, 2.094, 1.824, 1.610, 1.443, 1.318, 1.227, 1.173, 1.153, 1.174, 1.227, 1.318, 1.442, 1.616, 1.826, 2.105, 2.499,
++               2.651, 2.279, 1.973, 1.748, 1.572, 1.443, 1.347, 1.297, 1.274, 1.295, 1.348, 1.447, 1.575, 1.750, 1.979, 2.277, 2.705,
++               2.928, 2.559, 2.176, 1.928, 1.738, 1.610, 1.506, 1.451, 1.436, 1.456, 1.509, 1.611, 1.752, 1.927, 2.181, 2.562, 2.991,
++               3.182, 2.847, 2.444, 2.131, 1.931, 1.793, 1.681, 1.625, 1.604, 1.633, 1.684, 1.798, 1.950, 2.137, 2.447, 2.859, 3.188 ]
+   - Ccm:
+-      # Matrices extracted from the OEM Chromatix tuning for this HI1337
+-      # module. Every row sums to one, so neutral scenes stay neutral; the
+-      # previous 1.05 blue gain produced a visible cool cast.
++      # Rear module. Matrices extracted from the OEM
++      # Chromatix tuning; every row sums to one so neutral scenes stay
++      # neutral.
+       ccms:
+         - ct: 2500
+           ccm: [ 2.2814, -0.1952, -1.0862,
+@@ -38,4 +222,7 @@ algorithms:
+           offsets: [ 0, 0, 0 ]
+   - Adjust:
+   - Agc:
++      targetSrgb: 0.45
++      highlightGuardRatio: 0.05
++      antiBandingHz: 50
+ ...
+diff --git a/src/libcamera/shaders/bayer_1x_packed.frag b/src/libcamera/shaders/bayer_1x_packed.frag
+index c0f5346..27e6a2b 100644
+--- a/src/libcamera/shaders/bayer_1x_packed.frag
++++ b/src/libcamera/shaders/bayer_1x_packed.frag
+@@ -65,13 +65,16 @@ uniform vec2 tex_step;
+ uniform vec2 tex_bayer_first_red;
+ 
+ uniform sampler2D tex_y;
++uniform sampler2D tex_lsc;
+ uniform vec3 awb;
+ uniform mat3 ccm;
+ uniform vec3 blacklevel;
+ uniform float gamma;
+ uniform float contrastExp;
+ uniform float again;
++uniform float chromaSat;
+ uniform vec3 lscParams;
++uniform vec2 lscMeshRange;
+ 
+ float apply_contrast(float value)
+ {
+@@ -124,6 +127,15 @@ vec3 linear_to_srgb(vec3 c)
+ 	return mix(lo, hi, step(vec3(0.0031308), c));
+ }
+ 
++/* Analytic fit (max err 0.006) to Samsung OEM gamma15_ipe_v2 tone curve:
++ * crisp noise-free shadows, luminous midtones/skin, and silky highlight roll-off. */
++vec3 oem_samsung_tone(vec3 s)
++{
++	vec3 delta = s * (vec3(1.0) - s) *
++		(-1.26119 + s * (4.63516 + s * (-3.83801 + s * 0.71920)));
++	return clamp(s + delta * 0.75, 0.0, 1.0);
++}
++
+ void main(void)
+ {
+ 	vec3 rgb;
+@@ -327,9 +339,13 @@ void main(void)
+ 	float rawMax = max(rgb.r, max(rgb.g, rgb.b));
+ 	float rawClip = smoothstep(0.76, 0.96, rawMax);
+ 
+-	/* Radial 4:3 lens shading correction (attenuated at high ISO to avoid
+-	 * lifting corner shadow noise). */
+-	if (lscParams.z > 1.001) {
++	/* 2D per-channel OEM lens shading correction (17x13 RGB texture with
++	 * hardware bilinear filtering), falling back to radial LSC when absent. */
++	if (lscMeshRange.y > 0.0001) {
++		vec3 lscGain = vec3(lscMeshRange.x) +
++			       texture2D(tex_lsc, textureOut).rgb * lscMeshRange.y;
++		rgb *= lscGain;
++	} else if (lscParams.z > 1.001) {
+ 		vec2 ndc = (textureOut - 0.5) * 2.0;
+ 		float r2 = ndc.x * ndc.x + 0.5625 * ndc.y * ndc.y;
+ 		float lscRaw = 1.0 + lscParams.x * r2 + lscParams.y * r2 * r2;
+@@ -347,6 +363,13 @@ void main(void)
+ 	/* Colour Correction Matrix */
+ 	rgb = max(ccm * rgb, vec3(0.0));
+ 
++	/* Luminance-preserving high-ISO chroma roll-off (replaces CCM identity
++	 * blending so hues stay faithful while chroma speckles are suppressed). */
++	if (chromaSat < 0.999) {
++		float ySat = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
++		rgb = max(mix(vec3(ySat), rgb, chromaSat), vec3(0.0));
++	}
++
+ 	/* Also desaturate post-CCM super-bright speculars above 0.95 into clean white. */
+ 	float postMax = max(rgb.r, max(rgb.g, rgb.b));
+ 	float postClip = max(rawClip, smoothstep(0.95, 1.45, postMax));
+@@ -369,15 +392,19 @@ void main(void)
+ 	rgb.g = apply_contrast(rgb.g);
+ 	rgb.b = apply_contrast(rgb.b);
+ 
+-	/* Apply optional user gamma relative to default 2.2, then true sRGB EOTF. */
++	/* Apply optional user gamma relative to default 2.2, then sRGB + OEM tone curve. */
+ 	float gammaRel = gamma * 2.2;
+ 	if (abs(gammaRel - 1.0) > 0.01)
+ 		rgb = pow(max(rgb, vec3(0.0)), vec3(gammaRel));
+-	rgb = linear_to_srgb(rgb);
+-
+-	/* Subtle display-referred S-curve for crisp, clean modern tones (no muddy grey haze). */
+-	vec3 sCurve = rgb * rgb * (3.0 - 2.0 * rgb);
+-	rgb = mix(rgb, sCurve, 0.18);
++	rgb = oem_samsung_tone(linear_to_srgb(rgb));
++
++	/* Gentle low-ISO vibrance lift (preserves neutral greys and prevents red/skin clipping). */
++	float cMax = max(rgb.r, max(rgb.g, rgb.b));
++	float cMin = min(rgb.r, min(rgb.g, rgb.b));
++	float sat = (cMax > 0.001) ? (cMax - cMin) / cMax : 0.0;
++	float vib = 0.06 * (1.0 - gainT) * (1.0 - sat);
++	float dLum = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
++	rgb = clamp(mix(vec3(dLum), rgb, 1.0 + vib), 0.0, 1.0);
+ 
+ #if defined (SWAP_BLUE)
+ 	gl_FragColor = vec4(rgb.bgr, 1.0);
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index c88677c..5e728ac 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -119,7 +119,10 @@ int DebayerEGL::getShaderVariableLocations(void)
+ 	gammaUniformDataIn_ = glGetUniformLocation(programId_, "gamma");
+ 	contrastExpUniformDataIn_ = glGetUniformLocation(programId_, "contrastExp");
+ 	againUniformDataIn_ = glGetUniformLocation(programId_, "again");
++	chromaSatUniformDataIn_ = glGetUniformLocation(programId_, "chromaSat");
+ 	lscParamsUniformDataIn_ = glGetUniformLocation(programId_, "lscParams");
++	lscTexUniformDataIn_ = glGetUniformLocation(programId_, "tex_lsc");
++	lscMeshRangeUniformDataIn_ = glGetUniformLocation(programId_, "lscMeshRange");
+ 
+ 	textureUniformStep_ = glGetUniformLocation(programId_, "tex_step");
+ 	textureUniformSize_ = glGetUniformLocation(programId_, "tex_size");
+@@ -498,11 +501,35 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 	LOG(Debayer, Debug) << " gammaUniformDataIn_ " << gammaUniformDataIn_ << " data " << params.gamma;
+ 
+ 	/*
+-	 * Contrast
++	 * Contrast, high-ISO chroma roll-off & 2D/radial LSC
+ 	 */
+ 	glUniform1f(contrastExpUniformDataIn_, params.contrastExp);
+ 	glUniform1f(againUniformDataIn_, params.analogueGain);
++	if (chromaSatUniformDataIn_ >= 0)
++		glUniform1f(chromaSatUniformDataIn_, params.chromaSat);
+ 	glUniform3f(lscParamsUniformDataIn_, params.lscK1, params.lscK2, params.lscMaxGain);
++
++	if (lscTexUniformDataIn_ >= 0 && lscMeshRangeUniformDataIn_ >= 0) {
++		if (params.lscMeshValid && params.lscMeshScale > 1e-4f) {
++			if (!lscTextureId_)
++				glGenTextures(1, &lscTextureId_);
++			glActiveTexture(GL_TEXTURE2);
++			glBindTexture(GL_TEXTURE_2D, lscTextureId_);
++			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++			glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB,
++				     DebayerParams::kLscWidth, DebayerParams::kLscHeight,
++				     0, GL_RGB, GL_UNSIGNED_BYTE, params.lscMesh.data());
++			glUniform1i(lscTexUniformDataIn_, 2);
++			glUniform2f(lscMeshRangeUniformDataIn_, params.lscMeshMin, params.lscMeshScale);
++			glActiveTexture(GL_TEXTURE0);
++		} else {
++			glUniform2f(lscMeshRangeUniformDataIn_, 1.0f, 0.0f);
++		}
++	}
+ 	LOG(Debayer, Debug) << " contrastExpUniformDataIn_ " << contrastExpUniformDataIn_ << " data " << params.contrastExp;
+ 
+ 	return;
+@@ -697,6 +724,11 @@ void DebayerEGL::stop()
+ 	eglImageOutCache_.clear();
+ 	eglImageInCache_.clear();
+ 
++	if (lscTextureId_) {
++		glDeleteTextures(1, &lscTextureId_);
++		lscTextureId_ = 0;
++	}
++
+ 	if (programId_)
+ 		glDeleteProgram(programId_);
+ }
+diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+index 540aadd..51697ae 100644
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -111,9 +111,13 @@ private:
+ 	/* Contrast */
+ 	GLint contrastExpUniformDataIn_;
+ 
+-	/* Analogue gain & radial LSC parameters */
++	/* Analogue gain, high-ISO chroma saturation & LSC parameters */
+ 	GLint againUniformDataIn_;
++	GLint chromaSatUniformDataIn_;
+ 	GLint lscParamsUniformDataIn_;
++	GLint lscTexUniformDataIn_;
++	GLint lscMeshRangeUniformDataIn_;
++	GLuint lscTextureId_ = 0;
+ 
+ 	Size nativeOutputSize_;
+ 	Rectangle window_;
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+index 4603bec..1338eaa 100644
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include "libcamera/internal/software_isp/swstats_cpu.h"
+ 
++#include <algorithm>
+ #include <cstdlib>
+ 
+ #include <libcamera/base/log.h>
+@@ -191,6 +192,10 @@ static constexpr int64_t kFocusCoring = 4;
+ 	const bool inCenterRow = (totalFocusRows_ > 0) && \
+ 		(currentFocusRow_ >= totalFocusRows_ / 4) && \
+ 		(currentFocusRow_ < (totalFocusRows_ * 3) / 4); \
++	const unsigned int gridRow = (totalFocusRows_ > 0) ? \
++		std::min(SwIspStats::kGridRows - 1, \
++			 (currentFocusRow_ * SwIspStats::kGridRows) / totalFocusRows_) : 0; \
++	const unsigned int gridDenom = std::max(lineTotalEst, 1u); \
+ 	const bool track2D = (stats_.size() == 1); \
+                                           \
+ 	uint64_t sumR = 0;                \
+@@ -219,6 +224,13 @@ static constexpr int64_t kFocusCoring = 4;
+ 		unclippedG += g;           \
+ 		unclippedB += b;           \
+ 		unclippedSamples++;        \
++		const unsigned int gridCol = std::min(SwIspStats::kGridCols - 1, \
++			(lineSamples * SwIspStats::kGridCols) / gridDenom); \
++		auto &cell = stats.awbGrid[gridRow * SwIspStats::kGridCols + gridCol]; \
++		cell.sumR += r / (div);    \
++		cell.sumG += g / (div);    \
++		cell.sumB += b / (div);    \
++		cell.samples++;            \
+ 	}                                  \
+                                            \
+ 	yVal = r * kRedYMul;               \
+@@ -498,6 +510,7 @@ void SwStatsCpu::startFrame(uint32_t frame)
+ 		s.centerSumG = 0;
+ 		s.centerSumB = 0;
+ 		s.centerSamples = 0;
++		s.awbGrid.fill({});
+ 		s.yHistogram.fill(0);
+ 	}
+ }
+@@ -524,6 +537,7 @@ void SwStatsCpu::finishFrame(uint32_t frame, uint32_t bufferId)
+ 		sharedStats_->centerSumG = 0;
+ 		sharedStats_->centerSumB = 0;
+ 		sharedStats_->centerSamples = 0;
++		sharedStats_->awbGrid.fill({});
+ 		sharedStats_->yHistogram.fill(0);
+ 		for (const auto &s : stats_) {
+ 			sharedStats_->sum_ += s.sum_;
+@@ -536,6 +550,12 @@ void SwStatsCpu::finishFrame(uint32_t frame, uint32_t bufferId)
+ 			sharedStats_->centerSumG += s.centerSumG;
+ 			sharedStats_->centerSumB += s.centerSumB;
+ 			sharedStats_->centerSamples += s.centerSamples;
++			for (unsigned int j = 0; j < SwIspStats::kGridCells; j++) {
++				sharedStats_->awbGrid[j].sumR += s.awbGrid[j].sumR;
++				sharedStats_->awbGrid[j].sumG += s.awbGrid[j].sumG;
++				sharedStats_->awbGrid[j].sumB += s.awbGrid[j].sumB;
++				sharedStats_->awbGrid[j].samples += s.awbGrid[j].samples;
++			}
+ 			for (unsigned int j = 0; j < SwIspStats::kYHistogramSize; j++)
+ 				sharedStats_->yHistogram[j] += s.yHistogram[j];
+ 		}

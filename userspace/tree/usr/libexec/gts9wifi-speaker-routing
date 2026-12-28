@@ -26,7 +26,27 @@ amixer -c "$CARD" cset name='Front Left Analog PCM Volume' 3 >/dev/null
 amixer -c "$CARD" cset name='Front Right Analog PCM Volume' 3 >/dev/null
 amixer -c "$CARD" cset name='Rear Left Analog PCM Volume' 3 >/dev/null
 amixer -c "$CARD" cset name='Rear Right Analog PCM Volume' 3 >/dev/null
-amixer -c "$CARD" cset name='Front Left DACPCM Source' ASP_RX1 >/dev/null
-amixer -c "$CARD" cset name='Front Right DACPCM Source' ASP_RX2 >/dev/null
-amixer -c "$CARD" cset name='Rear Left DACPCM Source' ASP_RX1 >/dev/null
-amixer -c "$CARD" cset name='Rear Right DACPCM Source' ASP_RX2 >/dev/null
+amixer -c "$CARD" cset name='Front Left Amplifier Mode' SPK >/dev/null 2>&1 || true
+amixer -c "$CARD" cset name='Front Right Amplifier Mode' SPK >/dev/null 2>&1 || true
+amixer -c "$CARD" cset name='Rear Left Amplifier Mode' SPK >/dev/null 2>&1 || true
+amixer -c "$CARD" cset name='Rear Right Amplifier Mode' SPK >/dev/null 2>&1 || true
+amixer -c "$CARD" cset name='Front Left DSP_RX1 Source' ASP_RX1 >/dev/null 2>&1 || true
+amixer -c "$CARD" cset name='Front Left DSP_RX2 Source' ASP_RX1 >/dev/null 2>&1 || true
+amixer -c "$CARD" cset name='Front Right DSP_RX1 Source' ASP_RX2 >/dev/null 2>&1 || true
+amixer -c "$CARD" cset name='Front Right DSP_RX2 Source' ASP_RX2 >/dev/null 2>&1 || true
+amixer -c "$CARD" cset name='Rear Left DSP_RX1 Source' ASP_RX1 >/dev/null 2>&1 || true
+amixer -c "$CARD" cset name='Rear Left DSP_RX2 Source' ASP_RX1 >/dev/null 2>&1 || true
+amixer -c "$CARD" cset name='Rear Right DSP_RX1 Source' ASP_RX2 >/dev/null 2>&1 || true
+amixer -c "$CARD" cset name='Rear Right DSP_RX2 Source' ASP_RX2 >/dev/null 2>&1 || true
+
+# Use CS35L45 Halo DSP1 speaker protection (DSP_TX1) when firmware is preloaded;
+# otherwise fall back safely to direct ASP_RX1/ASP_RX2 bypass.
+for amp_slot in "Front Left:ASP_RX1" "Front Right:ASP_RX2" "Rear Left:ASP_RX1" "Rear Right:ASP_RX2"; do
+    amp="${amp_slot%:*}"
+    slot="${amp_slot#*:}"
+    if amixer -c "$CARD" cget name="$amp DSP1 Preload Switch" 2>/dev/null | grep -q 'values=on'; then
+        amixer -c "$CARD" cset name="$amp DACPCM Source" DSP_TX1 >/dev/null
+    else
+        amixer -c "$CARD" cset name="$amp DACPCM Source" "$slot" >/dev/null
+    fi
+done

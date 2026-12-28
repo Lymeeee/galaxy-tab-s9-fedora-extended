@@ -72,7 +72,7 @@ fn params_for(p: PowerProfile) -> ProfileParams {
             max_freq: [None, None, None],
             boost: 1,
             uclamp_max: 1024,
-            uclamp_min_rt: 1024,
+            uclamp_min_rt: 128,
             gpu_max: 719_000_000,
             gpu_poll_ms: 10,
             wifi_powersave: false,
@@ -202,6 +202,51 @@ fn set_wifi_powersave(on: bool) {
                 .args(["dev", iface.trim(), "set", "power_save", mode])
                 .status();
         }
+    }
+}
+
+/// Apply CPU frequency caps and boost for a skin thermal tier without altering
+/// GPU devfreq or persisting profile changes.
+/// Tier 0 restores the active profile's normal CPU caps and boost.
+pub fn apply_cpu_thermal_cap(root: &SysRoot, profile: PowerProfile, tier: u8) {
+    let params = params_for(profile);
+    let tier_caps: [Option<u64>; 3] = match tier {
+        0 => [None, None, None],
+        1 => [None, Some(1_785_600), Some(1_708_800)],
+        2 => [Some(1_344_000), Some(1_401_600), Some(1_363_200)],
+        _ => [Some(1_113_600), Some(1_056_000), Some(998_400)],
+    };
+    let boost = if tier == 0 { params.boost } else { 0 };
+    let policies = [0, 3, 7];
+
+    for (idx, pol) in policies.iter().enumerate() {
+        let base = format!("/sys/devices/system/cpu/cpufreq/policy{pol}");
+        if !root.exists(&base) {
+            continue;
+        }
+        let cpuinfo_min = root.read_i64(&format!("{base}/cpuinfo_min_freq"));
+        let cpuinfo_max = root.read_i64(&format!("{base}/cpuinfo_max_freq"));
+        let profile_max = params.max_freq[idx].map(|v| v as i64).or(cpuinfo_max);
+        let target_max = match (profile_max, tier_caps[idx]) {
+            (Some(pm), Some(tc)) => Some(pm.min(tc as i64)),
+            (Some(pm), None) => Some(pm),
+            (None, Some(tc)) => Some(tc as i64),
+            (None, None) => None,
+        };
+        if let (Some(cmin), Some(tmax)) = (cpuinfo_min, target_max) {
+            let cur_min = root
+                .read_i64(&format!("{base}/scaling_min_freq"))
+                .unwrap_or(cmin);
+            if cur_min > tmax {
+                let _ = root.write_line(&format!("{base}/scaling_min_freq"), &cmin.to_string());
+            }
+            let _ = root.write_line(&format!("{base}/scaling_max_freq"), &tmax.to_string());
+        }
+    }
+
+    let boost_node = "/sys/devices/system/cpu/cpufreq/boost";
+    if root.exists(boost_node) {
+        let _ = root.write_line(boost_node, &boost.to_string());
     }
 }
 

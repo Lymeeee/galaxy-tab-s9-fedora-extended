@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.20
+Version:        0.18.21
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -127,6 +127,7 @@ if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database %{_datadir}/applications >/dev/null 2>&1 || :
 fi
 udevadm control --reload-rules >/dev/null 2>&1 || :
+udevadm trigger --subsystem-match=platform --sysname-match=1d84000.ufshc >/dev/null 2>&1 || :
 udevadm trigger --subsystem-match=block >/dev/null 2>&1 || :
 udevadm trigger --subsystem-match=power_supply >/dev/null 2>&1 || :
 # 0.17.2: double-tap-to-wake was removed from the kernel driver.
@@ -359,6 +360,8 @@ fi
 %{_userunitdir}/gts9d-session.service
 %dir %{_userunitdir}/background.slice.d
 %{_userunitdir}/background.slice.d/90-gts9wifi-efficiency.conf
+%dir %{_userunitdir}/session.slice.d
+%{_userunitdir}/session.slice.d/90-gts9wifi-responsiveness.conf
 %dir %{_unitdir}/irqbalance.service.d
 %{_unitdir}/irqbalance.service.d/90-gts9wifi-efficiency.conf
 %dir %{_unitdir}/system.slice.d
@@ -394,6 +397,7 @@ fi
 %{_udevrulesdir}/90-gts9wifi-hide-internal.rules
 %{_udevrulesdir}/90-gts9wifi-hide-camss-video.rules
 %{_udevrulesdir}/90-gts9wifi-usb-pm.rules
+%{_udevrulesdir}/90-gts9wifi-ufs-tuning.rules
 %{_prefix}/lib/modprobe.d/90-gts9wifi-blacklist-qcrypto.conf
 %dir %{_prefix}/lib/systemd/system.conf.d
 %{_prefix}/lib/systemd/system.conf.d/90-gts9wifi-glibc-thp.conf
@@ -451,6 +455,29 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Mon Dec 28 2026 Lymeeee <mr_xunyu@163.com> - 0.18.21-1
+- gts9d/spen_remote: filter BlueZ Device1 PropertiesChanged to connection/pairing
+  keys (ignoring RSSI/ManufacturerData) and ignore unrelated BLE devices during
+  idle so nearby BLE beacons cannot cause continuous D-Bus/CPU wakeups.
+- speaker audio: route CS35L45 quad-speaker playback through Halo DSP1
+  (DACPCM Source = DSP_TX1) with OEM calibration when DSP1 is preloaded and
+  automatic fallback to ASP_RX1/ASP_RX2; fix _ensure_user_speaker_eq_override()
+  in gts9wifi-settings to ignore commented lines and avoid duplicate EQ chains.
+- gts9d/thermal_guard: add skin-temperature thermal guard reading board_sensors
+  ap_therm/blkt_thm NTCs with 3 C hysteresis, progressively capping CPU clusters
+  and disabling boost when chassis temperature rises while staying zero-wakeup
+  when dark and cool.
+- gts9d/power & systemd slices: lower Performance uclamp_min_rt_default from
+  1024 to 128, add session.slice CPUWeight=200 and background.slice CPUWeight=50,
+  and sync tuned.conf profile summaries.
+- udev: add 90-gts9wifi-ufs-tuning.rules to enable UFS WriteBooster (wb_on=1)
+  on 1d84000.ufshc and set internal UFS LUNs to mq-deadline with 256 KiB
+  read-ahead.
+- gts9wifi-camera-calib & gts9wifi-settings: preserve existing non-CCM AWB/LSC/
+  Agc tuning on re-run, extract OEM Planckian refPoints and 2D 17x13 LSC meshes
+  from vendor Chromatix blobs, and sync default AWB presets with libcamera
+  gts9wifi18.
+
 * Sun Dec 27 2026 Lymeeee <mr_xunyu@163.com> - 0.18.20-1
 - gts9wifi-librepods & gts9wifi-settings: redirect LibrePods installer/updater
   to Lymeeee/librepods_next latest GitHub Release (aarch64 RPM), supporting

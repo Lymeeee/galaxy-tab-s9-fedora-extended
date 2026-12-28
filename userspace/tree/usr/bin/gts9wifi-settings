@@ -52,8 +52,8 @@ WIFI_REGDOM_PRESETS = [
     (None, '自定义二字码…'),
 ]
 CAMERA_AWB_SPECS = [
-    ('front', '前置相机白平衡', '/usr/share/libcamera/ipa/simple/hi1337-gts9u-front.yaml', (1.08, 0.88, 2.2)),
-    ('rear', '后置相机白平衡', '/usr/share/libcamera/ipa/simple/hi1337-gts9u-rear.yaml', (1.18, 0.80, 2.2)),
+    ('front', '前置相机白平衡', '/usr/share/libcamera/ipa/simple/hi1337-gts9u-front.yaml', (1.02, 0.95, 2.4)),
+    ('rear', '后置相机白平衡', '/usr/share/libcamera/ipa/simple/hi1337-gts9u-rear.yaml', (1.02, 0.96, 2.4)),
 ]
 SPEN_BUTTON_DEFAULT = 'KEY_PAGEDOWN'
 CHARGE_LIMIT_PRESETS = [
@@ -1049,7 +1049,12 @@ class Settings(Adw.Application):
             if 'gts9wifi.speaker-eq.custom = !true' not in line
         ]
         cleaned = ''.join(lines)
-        if 'gts9wifi.speaker-eq.custom' not in cleaned:
+        has_active_override = any(
+            not line.lstrip().startswith('#')
+            and 'gts9wifi.speaker-eq.custom' in line
+            for line in cleaned.splitlines()
+        )
+        if not has_active_override:
             header = (
                 '# Disable the system default EQ instance so PipeWire does not load both.\n'
                 'context.properties = {\n'

@@ -149,6 +149,9 @@ struct wacom_wez01 {
 	bool cover_closed;
 	u8 charge_stage;
 	int charge_status;
+	bool garage_logged;
+	bool last_logged_docked;
+	u8 last_logged_charge_state;
 	struct timer_list prox_timer;
 };
 
@@ -366,9 +369,20 @@ static bool wacom_wez01_handle_garage_reply(struct wacom_wez01 *w,
 
 	charge_state = data[2] & 0x0f;
 	WRITE_ONCE(w->charge_status, wacom_wez01_charge_status(charge_state));
-	dev_info(&w->client->dev,
-		 "S Pen garage reply: docked=%u charge-state=%u\n",
-		 READ_ONCE(w->docked), charge_state);
+	if (!w->garage_logged ||
+	    w->last_logged_docked != READ_ONCE(w->docked) ||
+	    w->last_logged_charge_state != charge_state) {
+		w->garage_logged = true;
+		w->last_logged_docked = READ_ONCE(w->docked);
+		w->last_logged_charge_state = charge_state;
+		dev_info(&w->client->dev,
+			 "S Pen garage reply: docked=%u charge-state=%u\n",
+			 w->last_logged_docked, charge_state);
+	} else {
+		dev_dbg(&w->client->dev,
+			"S Pen garage reply: docked=%u charge-state=%u\n",
+			READ_ONCE(w->docked), charge_state);
+	}
 	wacom_wez01_notify_garage(w);
 	return true;
 }

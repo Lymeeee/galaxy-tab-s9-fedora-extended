@@ -10,4 +10,5 @@ pub mod rtc;
 pub mod spen_button;
 pub mod spen_remote;
 pub mod suspend_guard;
+pub mod thermal_guard;
 pub mod wifi_regdom;

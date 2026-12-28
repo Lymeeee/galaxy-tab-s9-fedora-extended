@@ -7,6 +7,7 @@ use crate::system::dbus_api::{Gts9wifiService, BUS_NAME, OBJECT_PATH};
 use crate::system::hbm_guard::{is_screen_dark, HbmGuardState, HBM_NITS_NODE};
 use crate::system::rtc;
 use crate::system::spen_remote::run_spen_remote;
+use crate::system::thermal_guard::ThermalGuardState;
 use crate::system::wifi_regdom::run_wifi_regdom_guard;
 use std::time::Duration;
 use tokio::signal::unix::{signal, SignalKind};
@@ -101,6 +102,49 @@ pub async fn run_daemon(root: SysRoot) -> i32 {
                 }
                 Ok(_) = hbm_rx.recv() => {
                     guard.apply(&hbm_root);
+                }
+            }
+        }
+    });
+
+    // Skin-temperature thermal guard (0 wakeups when screen is dark and cool;
+    // 10s awake / 5s throttling, wakes on power_supply uevents & power-profile changes).
+    let tg_root = root.clone();
+    let mut tg_rx = uevent_tx.subscribe();
+    tokio::spawn(async move {
+        let mut guard = ThermalGuardState::default();
+        let watcher = DirWatcher::watch(&[STATE_DIR]).ok();
+        guard.apply(&tg_root, false);
+        loop {
+            let interval = if is_screen_dark(&tg_root) && guard.tier() == 0 {
+                None
+            } else if guard.tier() > 0 {
+                Some(Duration::from_secs(5))
+            } else {
+                Some(Duration::from_secs(10))
+            };
+            let timer = async {
+                match interval {
+                    Some(d) => tokio::time::sleep(d).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                _ = timer => {
+                    guard.apply(&tg_root, false);
+                }
+                Ok(_) = tg_rx.recv() => {
+                    guard.apply(&tg_root, false);
+                }
+                Ok(names) = async {
+                    match watcher.as_ref() {
+                        Some(w) => w.next_names().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if names.iter().any(|n| n == "power-profile") {
+                        guard.apply(&tg_root, true);
+                    }
                 }
             }
         }

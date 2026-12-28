@@ -808,7 +808,7 @@ pub async fn run_spen_remote(conn: Connection, root: SysRoot) {
     enum SpenSignal {
         PrepareForSleep(bool),
         GattValue { path: String, bytes: Vec<u8> },
-        DeviceChanged,
+        DeviceChanged { path: String },
         InterfacesAdded,
     }
 
@@ -849,10 +849,31 @@ pub async fn run_spen_remote(conn: Connection, root: SysRoot) {
                                         }
                                     }
                                 }
-                            } else if changed_iface == "org.bluez.Device1"
-                                && tx.send(SpenSignal::DeviceChanged).is_err()
-                            {
-                                break;
+                            } else if changed_iface == "org.bluez.Device1" {
+                                // Ignore noisy passive BLE advertisement updates (RSSI,
+                                // TxPower, ManufacturerData, etc.) from unrelated nearby
+                                // devices so continuous Adv Monitors do not storm BlueZ
+                                // with GetManagedObjects calls.
+                                let relevant = changed.keys().any(|k| {
+                                    matches!(
+                                        k.as_str(),
+                                        "Connected"
+                                            | "Paired"
+                                            | "ServicesResolved"
+                                            | "UUIDs"
+                                            | "Name"
+                                            | "Alias"
+                                    )
+                                });
+                                if relevant
+                                    && tx
+                                        .send(SpenSignal::DeviceChanged {
+                                            path: path.to_string(),
+                                        })
+                                        .is_err()
+                                {
+                                    break;
+                                }
                             }
                         }
                     } else if iface == "org.freedesktop.DBus.ObjectManager"
@@ -967,11 +988,18 @@ pub async fn run_spen_remote(conn: Connection, root: SysRoot) {
                             }
                         }
                     }
-                    SpenSignal::DeviceChanged => {
-                        next_tick = Some(Duration::from_millis(50));
+                    SpenSignal::DeviceChanged { path } => {
+                        let relevant = st.pairing
+                            || st.active_device.as_deref() == Some(path.as_str())
+                            || (!st.docked() && st.active_device.is_none());
+                        if relevant {
+                            next_tick = Some(Duration::from_millis(50));
+                        }
                     }
                     SpenSignal::InterfacesAdded => {
-                        next_tick = Some(Duration::from_millis(100));
+                        if st.pairing || (!st.docked() && st.active_device.is_none()) {
+                            next_tick = Some(Duration::from_millis(100));
+                        }
                     }
                 }
             }

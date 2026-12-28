@@ -1,0 +1,6 @@
+# Enable UFS WriteBooster on the SM8550 internal UFS host controller.
+ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="1d84000.ufshc", TEST=="wb_on", ATTR{wb_on}="1"
+
+# Use mq-deadline and 256 KiB read-ahead on internal UFS LUNs (lower latency
+# and CPU overhead than bfq + 1024 KiB on UFS 4.0 flash).
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="sd[a-z]", KERNELS=="1d84000.ufshc", ATTR{queue/scheduler}="mq-deadline", ATTR{queue/read_ahead_kb}="256"

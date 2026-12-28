@@ -5,11 +5,10 @@
 # tuning on the vendor partition, plus per-unit factory speaker calibration
 # (rdc/vsc/isc/temp) on sec_efs under /cirrus/.  Stage the firmware, cache
 # the unit's calibration under /var/lib/gts9wifi/speaker-cal, wire the
-# DSP1 sensor inputs per Samsung's mixer_paths.xml, and preload the four
-# amplifiers with their factory coefficients.
-#
-# Note: DACPCM Source remains on ASP_RX1/ASP_RX2 until after-class live
-# validation confirms AL_SET_STATUS, CSPL_ERRORNO and L_TEMPERATURE.
+# DSP1 sensor inputs per Samsung's mixer_paths.xml, preload the four
+# amplifiers with their factory coefficients, and route DACPCM Source
+# through DSP_TX1 once DSP1 preload succeeds (falling back to ASP_RX1/2
+# if the firmware is unavailable).
 
 set -u
 
@@ -140,27 +139,39 @@ apply_amp() {
 	if [ "$RESUME_MODE" -eq 1 ]; then
 		amixer -c "$CARD" cset name="$amp DSP1 Preload Switch" off >/dev/null 2>&1 || true
 	fi
-	amixer -c "$CARD" cset name="$amp DSP1 Preload Switch" on >/dev/null 2>&1 || true
+	if amixer -c "$CARD" cset name="$amp DSP1 Preload Switch" on >/dev/null 2>&1; then
+		preloaded=1
+	else
+		preloaded=0
+	fi
 
 	rdc=$(read_u24 "$CAL_DIR/rdc_cal$sfx" 2>/dev/null || true)
 	vsc=$(read_u24 "$CAL_DIR/vsc_cal$sfx" 2>/dev/null || true)
 	isc=$(read_u24 "$CAL_DIR/isc_cal$sfx" 2>/dev/null || true)
 
-	if [ -n "$rdc" ] && [ -n "$TEMP" ]; then
-		# Match Linux cs-amp-lib.c (_cs_amp_write_cal_coeffs): big-endian u32,
-		# written in order CAL_AMBIENT -> CAL_R -> CAL_STATUS -> CAL_CHECKSUM,
-		# with CAL_CHECKSUM = CAL_R + 1.
-		csum=$(( rdc + 1 ))
-		amixer -c "$CARD" cset name="$amp DSP1 Protection cd CAL_AMBIENT" "$(be32_hex "$TEMP")" >/dev/null 2>&1 || true
-		amixer -c "$CARD" cset name="$amp DSP1 Protection cd CAL_R" "$(be32_hex "$rdc")" >/dev/null 2>&1 || true
-		amixer -c "$CARD" cset name="$amp DSP1 Protection cd CAL_STATUS" 0x00,0x00,0x00,0x01 >/dev/null 2>&1 || true
-		amixer -c "$CARD" cset name="$amp DSP1 Protection cd CAL_CHECKSUM" "$(be32_hex "$csum")" >/dev/null 2>&1 || true
-	fi
-	if [ -n "$vsc" ]; then
-		amixer -c "$CARD" cset name="$amp DSP1 Protection f204 VSC" "$(be32_hex "$vsc")" >/dev/null 2>&1 || true
-	fi
-	if [ -n "$isc" ]; then
-		amixer -c "$CARD" cset name="$amp DSP1 Protection f204 ISC" "$(be32_hex "$isc")" >/dev/null 2>&1 || true
+	if [ "$preloaded" -eq 1 ]; then
+		if [ -n "$rdc" ] && [ -n "$TEMP" ]; then
+			# Match Linux cs-amp-lib.c (_cs_amp_write_cal_coeffs): big-endian u32,
+			# written in order CAL_AMBIENT -> CAL_R -> CAL_STATUS -> CAL_CHECKSUM,
+			# with CAL_CHECKSUM = CAL_R + 1.
+			csum=$(( rdc + 1 ))
+			amixer -c "$CARD" cset name="$amp DSP1 Protection cd CAL_AMBIENT" "$(be32_hex "$TEMP")" >/dev/null 2>&1 || true
+			amixer -c "$CARD" cset name="$amp DSP1 Protection cd CAL_R" "$(be32_hex "$rdc")" >/dev/null 2>&1 || true
+			amixer -c "$CARD" cset name="$amp DSP1 Protection cd CAL_STATUS" 0x00,0x00,0x00,0x01 >/dev/null 2>&1 || true
+			amixer -c "$CARD" cset name="$amp DSP1 Protection cd CAL_CHECKSUM" "$(be32_hex "$csum")" >/dev/null 2>&1 || true
+		fi
+		if [ -n "$vsc" ]; then
+			amixer -c "$CARD" cset name="$amp DSP1 Protection f204 VSC" "$(be32_hex "$vsc")" >/dev/null 2>&1 || true
+		fi
+		if [ -n "$isc" ]; then
+			amixer -c "$CARD" cset name="$amp DSP1 Protection f204 ISC" "$(be32_hex "$isc")" >/dev/null 2>&1 || true
+		fi
+		# Route playback through CS35L45 Halo DSP1 (matching Samsung mixer_paths.xml).
+		amixer -c "$CARD" cset name="$amp Amplifier Mode" SPK >/dev/null 2>&1 || true
+		amixer -c "$CARD" cset name="$amp DACPCM Source" DSP_TX1 >/dev/null 2>&1 || true
+	else
+		# Safe fallback to direct I2S bypass if DSP1 firmware failed to preload.
+		amixer -c "$CARD" cset name="$amp DACPCM Source" "$slot" >/dev/null 2>&1 || true
 	fi
 }
 

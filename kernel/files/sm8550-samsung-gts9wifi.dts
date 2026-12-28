@@ -18,6 +18,7 @@
 #include <dt-bindings/leds/common.h>
 #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
+#include <dt-bindings/thermal/thermal.h>
 #include <dt-bindings/usb/pd.h>
 #include "sm8550.dtsi"
 #include "pm8550.dtsi"
@@ -2155,7 +2156,7 @@
 			hi1337_rear_ep: endpoint {
 				clock-lanes = <4>;
 				data-lanes = <0 1 2 3>;
-				link-frequencies = /bits/ 64 <360200000>;
+				link-frequencies = /bits/ 64 <360200000 284800000>;
 				remote-endpoint = <&csiphy1_hi1337_rear_ep>;
 			};
 		};
@@ -2267,6 +2268,268 @@
  * CPUs in a domain; differing values cause "EM: CPUs of 3-6 must have the same
  * capacity" and disable EAS system-wide. Keep cpu3-6 uniform at upstream 693.
  */
+
+/*
+ * Bind the SM8550 per-core TSENS thermal zones to their cpufreq cooling
+ * devices so the kernel thermal framework throttles hot CPU clusters before
+ * reaching the 110 C critical reset trip.  polling-delay-passive only runs
+ * once a passive trip (90 C / 95 C) is crossed, keeping idle wakeups at zero.
+ */
+/ {
+	thermal-zones {
+		cpu0-thermal {
+			polling-delay-passive = <100>;
+			trips {
+				gts9_cpu0_alert0: trip-point0 { };
+				gts9_cpu0_alert1: trip-point1 { };
+			};
+			cooling-maps {
+				map0 {
+					trip = <&gts9_cpu0_alert0>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+				map1 {
+					trip = <&gts9_cpu0_alert1>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu1-thermal {
+			polling-delay-passive = <100>;
+			trips {
+				gts9_cpu1_alert0: trip-point0 { };
+				gts9_cpu1_alert1: trip-point1 { };
+			};
+			cooling-maps {
+				map0 {
+					trip = <&gts9_cpu1_alert0>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+				map1 {
+					trip = <&gts9_cpu1_alert1>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu2-thermal {
+			polling-delay-passive = <100>;
+			trips {
+				gts9_cpu2_alert0: trip-point0 { };
+				gts9_cpu2_alert1: trip-point1 { };
+			};
+			cooling-maps {
+				map0 {
+					trip = <&gts9_cpu2_alert0>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+				map1 {
+					trip = <&gts9_cpu2_alert1>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu3-top-thermal {
+			polling-delay-passive = <100>;
+			trips {
+				gts9_cpu3_top_alert0: trip-point0 { };
+				gts9_cpu3_top_alert1: trip-point1 { };
+			};
+			cooling-maps {
+				map0 {
+					trip = <&gts9_cpu3_top_alert0>;
+					cooling-device = <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+				map1 {
+					trip = <&gts9_cpu3_top_alert1>;
+					cooling-device = <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu3-bottom-thermal {
+			polling-delay-passive = <100>;
+			trips {
+				gts9_cpu3_bot_alert0: trip-point0 { };
+				gts9_cpu3_bot_alert1: trip-point1 { };
+			};
+			cooling-maps {
+				map0 {
+					trip = <&gts9_cpu3_bot_alert0>;
+					cooling-device = <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+				map1 {
+					trip = <&gts9_cpu3_bot_alert1>;
+					cooling-device = <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu4-top-thermal {
+			polling-delay-passive = <100>;
+			trips {
+				gts9_cpu4_top_alert0: trip-point0 { };
+				gts9_cpu4_top_alert1: trip-point1 { };
+			};
+			cooling-maps {
+				map0 {
+					trip = <&gts9_cpu4_top_alert0>;
+					cooling-device = <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+				map1 {
+					trip = <&gts9_cpu4_top_alert1>;
+					cooling-device = <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu4-bottom-thermal {
+			polling-delay-passive = <100>;
+			trips {
+				gts9_cpu4_bot_alert0: trip-point0 { };
+				gts9_cpu4_bot_alert1: trip-point1 { };
+			};
+			cooling-maps {
+				map0 {
+					trip = <&gts9_cpu4_bot_alert0>;
+					cooling-device = <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+				map1 {
+					trip = <&gts9_cpu4_bot_alert1>;
+					cooling-device = <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu5-top-thermal {
+			polling-delay-passive = <100>;
+			trips {
+				gts9_cpu5_top_alert0: trip-point0 { };
+				gts9_cpu5_top_alert1: trip-point1 { };
+			};
+			cooling-maps {
+				map0 {
+					trip = <&gts9_cpu5_top_alert0>;
+					cooling-device = <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+				map1 {
+					trip = <&gts9_cpu5_top_alert1>;
+					cooling-device = <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu5-bottom-thermal {
+			polling-delay-passive = <100>;
+			trips {
+				gts9_cpu5_bot_alert0: trip-point0 { };
+				gts9_cpu5_bot_alert1: trip-point1 { };
+			};
+			cooling-maps {
+				map0 {
+					trip = <&gts9_cpu5_bot_alert0>;
+					cooling-device = <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+				map1 {
+					trip = <&gts9_cpu5_bot_alert1>;
+					cooling-device = <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu6-top-thermal {
+			polling-delay-passive = <100>;
+			trips {
+				gts9_cpu6_top_alert0: trip-point0 { };
+				gts9_cpu6_top_alert1: trip-point1 { };
+			};
+			cooling-maps {
+				map0 {
+					trip = <&gts9_cpu6_top_alert0>;
+					cooling-device = <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+				map1 {
+					trip = <&gts9_cpu6_top_alert1>;
+					cooling-device = <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu6-bottom-thermal {
+			polling-delay-passive = <100>;
+			trips {
+				gts9_cpu6_bot_alert0: trip-point0 { };
+				gts9_cpu6_bot_alert1: trip-point1 { };
+			};
+			cooling-maps {
+				map0 {
+					trip = <&gts9_cpu6_bot_alert0>;
+					cooling-device = <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+				map1 {
+					trip = <&gts9_cpu6_bot_alert1>;
+					cooling-device = <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu7-top-thermal {
+			polling-delay-passive = <100>;
+			trips {
+				gts9_cpu7_top_alert0: trip-point0 { };
+				gts9_cpu7_top_alert1: trip-point1 { };
+			};
+			cooling-maps {
+				map0 {
+					trip = <&gts9_cpu7_top_alert0>;
+					cooling-device = <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+				map1 {
+					trip = <&gts9_cpu7_top_alert1>;
+					cooling-device = <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu7-middle-thermal {
+			polling-delay-passive = <100>;
+			trips {
+				gts9_cpu7_mid_alert0: trip-point0 { };
+				gts9_cpu7_mid_alert1: trip-point1 { };
+			};
+			cooling-maps {
+				map0 {
+					trip = <&gts9_cpu7_mid_alert0>;
+					cooling-device = <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+				map1 {
+					trip = <&gts9_cpu7_mid_alert1>;
+					cooling-device = <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu7-bottom-thermal {
+			polling-delay-passive = <100>;
+			trips {
+				gts9_cpu7_bot_alert0: trip-point0 { };
+				gts9_cpu7_bot_alert1: trip-point1 { };
+			};
+			cooling-maps {
+				map0 {
+					trip = <&gts9_cpu7_bot_alert0>;
+					cooling-device = <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+				map1 {
+					trip = <&gts9_cpu7_bot_alert1>;
+					cooling-device = <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
+};
 
 /*
  * Samsung Pogo Pin Keyboard Cover (EF-DX710 / STM32 on QUPv3 SE15 / i2c15)

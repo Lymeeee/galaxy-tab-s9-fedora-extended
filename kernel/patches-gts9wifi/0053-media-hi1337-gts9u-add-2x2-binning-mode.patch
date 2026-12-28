@@ -1,0 +1,446 @@
+From: Lymeeee <mr_xunyu@163.com>
+Subject: [PATCH] media: hi1337-gts9u: add OEM 2000x1500 2x2 binning mode for rear sensor
+
+Expose the OEM Samsung Mode 2 (2000x1500 @ 60fps, 2x2 hardware binning,
+284.8 MHz MIPI DDR link frequency / 227.84 MHz pixel clock) alongside the
+full 4128x3096 @ 30fps mode on the rear HI1337 sensor.
+
+When libcamera validates viewfinder or 1080p/720p streams, it selects the
+2x2 binned mode (4x fewer pixels to debayer in software ISP, higher low-light
+SNR, and 60fps-capable readout) while still using full 4128x3096 for stills.
+---
+diff --git a/drivers/media/i2c/hi1337_gts9u.c b/drivers/media/i2c/hi1337_gts9u.c
+index 6717ce5..11d6632 100644
+--- a/drivers/media/i2c/hi1337_gts9u.c
++++ b/drivers/media/i2c/hi1337_gts9u.c
+@@ -17,11 +17,18 @@
+ #include <media/v4l2-fwnode.h>
+ 
+ #define HI1337_MCLK                    19200000
+-#define HI1337_LINK_FREQ               360200000ULL
+-#define HI1337_PIXEL_RATE              288160000ULL
++#define HI1337_LINK_FREQ_FULL          360200000ULL
++#define HI1337_LINK_FREQ_BIN2          284800000ULL
++#define HI1337_PIXEL_RATE_FULL         288160000ULL
++#define HI1337_PIXEL_RATE_BIN2         227840000ULL
+ #define HI1337_DATA_LANES              4
+ #define HI1337_BITS_PER_PIXEL          10
+ 
++static const s64 hi1337_link_freq_menu[] = {
++	HI1337_LINK_FREQ_FULL,
++	HI1337_LINK_FREQ_BIN2,
++};
++
+ #define HI1337_REG_MODEL_ID            0x0716
+ #define HI1337_REG_VENDOR_ID           0x0714
+ #define HI1337_MODEL_ID                0x1336
+@@ -47,50 +54,102 @@ struct hi1337_mode {
+ 	u32 width;
+ 	u32 height;
+ 	u32 frame_length;
++	u32 hblank;
++	u64 pixel_rate;
++	u8 link_freq_idx;
++	struct v4l2_rect crop;
+ 	const struct hi1337_reg *regs;
+ 	unsigned int num_regs;
+ 	const char *name;
+ };
+ 
+ struct hi1337_variant {
+-	struct hi1337_mode mode;
++	const struct hi1337_mode *modes;
++	unsigned int num_modes;
++	u32 native_width;
++	u32 native_height;
+ 	/* Sensor model reported to userspace; module tables are keyed by it. */
+ 	const char *name;
+ };
+ 
+-static const struct hi1337_variant hi1337_rear = {
+-	.mode = {
++static const struct hi1337_mode hi1337_rear_modes[] = {
++	{
+ 		.width = 4128,
+ 		.height = 3096,
+ 		.frame_length = 0x0cc0,
++		.hblank = 0,
++		.pixel_rate = HI1337_PIXEL_RATE_FULL,
++		.link_freq_idx = 0,
++		.crop = { 0, 0, 4128, 3096 },
+ 		.regs = hi1337_rear_4128x3096_regs,
+ 		.num_regs = ARRAY_SIZE(hi1337_rear_4128x3096_regs),
+ 		.name = "rear-main",
+ 	},
++	{
++		.width = 2000,
++		.height = 1500,
++		.frame_length = 0x0682,
++		.hblank = 278,
++		.pixel_rate = HI1337_PIXEL_RATE_BIN2,
++		.link_freq_idx = 1,
++		.crop = { 64, 48, 4000, 3000 },
++		.regs = hi1337_rear_2000x1500_regs,
++		.num_regs = ARRAY_SIZE(hi1337_rear_2000x1500_regs),
++		.name = "rear-main-bin2",
++	},
++};
++
++static const struct hi1337_variant hi1337_rear = {
++	.modes = hi1337_rear_modes,
++	.num_modes = ARRAY_SIZE(hi1337_rear_modes),
++	.native_width = 4128,
++	.native_height = 3096,
+ 	.name = "hi1337-gts9u-rear",
+ };
+ 
+-static const struct hi1337_variant hi1337_front = {
+-	.mode = {
++static const struct hi1337_mode hi1337_front_modes[] = {
++	{
+ 		.width = 3408,
+ 		.height = 2556,
+ 		.frame_length = 0x0a96,
++		.hblank = 0,
++		.pixel_rate = HI1337_PIXEL_RATE_FULL,
++		.link_freq_idx = 0,
++		.crop = { 0, 0, 3408, 2556 },
+ 		.regs = hi1337_front_3408x2556_regs,
+ 		.num_regs = ARRAY_SIZE(hi1337_front_3408x2556_regs),
+ 		.name = "front-main",
+ 	},
++};
++
++static const struct hi1337_variant hi1337_front = {
++	.modes = hi1337_front_modes,
++	.num_modes = ARRAY_SIZE(hi1337_front_modes),
++	.native_width = 3408,
++	.native_height = 2556,
+ 	.name = "hi1337-gts9u-front",
+ };
+ 
+-static const struct hi1337_variant hi1337_front_uw = {
+-	.mode = {
++static const struct hi1337_mode hi1337_front_uw_modes[] = {
++	{
+ 		.width = 4000,
+ 		.height = 3000,
+ 		.frame_length = 0x0c54,
++		.hblank = 0,
++		.pixel_rate = HI1337_PIXEL_RATE_FULL,
++		.link_freq_idx = 0,
++		.crop = { 0, 0, 4000, 3000 },
+ 		.regs = hi1337_front_uw_4000x3000_regs,
+ 		.num_regs = ARRAY_SIZE(hi1337_front_uw_4000x3000_regs),
+ 		.name = "front-ultrawide",
+ 	},
++};
++
++static const struct hi1337_variant hi1337_front_uw = {
++	.modes = hi1337_front_uw_modes,
++	.num_modes = ARRAY_SIZE(hi1337_front_uw_modes),
++	.native_width = 4000,
++	.native_height = 3000,
+ 	.name = "hi1337-gts9u-front-uw",
+ };
+ 
+@@ -101,6 +160,7 @@ struct hi1337 {
+ 	struct gpio_desc *enable_gpio;
+ 	struct gpio_desc *reset_gpio;
+ 	const struct hi1337_variant *variant;
++	const struct hi1337_mode *cur_mode;
+ 
+ 	struct v4l2_subdev sd;
+ 	struct media_pad pad;
+@@ -292,7 +352,7 @@ static int hi1337_identify(struct hi1337 *sensor)
+ 	}
+ 
+ 	dev_info(sensor->dev, "%s model=0x%04x vendor=0x%04x\n",
+-		 sensor->variant->mode.name, model, vendor);
++		 sensor->cur_mode->name, model, vendor);
+ 	return 0;
+ }
+ 
+@@ -300,10 +360,11 @@ static int hi1337_set_ctrl(struct v4l2_ctrl *ctrl)
+ {
+ 	struct hi1337 *sensor = container_of(ctrl->handler, struct hi1337,
+ 					     ctrl_handler);
++	const struct hi1337_mode *mode = sensor->cur_mode;
+ 	s64 exposure_max;
+ 
+ 	if (ctrl->id == V4L2_CID_VBLANK) {
+-		exposure_max = sensor->variant->mode.height + ctrl->val -
++		exposure_max = mode->height + ctrl->val -
+ 			       HI1337_EXPOSURE_MARGIN;
+ 		__v4l2_ctrl_modify_range(sensor->exposure,
+ 					 HI1337_EXPOSURE_MIN,
+@@ -324,7 +385,7 @@ static int hi1337_set_ctrl(struct v4l2_ctrl *ctrl)
+ 					ctrl->val & 0xff);
+ 	case V4L2_CID_VBLANK:
+ 		return hi1337_write_reg(sensor, HI1337_REG_FRAME_LENGTH,
+-					sensor->variant->mode.height + ctrl->val);
++					mode->height + ctrl->val);
+ 	default:
+ 		return 0;
+ 	}
+@@ -334,31 +395,61 @@ static const struct v4l2_ctrl_ops hi1337_ctrl_ops = {
+ 	.s_ctrl = hi1337_set_ctrl,
+ };
+ 
++static void hi1337_update_mode_ctrls(struct hi1337 *sensor,
++				     const struct hi1337_mode *mode)
++{
++	u32 vblank = mode->frame_length - mode->height;
++	s64 exposure_max = mode->frame_length - HI1337_EXPOSURE_MARGIN;
++
++	__v4l2_ctrl_s_ctrl(sensor->link_freq, mode->link_freq_idx);
++	__v4l2_ctrl_modify_range(sensor->pixel_rate,
++				 mode->pixel_rate, mode->pixel_rate,
++				 1, mode->pixel_rate);
++	__v4l2_ctrl_modify_range(sensor->hblank,
++				 mode->hblank, mode->hblank,
++				 1, mode->hblank);
++	__v4l2_ctrl_modify_range(sensor->vblank,
++				 vblank, HI1337_FRAME_LENGTH_MAX - mode->height,
++				 1, vblank);
++	__v4l2_ctrl_s_ctrl(sensor->vblank, vblank);
++	__v4l2_ctrl_modify_range(sensor->exposure,
++				 HI1337_EXPOSURE_MIN, exposure_max,
++				 1, min_t(s64, sensor->exposure->val,
++					  exposure_max));
++}
++
+ static int hi1337_init_controls(struct hi1337 *sensor)
+ {
+-	const struct hi1337_mode *mode = &sensor->variant->mode;
++	const struct hi1337_mode *mode = sensor->cur_mode;
+ 	struct v4l2_fwnode_device_properties props;
+-	static const s64 link_freq_menu[] = { HI1337_LINK_FREQ };
++	u8 max_link_freq_idx = 0;
++	unsigned int i;
+ 	u32 vblank = mode->frame_length - mode->height;
+ 	int ret;
+ 
++	for (i = 0; i < sensor->variant->num_modes; i++)
++		if (sensor->variant->modes[i].link_freq_idx > max_link_freq_idx)
++			max_link_freq_idx = sensor->variant->modes[i].link_freq_idx;
++
+ 	ret = v4l2_ctrl_handler_init(&sensor->ctrl_handler, 8);
+ 	if (ret)
+ 		return ret;
+ 
+ 	sensor->ctrl_handler.lock = &sensor->mutex;
+ 	sensor->link_freq = v4l2_ctrl_new_int_menu(&sensor->ctrl_handler,
+-		&hi1337_ctrl_ops, V4L2_CID_LINK_FREQ, 0, 0, link_freq_menu);
++		&hi1337_ctrl_ops, V4L2_CID_LINK_FREQ,
++		max_link_freq_idx, mode->link_freq_idx, hi1337_link_freq_menu);
+ 	if (sensor->link_freq)
+ 		sensor->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+ 	sensor->pixel_rate = v4l2_ctrl_new_std(&sensor->ctrl_handler,
+ 		&hi1337_ctrl_ops, V4L2_CID_PIXEL_RATE,
+-		HI1337_PIXEL_RATE, HI1337_PIXEL_RATE, 1, HI1337_PIXEL_RATE);
++		mode->pixel_rate, mode->pixel_rate, 1, mode->pixel_rate);
+ 	sensor->vblank = v4l2_ctrl_new_std(&sensor->ctrl_handler,
+ 		&hi1337_ctrl_ops, V4L2_CID_VBLANK, vblank,
+ 		HI1337_FRAME_LENGTH_MAX - mode->height, 1, vblank);
+ 	sensor->hblank = v4l2_ctrl_new_std(&sensor->ctrl_handler,
+-		&hi1337_ctrl_ops, V4L2_CID_HBLANK, 0, 0, 1, 0);
++		&hi1337_ctrl_ops, V4L2_CID_HBLANK,
++		mode->hblank, mode->hblank, 1, mode->hblank);
+ 	if (sensor->hblank)
+ 		sensor->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+ 	sensor->exposure = v4l2_ctrl_new_std(&sensor->ctrl_handler,
+@@ -383,11 +474,11 @@ static int hi1337_init_controls(struct hi1337 *sensor)
+ 	return 0;
+ }
+ 
+-static void hi1337_fill_format(struct hi1337 *sensor,
++static void hi1337_fill_format(const struct hi1337_mode *mode,
+ 			       struct v4l2_mbus_framefmt *format)
+ {
+-	format->width = sensor->variant->mode.width;
+-	format->height = sensor->variant->mode.height;
++	format->width = mode->width;
++	format->height = mode->height;
+ 	format->code = MEDIA_BUS_FMT_SGRBG10_1X10;
+ 	format->field = V4L2_FIELD_NONE;
+ 	format->colorspace = V4L2_COLORSPACE_RAW;
+@@ -395,7 +486,7 @@ static void hi1337_fill_format(struct hi1337 *sensor,
+ 
+ static int hi1337_start_streaming(struct hi1337 *sensor)
+ {
+-	const struct hi1337_mode *mode = &sensor->variant->mode;
++	const struct hi1337_mode *mode = sensor->cur_mode;
+ 	int ret;
+ 
+ 	ret = hi1337_write_table(sensor, hi1337_global_regs,
+@@ -464,11 +555,15 @@ static int hi1337_get_format(struct v4l2_subdev *sd,
+ {
+ 	struct hi1337 *sensor = to_hi1337(sd);
+ 
+-	if (format->which == V4L2_SUBDEV_FORMAT_TRY)
++	if (format->which == V4L2_SUBDEV_FORMAT_TRY) {
+ 		format->format = *v4l2_subdev_state_get_format(state,
+ 								format->pad);
+-	else
+-		hi1337_fill_format(sensor, &format->format);
++		return 0;
++	}
++
++	mutex_lock(&sensor->mutex);
++	hi1337_fill_format(sensor->cur_mode, &format->format);
++	mutex_unlock(&sensor->mutex);
+ 	return 0;
+ }
+ 
+@@ -478,11 +573,31 @@ static int hi1337_set_format(struct v4l2_subdev *sd,
+ 			     struct v4l2_subdev_format *format)
+ {
+ 	struct hi1337 *sensor = to_hi1337(sd);
++	const struct hi1337_mode *mode;
++
++	mode = v4l2_find_nearest_size(sensor->variant->modes,
++				      sensor->variant->num_modes,
++				      width, height,
++				      format->format.width,
++				      format->format.height);
++	hi1337_fill_format(mode, &format->format);
+ 
+-	hi1337_fill_format(sensor, &format->format);
+-	if (format->which == V4L2_SUBDEV_FORMAT_TRY)
++	if (format->which == V4L2_SUBDEV_FORMAT_TRY) {
+ 		*v4l2_subdev_state_get_format(state, format->pad) =
+ 			format->format;
++		return 0;
++	}
++
++	mutex_lock(&sensor->mutex);
++	if (sensor->streaming) {
++		mutex_unlock(&sensor->mutex);
++		return -EBUSY;
++	}
++	if (sensor->cur_mode != mode) {
++		sensor->cur_mode = mode;
++		hi1337_update_mode_ctrls(sensor, mode);
++	}
++	mutex_unlock(&sensor->mutex);
+ 	return 0;
+ }
+ 
+@@ -501,13 +616,17 @@ static int hi1337_enum_frame_size(struct v4l2_subdev *sd,
+ 				  struct v4l2_subdev_frame_size_enum *size)
+ {
+ 	struct hi1337 *sensor = to_hi1337(sd);
++	const struct hi1337_mode *mode;
+ 
+-	if (size->index || size->code != MEDIA_BUS_FMT_SGRBG10_1X10)
++	if (size->index >= sensor->variant->num_modes ||
++	    size->code != MEDIA_BUS_FMT_SGRBG10_1X10)
+ 		return -EINVAL;
+-	size->min_width = sensor->variant->mode.width;
+-	size->max_width = size->min_width;
+-	size->min_height = sensor->variant->mode.height;
+-	size->max_height = size->min_height;
++
++	mode = &sensor->variant->modes[size->index];
++	size->min_width = mode->width;
++	size->max_width = mode->width;
++	size->min_height = mode->height;
++	size->max_height = mode->height;
+ 	return 0;
+ }
+ 
+@@ -523,13 +642,17 @@ static int hi1337_get_selection(struct v4l2_subdev *sd,
+ 
+ 	switch (selection->target) {
+ 	case V4L2_SEL_TGT_CROP:
++		mutex_lock(&sensor->mutex);
++		selection->r = sensor->cur_mode->crop;
++		mutex_unlock(&sensor->mutex);
++		return 0;
+ 	case V4L2_SEL_TGT_CROP_DEFAULT:
+ 	case V4L2_SEL_TGT_CROP_BOUNDS:
+ 	case V4L2_SEL_TGT_NATIVE_SIZE:
+ 		selection->r.left = 0;
+ 		selection->r.top = 0;
+-		selection->r.width = sensor->variant->mode.width;
+-		selection->r.height = sensor->variant->mode.height;
++		selection->r.width = sensor->variant->native_width;
++		selection->r.height = sensor->variant->native_height;
+ 		return 0;
+ 	default:
+ 		return -EINVAL;
+@@ -538,7 +661,9 @@ static int hi1337_get_selection(struct v4l2_subdev *sd,
+ 
+ static int hi1337_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
+ {
+-	hi1337_fill_format(to_hi1337(sd),
++	struct hi1337 *sensor = to_hi1337(sd);
++
++	hi1337_fill_format(&sensor->variant->modes[0],
+ 			   v4l2_subdev_state_get_format(fh->state, 0));
+ 	return 0;
+ }
+@@ -633,15 +758,15 @@ static int hi1337_parse_lenses(struct hi1337 *sensor)
+ 	return 0;
+ }
+ 
+-static int hi1337_check_hwcfg(struct device *dev)
++static int hi1337_check_hwcfg(struct device *dev,
++			      const struct hi1337_variant *variant)
+ {
+ 	struct v4l2_fwnode_endpoint endpoint = {
+ 		.bus_type = V4L2_MBUS_CSI2_DPHY,
+ 	};
+ 	struct fwnode_handle *fwnode_endpoint;
+-	bool found_frequency = false;
+-	unsigned int index;
+-	int ret;
++	unsigned int m, index;
++	int ret = 0;
+ 
+ 	fwnode_endpoint = fwnode_graph_get_next_endpoint(dev_fwnode(dev), NULL);
+ 	if (!fwnode_endpoint)
+@@ -655,10 +780,21 @@ static int hi1337_check_hwcfg(struct device *dev)
+ 		ret = -EINVAL;
+ 		goto free_endpoint;
+ 	}
+-	for (index = 0; index < endpoint.nr_of_link_frequencies; index++)
+-		if (endpoint.link_frequencies[index] == HI1337_LINK_FREQ)
+-			found_frequency = true;
+-	ret = found_frequency ? 0 : -EINVAL;
++	for (m = 0; m < variant->num_modes; m++) {
++		u64 want = hi1337_link_freq_menu[variant->modes[m].link_freq_idx];
++		bool found = false;
++
++		for (index = 0; index < endpoint.nr_of_link_frequencies; index++) {
++			if (endpoint.link_frequencies[index] == want) {
++				found = true;
++				break;
++			}
++		}
++		if (!found) {
++			ret = -EINVAL;
++			goto free_endpoint;
++		}
++	}
+ 
+ free_endpoint:
+ 	v4l2_fwnode_endpoint_free(&endpoint);
+@@ -678,6 +814,7 @@ static int hi1337_probe(struct i2c_client *client)
+ 	sensor->variant = device_get_match_data(sensor->dev);
+ 	if (!sensor->variant)
+ 		return -EINVAL;
++	sensor->cur_mode = &sensor->variant->modes[0];
+ 
+ 	sensor->clk = devm_v4l2_sensor_clk_get(sensor->dev, NULL);
+ 	if (IS_ERR(sensor->clk))
+@@ -696,7 +833,7 @@ static int hi1337_probe(struct i2c_client *client)
+ 	if (ret)
+ 		return dev_err_probe(sensor->dev, ret,
+ 				     "failed to get regulators\n");
+-	ret = hi1337_check_hwcfg(sensor->dev);
++	ret = hi1337_check_hwcfg(sensor->dev, sensor->variant);
+ 	if (ret)
+ 		return dev_err_probe(sensor->dev, ret,
+ 				     "invalid CSI-2 endpoint\n");
