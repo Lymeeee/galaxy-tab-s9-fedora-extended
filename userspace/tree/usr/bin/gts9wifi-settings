@@ -1004,11 +1004,10 @@ class Settings(Adw.Application):
             title='硬件校准',
             description='从本机 Android 分区只读导入原厂指纹与相机校准数据。')
         self.action_row(calibration, '指纹校准',
-            '只读导入本机 sec_efs 的 calib.dat/egoptbds.dat。',
+            '只读导入本机 sec_efs 的 calib.dat。',
             '导入', lambda: self.confirm_simple(
                 '导入指纹校准？',
-                '从本机 sec_efs 只读导入 calib.dat 和 egoptbds.dat，'
-                '需要已安装指纹栈。',
+                '从本机 sec_efs 只读导入 calib.dat，需要已安装指纹栈。',
                 lambda: self.open_terminal(
                     ['pkexec', UPDATE, 'calib', '--calib-from-device'])))
         self.action_row(calibration, '导入相机校准',

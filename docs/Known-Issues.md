@@ -8,7 +8,7 @@
 
 ### 1. 屏下光学指纹（EgisTec EL721）
 - 通过定制 `libfprint` 驱动 + `gts9wifi-fingerprint` 安全启动服务 + GNOME Shell 扩展遮罩已完成录入和验证，实测基本每次都能稳定解开（整体手感和过渡动画略逊于安卓原厂）。
-- **依赖每台机器独有的原厂校准文件** `egoptbds.dat`（原安卓 `/data/vendor/biometrics/meta/egoptbds.dat`）。如果在清空安卓前没有备份/自动迁移该文件，传感器将无法正常录入。
+- 首次启用指纹前需在「平板杂项设置」或终端执行 `sudo gts9wifi-update calib --calib-from-device`，从本机只读 `sec_efs` 分区导入本机独有的原厂校准文件 `calib.dat`（安装 Fedora 不会触碰 `sec_efs`）。
 
 ### 2. 暂不计划启用的硬件/功能
 - **原生硬件 GPS（GNSS）**：高通将其集成在 `MPSS` 基带子系统内，开启需永久占用 300+ MiB 保留内存且易干扰深度休眠，暂不启用。

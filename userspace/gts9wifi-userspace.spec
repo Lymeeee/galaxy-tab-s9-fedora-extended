@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.24
+Version:        0.18.25
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -456,6 +456,10 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Mon Dec 28 2026 Lymeeee <mr_xunyu@163.com> - 0.18.25-1
+- gts9wifi-settings / gts9wifi-update: remove obsolete egoptbds.dat references
+  from fingerprint calibration UI and help text (only calib.dat is needed).
+
 * Mon Dec 28 2026 Lymeeee <mr_xunyu@163.com> - 0.18.24-1
 - galaxy-tab-extension/fingerprintOverlay: restore 2 painted frames before
   pulsing UI ready on FOD entry to prevent the 1-frame 900 nit white flash,

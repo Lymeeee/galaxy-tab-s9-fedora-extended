@@ -55,9 +55,8 @@ podman run --rm -it -v "$PWD:/work:Z" -w /work quay.io/fedora/fedora:45 \
 脚本会自动完成以下检查与操作：
 1. 校验设备处于 Recovery 模式，核对代号（`gts9`/`gts9wifi`）与型号（`SM-X710`）。
 2. 按分区标签定位 `userdata` 并检查容量，打印清空数据警告，要求手动输入 **`DESTROY`** 后才开始格式化。
-3. **在格式化前尝试抢救原厂指纹校准文件**（安卓 `/data/vendor/biometrics/meta/egoptbds.dat`）并自动拷入新 rootfs——EgisTec EL721 光学指纹传感器依赖每台机器独有的校准数据，缺少它无法录入指纹。如果原安卓 `userdata` 已加密或已被清空，脚本会提示警告并继续安装。
-4. 若本地存在 `local-assets` 补充资源（固件、内核模块、SSH 公钥），会一并注入（成品 release 压缩包已自带前三项）。
-5. 不会触碰其他任何分区，也不会自动重启平板。
+3. 若本地存在 `local-assets` 补充资源（固件、内核模块、SSH 公钥），会一并注入（成品 release 压缩包已自带前三项）。
+4. 不会触碰其他任何分区，也不会自动重启平板。
 
 > rootfs 是在无 SELinux 环境下打包的，因此**首次开机时会自动对全盘进行 SELinux relabel**（耗时几分钟）并自动重启一次，属正常现象。
 

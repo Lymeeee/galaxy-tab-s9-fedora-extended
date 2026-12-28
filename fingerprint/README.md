@@ -60,9 +60,9 @@ Import this unit's calibration (never another tablet's):
 
 ```sh
 # mounts sec_efs read-only and copies biometrics/meta/egis_calibration_data.bin
-# as calib.dat; egoptbds.dat is taken from the same partition when present
+# as calib.dat
 sudo /usr/libexec/gts9wifi-fingerprint-runtime import-calibration
-# or point it at a directory containing calib.dat/egoptbds.dat
+# or point it at a directory containing calib.dat (or egis_calibration_data.bin)
 sudo /usr/libexec/gts9wifi-fingerprint-runtime import-calibration DIR
 ```
 

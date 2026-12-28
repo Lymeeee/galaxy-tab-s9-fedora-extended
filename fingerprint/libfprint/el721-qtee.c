@@ -89,9 +89,6 @@
 #define EL721_WINDOW_TYPE_SYSFS "/sys/class/lcd/panel/window_type"
 #define CONTROL_BOOTSTRAP 76U
 #define CONTROL_BOOTSTRAP_RESPONSE 1024U
-#define CONTROL_RESET_BDS 81U
-#define CONTROL_LOAD_BDS 82U
-#define EL721_BDS_MAX_CHUNK 3U
 #define CONTROL_CPU_IDLE 83U
 /* Operation 88 looks the running board up in the TA's model table and builds
  * the matcher configuration.  Operation 90 only stores the table index, so
@@ -103,8 +100,6 @@
 #define EL721_MODEL_FALLBACK "X716"
 #define EL721_MODEL_LEGACY "X916"
 #define EL721_MODEL_FIELD 10U
-#define EL721_BDS_MAX (4U * 1024U * 1024U)
-#define EL721_BDS_CHUNK 0x3000U
 #define ENROLL_INIT_SIZE 0x178U
 #define ENROLL_INIT_OUT_SIZE 0xcU
 #define ENROLL_DO_OUT_SIZE EL721_ENROLL_OUTPUT_SIZE
@@ -210,7 +205,6 @@ el721_qtee_error_quark (void)
 }
 
 static guint32 el721_probe_u32 (const gchar *name, guint32 fallback);
-static gboolean el721_qtee_load_bds (El721Qtee *session, GError **error);
 static gboolean el721_qtee_restore_hwvault (El721Qtee *session, GError **error);
 
 static void
@@ -2401,48 +2395,6 @@ el721_qtee_set_active_group (El721Qtee *session,
                                   NULL, 0, NULL, TRUE, error);
 }
 
-static gboolean
-el721_qtee_load_bds (El721Qtee *session, GError **error)
-{
-  g_autofree gchar *bds = NULL;
-  gsize bds_size = 0;
-  gsize offset = 0;
-  guint32 chunk_index = 0;
-
-  if (!load_runtime_file (session, "egoptbds.dat", EL721_BDS_MAX,
-                          &bds, &bds_size, error))
-    return FALSE;
-
-  /* The TA keeps one optical blob and splits the upload in two operations:
-   * CONTROL_RESET_BDS frees whatever it holds, and CONTROL_LOAD_BDS appends,
-   * with the chunk index in the scalar field and CONTROL_DATA_MAX bytes per
-   * chunk.  The first chunk also declares the total size, so index and size
-   * have to agree; the TA answers 51 to an index above three. */
-  if (!el721_qtee_control (session, CONTROL_RESET_BDS, 0, NULL, 0, TRUE,
-                           error))
-    return FALSE;
-  while (offset < bds_size)
-    {
-      gsize chunk_size = MIN ((gsize) CONTROL_DATA_MAX, bds_size - offset);
-
-      if (chunk_index > EL721_BDS_MAX_CHUNK)
-        {
-          g_set_error_literal (error, EL721_ERROR, 1,
-                               "the optical blob needs more chunks than the "
-                               "TA accepts");
-          return FALSE;
-        }
-      if (!el721_qtee_control (session, CONTROL_LOAD_BDS, chunk_index,
-                               (const guint8 *) bds + offset, chunk_size,
-                               TRUE, error))
-        return FALSE;
-      offset += chunk_size;
-      chunk_index++;
-    }
-
-  return TRUE;
-}
-
 static void
 load_model_code (gchar model[EL721_MODEL_FIELD])
 {
@@ -2537,10 +2489,6 @@ el721_qtee_prepare (El721Qtee *session, GError **error)
                           &calibration, &calibration_size, error))
     return FALSE;
 
-  /* Probe: One UI's common_prepare() loads the optical blob around the
-   * Prepare command; try the other order too. */
-  if (g_getenv ("EL721_BDS_FIRST") && !el721_qtee_load_bds (session, error))
-    return FALSE;
   memset (body, 0, PREPARE_SIZE);
   put_u32 (body, 0, CMD_PREPARE);
   put_u32 (body, 8, el721_probe_u32 ("EL721_PREPARE_MODE",
@@ -2604,16 +2552,9 @@ el721_qtee_prepare (El721Qtee *session, GError **error)
                    status, result, function_status, opcode);
       return FALSE;
     }
-  /* One UI's common_prepare() continues with the optical bring-up before any
-   * enrolment is possible: set_lcd_pannel_type (401, one byte), then
-   * set_lcd_window_type (402, up to sixteen bytes read verbatim from
-   * /sys/class/lcd/panel/window_type), then load_gdxopt_calib (94) and
-   * load_bds (81).  Operations 76 and 88 were guesses; this TA answers 51. */
-  /* A traced One UI cold start runs exactly this after the Prepare command:
-   * control 76, control 88 and then the optical blob.  Operation 76 needs a
-   * response capacity or it answers 51; 88 is not implemented in this build
-   * and is advisory, as the stock service skips the calibration update for an
-   * optical sensor anyway. */
+  /* Bootstrap the TA after Prepare with control 76 (needs a response capacity
+   * or it answers 51), then select the board model via control 88 and apply
+   * any optional optical parameters. */
   g_debug ("init: bootstrap through control %u", CONTROL_BOOTSTRAP);
   if (!el721_qtee_control_scalar (session, CONTROL_BOOTSTRAP, 0,
                                   CONTROL_BOOTSTRAP_RESPONSE, error))
@@ -2659,8 +2600,7 @@ el721_qtee_prepare (El721Qtee *session, GError **error)
   }
 model_done:
   el721_try_optional_optical_init (session);
-  g_debug ("init: uploading the optical blob");
-  return el721_qtee_load_bds (session, error);
+  return TRUE;
 }
 
 /* The command-specific calls below use a two-pass body helper. */

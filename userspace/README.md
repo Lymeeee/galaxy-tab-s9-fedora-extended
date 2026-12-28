@@ -115,9 +115,9 @@ power profile.
 runtime, locks both, enables the vendor/apnhlos mounts and fingerprint
 units, and assembles the TA/firmware from the tablet's own partitions.
 `--calib-from-device` mounts `sec_efs` read-only and imports this unit's
-`biometrics/meta/egis_calibration_data.bin` as `calib.dat` plus
-`egoptbds.dat` when present; `--calib DIR` imports both from a directory
-instead. Reboot, then enroll with GNOME Settings or `fprintd-enroll`.
+`biometrics/meta/egis_calibration_data.bin` as `calib.dat`; `--calib DIR`
+imports `calib.dat` from a directory instead. Reboot, then enroll with GNOME
+Settings or `fprintd-enroll`.
 Fingerprint login in GNOME Settings, the lock screen and GDM requires
 authselect's `with-fingerprint` feature, which the updater enables. Without
 it authselect pins `org.gnome.login-screen enable-fingerprint-authentication`
