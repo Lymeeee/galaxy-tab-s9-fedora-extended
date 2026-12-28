@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::{interface, Connection, DBusError, MatchRule, MessageStream};
 
@@ -26,7 +27,40 @@ const BATTERY_FILE: &str = "/run/gts9wifi/spen-battery";
 
 const PAIR_WINDOW_S: f64 = 65.0;
 const PAIR_ATTEMPTS: u32 = 2;
-const BATTERY_PERIOD_S: f64 = 30.0;
+const BATTERY_POLL_CHARGING_S: u64 = 60;
+const BATTERY_POLL_UNDOCKED_S: u64 = 180;
+const UNDOCKED_CONNECT_MAX_FAILURES: u32 = 3;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BluezWatchMode {
+    None,
+    Device(String),
+    Pairing,
+}
+
+fn battery_poll_interval(docked: bool, last_pct: Option<u8>) -> Option<Duration> {
+    if docked && last_pct == Some(100) {
+        None
+    } else if docked {
+        Some(Duration::from_secs(BATTERY_POLL_CHARGING_S))
+    } else {
+        Some(Duration::from_secs(BATTERY_POLL_UNDOCKED_S))
+    }
+}
+
+fn connect_backoff(failures: u32, docked: bool) -> Option<Duration> {
+    if !docked && failures >= UNDOCKED_CONNECT_MAX_FAILURES {
+        return None;
+    }
+    let secs = match failures {
+        0 => 3,
+        1 => 8,
+        2 => 15,
+        3 => 30,
+        _ => 60,
+    };
+    Some(Duration::from_secs(secs))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonEvent {
@@ -213,6 +247,9 @@ struct RuntimeState {
     battery_registered_for: Option<String>,
     battery_retry_at: Option<Instant>,
     battery_published: bool,
+    last_battery_dev: Option<String>,
+    last_battery_pct: Option<u8>,
+    gatt_ready_for: Option<String>,
     active_adapter: Option<String>,
     active_device: Option<String>,
     button_char: Option<String>,
@@ -274,6 +311,18 @@ impl RuntimeState {
         }
     }
 
+    fn desired_bluez_watch(&self) -> BluezWatchMode {
+        if self.suspending {
+            BluezWatchMode::None
+        } else if self.pairing {
+            BluezWatchMode::Pairing
+        } else if let Some(dev) = &self.active_device {
+            BluezWatchMode::Device(dev.clone())
+        } else {
+            BluezWatchMode::None
+        }
+    }
+
     fn write_battery_file(&self, pct: u8) {
         let _ = self.root.ensure_dir("/run/gts9wifi", 0o755, None);
         let _ = self
@@ -305,15 +354,17 @@ async fn update_battery_dbus(
     device: Option<&str>,
     pct: Option<u8>,
 ) {
-    if let Some(p) = pct {
-        if p <= 100 {
-            st.write_battery_file(p);
-        }
-    }
     let server = conn.object_server();
     match (device, pct) {
         (Some(dev), Some(p)) if p <= 100 => {
-            if let Some(adapter) = dev.rsplit("/dev_").next().and_then(|_| dev.rsplit_once("/dev_").map(|x| x.0)) {
+            if st.battery_published
+                && st.last_battery_pct == Some(p)
+                && st.last_battery_dev.as_deref() == Some(dev)
+            {
+                return;
+            }
+            st.write_battery_file(p);
+            if let Some(adapter) = dev.rsplit_once("/dev_").map(|x| x.0) {
                 let need_reg = st.battery_registered_for.as_deref() != Some(adapter)
                     && st.battery_retry_at.map(|t| Instant::now() >= t).unwrap_or(true);
                 if need_reg {
@@ -353,6 +404,8 @@ async fn update_battery_dbus(
                 .is_ok()
             {
                 st.battery_published = true;
+                st.last_battery_dev = Some(dev.to_string());
+                st.last_battery_pct = Some(p);
             }
         }
         _ => {
@@ -362,6 +415,8 @@ async fn update_battery_dbus(
                     .await;
                 st.battery_published = false;
             }
+            st.last_battery_dev = None;
+            st.last_battery_pct = None;
         }
     }
 }
@@ -523,7 +578,7 @@ async fn refresh_gatt(conn: &Connection, st: &mut RuntimeState, dev_path: &str, 
             }
         }
     }
-    for ch_path in [btn, bat.clone()].into_iter().flatten() {
+    for ch_path in [btn.clone(), bat.clone()].into_iter().flatten() {
         if !st.notifying_chars.contains(&ch_path) {
             if conn
                 .call_method(
@@ -540,8 +595,9 @@ async fn refresh_gatt(conn: &Connection, st: &mut RuntimeState, dev_path: &str, 
             }
         }
     }
-    if let Some(b) = bat {
-        let due = st.next_battery_at.map(|t| Instant::now() >= t).unwrap_or(true);
+    if let Some(b) = bat.clone() {
+        let due = st.last_battery_pct.is_none()
+            || st.next_battery_at.map(|t| Instant::now() >= t).unwrap_or(false);
         if due {
             let opts: HashMap<&str, Value<'_>> = HashMap::new();
             if let Ok(reply) = conn
@@ -562,9 +618,64 @@ async fn refresh_gatt(conn: &Connection, st: &mut RuntimeState, dev_path: &str, 
                     }
                 }
             }
-            st.next_battery_at = Some(Instant::now() + Duration::from_secs_f64(BATTERY_PERIOD_S));
+            st.next_battery_at =
+                battery_poll_interval(st.docked(), st.last_battery_pct).map(|d| Instant::now() + d);
         }
     }
+
+    let mode_ok = st.mode_char.is_none() || st.mode_written_for.as_deref() == Some(dev_path);
+    let btn_ok = btn
+        .as_deref()
+        .map(|p| st.notifying_chars.contains(p))
+        .unwrap_or(false);
+    let bat_ok = bat
+        .as_deref()
+        .map(|p| st.notifying_chars.contains(p))
+        .unwrap_or(false);
+    if mode_ok && btn_ok && bat_ok {
+        st.gatt_ready_for = Some(dev_path.to_string());
+    } else {
+        st.gatt_ready_for = None;
+    }
+}
+
+/// Lightweight periodic battery fallback that reads the cached GATT
+/// characteristic directly without calling BlueZ `GetManagedObjects`.
+async fn poll_battery_char(
+    conn: &Connection,
+    st: &mut RuntimeState,
+) -> Result<Option<Duration>, ()> {
+    let Some(dev_path) = st.active_device.clone() else {
+        return Err(());
+    };
+    let Some(bat_path) = st.battery_char.clone() else {
+        return Err(());
+    };
+    if battery_poll_interval(st.docked(), st.last_battery_pct).is_none() {
+        st.next_battery_at = None;
+        return Ok(None);
+    }
+    let opts: HashMap<&str, Value<'_>> = HashMap::new();
+    let reply = conn
+        .call_method(
+            Some("org.bluez"),
+            bat_path.as_str(),
+            Some("org.bluez.GattCharacteristic1"),
+            "ReadValue",
+            &(opts,),
+        )
+        .await
+        .map_err(|_| ())?;
+    if let Ok(bytes) = reply.body().deserialize::<Vec<u8>>() {
+        if let Some(&pct) = bytes.first() {
+            if pct <= 100 {
+                update_battery_dbus(conn, st, Some(&dev_path), Some(pct)).await;
+            }
+        }
+    }
+    let wait = battery_poll_interval(st.docked(), st.last_battery_pct);
+    st.next_battery_at = wait.map(|d| Instant::now() + d);
+    Ok(wait)
 }
 
 async fn spen_tick(conn: &Connection, st: &mut RuntimeState) -> Option<Duration> {
@@ -619,21 +730,27 @@ async fn spen_tick(conn: &Connection, st: &mut RuntimeState) -> Option<Duration>
             st.wake_attempted = false;
             if resolved {
                 refresh_gatt(conn, st, &dev_path, &objects).await;
-                let wait = st
-                    .next_battery_at
-                    .map(|t| t.saturating_duration_since(Instant::now()))
-                    .unwrap_or(Duration::from_secs(5))
-                    .max(Duration::from_secs(5));
-                return Some(wait);
+                if st.gatt_ready_for.as_deref() == Some(dev_path.as_str()) {
+                    return st
+                        .next_battery_at
+                        .map(|t| t.saturating_duration_since(Instant::now()).max(Duration::from_secs(5)));
+                }
+                return Some(Duration::from_secs(5));
             }
+            st.gatt_ready_for = None;
             return Some(Duration::from_secs(2));
         }
 
         // Not connected
+        st.gatt_ready_for = None;
         st.notifying_chars.clear();
         st.mode_written_for = None;
         update_battery_dbus(conn, st, None, None).await;
 
+        let docked = st.docked();
+        if connect_backoff(st.connect_failures, docked).is_none() {
+            return None;
+        }
         let cooldown_ok = st
             .last_connect_at
             .map(|t| Instant::now() >= t)
@@ -652,7 +769,7 @@ async fn spen_tick(conn: &Connection, st: &mut RuntimeState) -> Option<Duration>
                 let msg = err.to_string();
                 if !msg.contains("AlreadyConnected") && !msg.contains("InProgress") {
                     st.connect_failures += 1;
-                    if st.connect_failures == 1 && st.docked() && !st.wake_attempted {
+                    if st.connect_failures == 1 && docked && !st.wake_attempted {
                         if let Some(wake) = find_i2c_attr(&st.root, "pen_ble_wake") {
                             let _ = fs::write(wake, "1\n");
                             st.wake_attempted = true;
@@ -666,7 +783,7 @@ async fn spen_tick(conn: &Connection, st: &mut RuntimeState) -> Option<Duration>
                     } else {
                         2
                     };
-                    if st.connect_failures >= threshold && st.docked() && st.repairs < 1 {
+                    if st.connect_failures >= threshold && docked && st.repairs < 1 {
                         st.repairs += 1;
                         let dp = ObjectPath::try_from(dev_path.as_str()).unwrap();
                         let _ = conn
@@ -685,13 +802,18 @@ async fn spen_tick(conn: &Connection, st: &mut RuntimeState) -> Option<Duration>
                     }
                 }
             }
-            st.last_connect_at = Some(Instant::now() + Duration::from_secs(8));
+            let next_wait = connect_backoff(st.connect_failures, docked);
+            st.last_connect_at = next_wait.map(|d| Instant::now() + d);
+            return next_wait;
         }
-        return Some(Duration::from_secs(8));
+        return st
+            .last_connect_at
+            .map(|t| t.saturating_duration_since(Instant::now()).max(Duration::from_secs(1)));
     }
 
     // No paired S Pen
     st.active_device = None;
+    st.gatt_ready_for = None;
     st.notifying_chars.clear();
     if !st.docked() {
         if st.pairing {
@@ -737,9 +859,136 @@ async fn spen_tick(conn: &Connection, st: &mut RuntimeState) -> Option<Duration>
     None
 }
 
+enum SpenSignal {
+    PrepareForSleep(bool),
+    BluezOwnerChanged,
+    GattValue { path: String, bytes: Vec<u8> },
+    DeviceChanged { path: String },
+    InterfacesAdded,
+}
+
+/// Manages the D-Bus signal subscription for `org.bluez` scoped to the current
+/// state so `dbus-broker` drops unrelated BLE advertisement/RSSI traffic in
+/// the broker instead of waking `gts9d`.
+struct BluezWatcher {
+    mode: BluezWatchMode,
+    task: Option<JoinHandle<()>>,
+}
+
+impl BluezWatcher {
+    fn new() -> Self {
+        Self {
+            mode: BluezWatchMode::None,
+            task: None,
+        }
+    }
+
+    async fn sync(
+        &mut self,
+        conn: &Connection,
+        desired: BluezWatchMode,
+        sig_tx: &mpsc::UnboundedSender<SpenSignal>,
+    ) {
+        if self.mode == desired {
+            return;
+        }
+        if let Some(handle) = self.task.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+        self.mode = BluezWatchMode::None;
+
+        let rule = match desired {
+            BluezWatchMode::None => return,
+            BluezWatchMode::Device(ref dev_path) => MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .sender("org.bluez")
+                .ok()
+                .and_then(|b| b.interface("org.freedesktop.DBus.Properties").ok())
+                .and_then(|b| b.member("PropertiesChanged").ok())
+                .and_then(|b| b.path_namespace(dev_path.as_str()).ok())
+                .map(|b| b.build().to_owned()),
+            BluezWatchMode::Pairing => MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .sender("org.bluez")
+                .ok()
+                .map(|b| b.build().to_owned()),
+        };
+
+        let Some(rule) = rule else {
+            return;
+        };
+        let Ok(mut stream) = MessageStream::for_match_rule(rule, conn, Some(128)).await else {
+            return;
+        };
+        self.mode = desired;
+        let tx = sig_tx.clone();
+        self.task = Some(tokio::spawn(async move {
+            while let Some(Ok(msg)) = stream.next().await {
+                let hdr = msg.header();
+                let member = hdr.member().map(|m| m.as_str()).unwrap_or("");
+                let iface = hdr.interface().map(|i| i.as_str()).unwrap_or("");
+                let path = hdr.path().map(|p| p.as_str()).unwrap_or("");
+                if iface == "org.freedesktop.DBus.Properties" && member == "PropertiesChanged" {
+                    if let Ok((changed_iface, changed, _)) = msg
+                        .body()
+                        .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
+                    {
+                        if changed_iface == "org.bluez.GattCharacteristic1" {
+                            if let Some(val) = changed.get("Value") {
+                                if let Ok(bytes) = Vec::<u8>::try_from(val.clone()) {
+                                    if tx
+                                        .send(SpenSignal::GattValue {
+                                            path: path.to_string(),
+                                            bytes,
+                                        })
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        } else if changed_iface == "org.bluez.Device1" {
+                            let relevant = changed.keys().any(|k| {
+                                matches!(
+                                    k.as_str(),
+                                    "Connected"
+                                        | "Paired"
+                                        | "ServicesResolved"
+                                        | "UUIDs"
+                                        | "Name"
+                                        | "Alias"
+                                )
+                            });
+                            if relevant
+                                && tx
+                                    .send(SpenSignal::DeviceChanged {
+                                        path: path.to_string(),
+                                    })
+                                    .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                } else if iface == "org.freedesktop.DBus.ObjectManager"
+                    && member == "InterfacesAdded"
+                    && tx.send(SpenSignal::InterfacesAdded).is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+}
+
 pub async fn run_spen_remote(conn: Connection, root: SysRoot) {
+    let initial_docked = find_i2c_attr(&root, "pen_docked")
+        .and_then(|p| fs::read_to_string(p).ok())
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false);
     let agent_state = Arc::new(Mutex::new(AgentState {
-        docked: false,
+        docked: initial_docked,
         pairing: false,
     }));
 
@@ -780,6 +1029,9 @@ pub async fn run_spen_remote(conn: Connection, root: SysRoot) {
         battery_registered_for: None,
         battery_retry_at: None,
         battery_published: false,
+        last_battery_dev: None,
+        last_battery_pct: None,
+        gatt_ready_for: None,
         active_adapter: None,
         active_device: None,
         button_char: None,
@@ -805,82 +1057,27 @@ pub async fn run_spen_remote(conn: Connection, root: SysRoot) {
 
     let cfg_watcher = DirWatcher::watch(&[SPEN_BUTTON_DIR]).ok();
 
-    enum SpenSignal {
-        PrepareForSleep(bool),
-        GattValue { path: String, bytes: Vec<u8> },
-        DeviceChanged { path: String },
-        InterfacesAdded,
-    }
-
     let (sig_tx, mut sig_rx) = mpsc::unbounded_channel::<SpenSignal>();
 
-    if let Some(bluez_rule) = MatchRule::builder()
+    // Watch only `org.bluez` bus name changes so a bluetoothd restart resets
+    // cached GATT state without subscribing to unrelated BLE signals.
+    if let Some(noc_rule) = MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
-        .sender("org.bluez")
+        .sender("org.freedesktop.DBus")
         .ok()
+        .and_then(|b| b.interface("org.freedesktop.DBus").ok())
+        .and_then(|b| b.member("NameOwnerChanged").ok())
+        .and_then(|b| b.arg(0, "org.bluez").ok())
         .map(|b| b.build())
     {
-        if let Ok(mut bluez_stream) =
-            MessageStream::for_match_rule(bluez_rule, &conn, Some(128)).await
-        {
+        if let Ok(mut noc_stream) = MessageStream::for_match_rule(noc_rule, &conn, Some(16)).await {
             let tx = sig_tx.clone();
             tokio::spawn(async move {
-                while let Some(Ok(msg)) = bluez_stream.next().await {
-                    let hdr = msg.header();
-                    let member = hdr.member().map(|m| m.as_str()).unwrap_or("");
-                    let iface = hdr.interface().map(|i| i.as_str()).unwrap_or("");
-                    let path = hdr.path().map(|p| p.as_str()).unwrap_or("");
-                    if iface == "org.freedesktop.DBus.Properties" && member == "PropertiesChanged" {
-                        if let Ok((changed_iface, changed, _)) = msg
-                            .body()
-                            .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
-                        {
-                            if changed_iface == "org.bluez.GattCharacteristic1" {
-                                if let Some(val) = changed.get("Value") {
-                                    if let Ok(bytes) = Vec::<u8>::try_from(val.clone()) {
-                                        if tx
-                                            .send(SpenSignal::GattValue {
-                                                path: path.to_string(),
-                                                bytes,
-                                            })
-                                            .is_err()
-                                        {
-                                            break;
-                                        }
-                                    }
-                                }
-                            } else if changed_iface == "org.bluez.Device1" {
-                                // Ignore noisy passive BLE advertisement updates (RSSI,
-                                // TxPower, ManufacturerData, etc.) from unrelated nearby
-                                // devices so continuous Adv Monitors do not storm BlueZ
-                                // with GetManagedObjects calls.
-                                let relevant = changed.keys().any(|k| {
-                                    matches!(
-                                        k.as_str(),
-                                        "Connected"
-                                            | "Paired"
-                                            | "ServicesResolved"
-                                            | "UUIDs"
-                                            | "Name"
-                                            | "Alias"
-                                    )
-                                });
-                                if relevant
-                                    && tx
-                                        .send(SpenSignal::DeviceChanged {
-                                            path: path.to_string(),
-                                        })
-                                        .is_err()
-                                {
-                                    break;
-                                }
-                            }
+                while let Some(Ok(msg)) = noc_stream.next().await {
+                    if let Ok((name, _, _)) = msg.body().deserialize::<(String, String, String)>() {
+                        if name == "org.bluez" && tx.send(SpenSignal::BluezOwnerChanged).is_err() {
+                            break;
                         }
-                    } else if iface == "org.freedesktop.DBus.ObjectManager"
-                        && member == "InterfacesAdded"
-                        && tx.send(SpenSignal::InterfacesAdded).is_err()
-                    {
-                        break;
                     }
                 }
             });
@@ -911,9 +1108,12 @@ pub async fn run_spen_remote(conn: Connection, root: SysRoot) {
             });
         }
     }
-    drop(sig_tx);
 
+    let mut bluez_watch = BluezWatcher::new();
     let mut next_tick = spen_tick(&conn, &mut st).await;
+    bluez_watch
+        .sync(&conn, st.desired_bluez_watch(), &sig_tx)
+        .await;
 
     loop {
         let timer = async {
@@ -925,7 +1125,18 @@ pub async fn run_spen_remote(conn: Connection, root: SysRoot) {
 
         tokio::select! {
             _ = timer => {
-                next_tick = spen_tick(&conn, &mut st).await;
+                if !st.suspending && st.gatt_ready_for.is_some() {
+                    match poll_battery_char(&conn, &mut st).await {
+                        Ok(wait) => next_tick = wait,
+                        Err(()) => {
+                            st.gatt_ready_for = None;
+                            next_tick = spen_tick(&conn, &mut st).await;
+                        }
+                    }
+                } else {
+                    next_tick = spen_tick(&conn, &mut st).await;
+                }
+                bluez_watch.sync(&conn, st.desired_bluez_watch(), &sig_tx).await;
             }
             Some(docked) = async {
                 match dock_chan.as_mut() {
@@ -933,8 +1144,18 @@ pub async fn run_spen_remote(conn: Connection, root: SysRoot) {
                     None => std::future::pending().await,
                 }
             } => {
+                if docked == st.docked() {
+                    continue;
+                }
                 st.set_docked(docked);
-                next_tick = spen_tick(&conn, &mut st).await;
+                if st.gatt_ready_for.is_some() {
+                    let wait = battery_poll_interval(st.docked(), st.last_battery_pct);
+                    st.next_battery_at = wait.map(|d| Instant::now() + d);
+                    next_tick = wait;
+                } else {
+                    next_tick = spen_tick(&conn, &mut st).await;
+                    bluez_watch.sync(&conn, st.desired_bluez_watch(), &sig_tx).await;
+                }
             }
             Ok(events) = async {
                 match wacom_dev.as_ref() {
@@ -944,7 +1165,22 @@ pub async fn run_spen_remote(conn: Connection, root: SysRoot) {
             } => {
                 for ev in events {
                     if ev.type_ == EV_KEY && ev.code == BTN_TOOL_PEN {
+                        let was_prox = st.pen_in_proximity;
                         st.pen_in_proximity = ev.value != 0;
+                        // If an undocked pen went silent and we stopped
+                        // periodic Connect() retries, try reconnecting once
+                        // the user brings the pen back to the screen.
+                        if !was_prox
+                            && st.pen_in_proximity
+                            && !st.suspending
+                            && st.active_device.is_some()
+                            && st.gatt_ready_for.is_none()
+                            && next_tick.is_none()
+                        {
+                            st.connect_failures = 0;
+                            st.last_connect_at = None;
+                            next_tick = Some(Duration::from_millis(100));
+                        }
                     }
                 }
             }
@@ -966,6 +1202,7 @@ pub async fn run_spen_remote(conn: Connection, root: SysRoot) {
                             next_tick = None;
                         } else {
                             st.suspending = false;
+                            st.gatt_ready_for = None;
                             st.repairs = 0;
                             st.connect_failures = 0;
                             st.pairing_attempted = false;
@@ -974,6 +1211,19 @@ pub async fn run_spen_remote(conn: Connection, root: SysRoot) {
                             st.last_connect_at = Some(Instant::now() + Duration::from_millis(2500));
                             next_tick = Some(Duration::from_secs(3));
                         }
+                        bluez_watch.sync(&conn, st.desired_bluez_watch(), &sig_tx).await;
+                    }
+                    SpenSignal::BluezOwnerChanged => {
+                        st.gatt_ready_for = None;
+                        st.notifying_chars.clear();
+                        st.mode_written_for = None;
+                        st.battery_registered_for = None;
+                        st.active_device = None;
+                        st.active_adapter = None;
+                        st.connect_failures = 0;
+                        st.last_connect_at = None;
+                        next_tick = Some(Duration::from_millis(200));
+                        bluez_watch.sync(&conn, st.desired_bluez_watch(), &sig_tx).await;
                     }
                     SpenSignal::GattValue { path, bytes } => {
                         if st.button_char.as_deref() == Some(path.as_str()) {
@@ -984,6 +1234,12 @@ pub async fn run_spen_remote(conn: Connection, root: SysRoot) {
                                     let dev = st.active_device.clone();
                                     update_battery_dbus(&conn, &mut st, dev.as_deref(), Some(pct))
                                         .await;
+                                    let wait =
+                                        battery_poll_interval(st.docked(), st.last_battery_pct);
+                                    st.next_battery_at = wait.map(|d| Instant::now() + d);
+                                    if st.gatt_ready_for.is_some() {
+                                        next_tick = wait;
+                                    }
                                 }
                             }
                         }
@@ -993,11 +1249,12 @@ pub async fn run_spen_remote(conn: Connection, root: SysRoot) {
                             || st.active_device.as_deref() == Some(path.as_str())
                             || (!st.docked() && st.active_device.is_none());
                         if relevant {
+                            st.gatt_ready_for = None;
                             next_tick = Some(Duration::from_millis(50));
                         }
                     }
                     SpenSignal::InterfacesAdded => {
-                        if st.pairing || (!st.docked() && st.active_device.is_none()) {
+                        if st.pairing {
                             next_tick = Some(Duration::from_millis(100));
                         }
                     }
@@ -1030,5 +1287,37 @@ mod tests {
             decode_button_packet(&[0xF0, 2, 3, 0, 0, 0, 0, 0, 0]),
             vec![ButtonEvent::Press, ButtonEvent::Release]
         );
+    }
+
+    #[test]
+    fn spen_battery_poll_policy() {
+        assert_eq!(battery_poll_interval(true, Some(100)), None);
+        assert_eq!(
+            battery_poll_interval(true, Some(85)),
+            Some(Duration::from_secs(BATTERY_POLL_CHARGING_S))
+        );
+        assert_eq!(
+            battery_poll_interval(true, None),
+            Some(Duration::from_secs(BATTERY_POLL_CHARGING_S))
+        );
+        assert_eq!(
+            battery_poll_interval(false, Some(100)),
+            Some(Duration::from_secs(BATTERY_POLL_UNDOCKED_S))
+        );
+        assert_eq!(
+            battery_poll_interval(false, Some(40)),
+            Some(Duration::from_secs(BATTERY_POLL_UNDOCKED_S))
+        );
+    }
+
+    #[test]
+    fn spen_connect_backoff_policy() {
+        assert_eq!(connect_backoff(0, false), Some(Duration::from_secs(3)));
+        assert_eq!(connect_backoff(1, false), Some(Duration::from_secs(8)));
+        assert_eq!(connect_backoff(2, false), Some(Duration::from_secs(15)));
+        assert_eq!(connect_backoff(3, false), None);
+        assert_eq!(connect_backoff(3, true), Some(Duration::from_secs(30)));
+        assert_eq!(connect_backoff(4, true), Some(Duration::from_secs(60)));
+        assert_eq!(connect_backoff(10, true), Some(Duration::from_secs(60)));
     }
 }

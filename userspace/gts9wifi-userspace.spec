@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.25
+Version:        0.18.26
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -456,6 +456,13 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Mon Dec 28 2026 Lymeeee <mr_xunyu@163.com> - 0.18.26-1
+- gts9d/spen_remote: scope org.bluez D-Bus match rules to the paired S Pen
+  object path namespace (only widening during active pairing), deduplicate
+  unchanged BatteryProvider1 updates, replace periodic GetManagedObjects
+  polls with direct GATT ReadValue (stopped when docked at 100%, 60s
+  charging, 180s undocked), and add Connect() backoff with proximity wake.
+
 * Mon Dec 28 2026 Lymeeee <mr_xunyu@163.com> - 0.18.25-1
 - gts9wifi-settings / gts9wifi-update: remove obsolete egoptbds.dat references
   from fingerprint calibration UI and help text (only calib.dat is needed).
