@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.27
+Version:        0.18.28
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -438,7 +438,6 @@ fi
 %{_datadir}/pipewire/pipewire-pulse.conf.d/90-gts9wifi-upmix.conf
 %dir %{_datadir}/pipewire/pipewire.conf.d
 %{_datadir}/pipewire/pipewire.conf.d/90-gts9wifi-speaker-eq.conf
-%{_datadir}/pipewire/pipewire.conf.d/91-gts9wifi-mic-aec.conf
 %dir %{_datadir}/wireplumber
 %dir %{_datadir}/wireplumber/scripts
 %{_datadir}/wireplumber/scripts/gts9wifi-speaker-volume-guard.lua
@@ -456,6 +455,12 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Mon Dec 28 2026 Lymeeee <mr_xunyu@163.com> - 0.18.28-1
+- pipewire: drop 91-gts9wifi-mic-aec.conf; module-echo-cancel in monitor.mode
+  still activates its shared node.group (and the internal DMIC + GNOME mic
+  privacy indicator) whenever any audio plays on the built-in speakers. Use
+  the raw built-in digital microphone source directly.
+
 * Mon Dec 28 2026 Lymeeee <mr_xunyu@163.com> - 0.18.27-1
 - pipewire/91-gts9wifi-mic-aec.conf: move target.object="gts9wifi_speaker_eq"
   from ignored playback.props to sink.props (required when monitor.mode=true)
