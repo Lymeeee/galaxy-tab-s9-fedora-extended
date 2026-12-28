@@ -396,9 +396,6 @@ static int ana38407_write_fod_locked(struct ana38407 *ctx, bool enable)
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
 	ctx->dsi->mode_flags = mode_flags;
 
-	if (!enable && ctx->acl_mode && !dsi_ctx.accum_err)
-		ana38407_write_acl_locked(ctx, ctx->acl_mode);
-
 	return dsi_ctx.accum_err;
 }
 
@@ -544,9 +541,6 @@ static int ana38407_write_hbm_locked(struct ana38407 *ctx, u16 nits)
 	}
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
 	ctx->dsi->mode_flags = mode_flags;
-
-	if (!enable && ctx->acl_mode && !dsi_ctx.accum_err)
-		ana38407_write_acl_locked(ctx, ctx->acl_mode);
 
 	return dsi_ctx.accum_err;
 }
