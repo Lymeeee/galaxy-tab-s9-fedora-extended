@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.23
+Version:        0.18.24
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -456,6 +456,13 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Mon Dec 28 2026 Lymeeee <mr_xunyu@163.com> - 0.18.24-1
+- galaxy-tab-extension/fingerprintOverlay: restore 2 painted frames before
+  pulsing UI ready on FOD entry to prevent the 1-frame 900 nit white flash,
+  while keeping the fast last-release single-TE-frame exit.
+- udev/90-gts9wifi-ufs-tuning.rules: drop wb_on write (ufs-qcom does not
+  advertise UFSHCD_CAP_WB_EN, avoiding a harmless kernel warning).
+
 * Mon Dec 28 2026 Lymeeee <mr_xunyu@163.com> - 0.18.23-1
 - galaxy-tab-extension/fingerprintOverlay: tighten FOD dim-veil entry/exit
   timing to match ana38407's single-frame DD=0 SDR handoff (wait 1 painted

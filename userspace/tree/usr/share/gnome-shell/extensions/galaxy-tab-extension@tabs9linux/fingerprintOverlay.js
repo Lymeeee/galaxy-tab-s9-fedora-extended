@@ -652,15 +652,18 @@ export class FingerprintOverlay {
         this._uiReadyPaints = 0;
     }
 
-    // Wait for one painted frame so the SDR dim veil is committed to KMS
-    // before el721 receives the UI lease (D-Bus + poll + TE latch already
-    // gives >1 frame of scanout lead, avoiding a white flash without adding an
-    // extra dark frame on entry).
+    // Wait for two painted frames so the SDR dim veil is scanned out before
+    // el721 receives the UI lease and switches the OLED DDIC into HBM; 1 paint
+    // can race KMS scanout and cause a single-frame 900 nit white flash.
     _scheduleUiReady(_now) {
         this._cancelUiReady();
         this._uiReadyPaints = 0;
         this._uiReadyPaintId = global.stage.connect('after-paint', () => {
             this._uiReadyPaints++;
+            if (this._uiReadyPaints < 2) {
+                this._area?.queue_repaint();
+                return;
+            }
             this._cancelUiReady();
             if (!this._active || this._dismissed || this._exitingRelease ||
                 !this._container?.visible)
