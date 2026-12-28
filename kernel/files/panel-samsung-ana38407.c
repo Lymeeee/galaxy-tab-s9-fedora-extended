@@ -290,13 +290,16 @@ static u16 ana38407_hbm_dbv_from_nits(u16 nits)
  * Revision-D (CtoZ) panel data: both modes share the 120HS link timing and
  * gamma LUT, avoiding modeset flicker or colour shift.
  */
-static int ana38407_write_vrr_locked(struct ana38407 *ctx, u8 fps)
+static int ana38407_write_vrr_locked(struct ana38407 *ctx, u8 fps, bool lpm)
 {
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 	unsigned long mode_flags = ctx->dsi->mode_flags;
 	u8 dd_div = (fps == 60) ? 0x01 : 0x00;
 
-	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	if (lpm)
+		ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	else
+		ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf1, 0x5a, 0x5a);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x60, 0x00);
@@ -315,12 +318,15 @@ static int ana38407_write_vrr_locked(struct ana38407 *ctx, u8 fps)
  * Automatic Current Limiter (ACL) from Samsung's GTS9 ANA38407 panel data:
  * 0 = off, 1 = 8%, 2 = 15%, 3 = 20% OLED power saving.
  */
-static int ana38407_write_acl_locked(struct ana38407 *ctx, u8 mode)
+static int ana38407_write_acl_locked(struct ana38407 *ctx, u8 mode, bool lpm)
 {
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 	unsigned long mode_flags = ctx->dsi->mode_flags;
 
-	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	if (lpm)
+		ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	else
+		ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
 	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0x55, mode);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x5f, 0xc9);
@@ -397,7 +403,7 @@ static int ana38407_write_fod_locked(struct ana38407 *ctx, bool enable)
 	ctx->dsi->mode_flags = mode_flags;
 
 	if (!enable && ctx->acl_mode && !dsi_ctx.accum_err)
-		ana38407_write_acl_locked(ctx, ctx->acl_mode);
+		ana38407_write_acl_locked(ctx, ctx->acl_mode, false);
 
 	return dsi_ctx.accum_err;
 }
@@ -764,12 +770,6 @@ static int ana38407_on(struct ana38407 *ctx)
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf1, 0xa5, 0xa5);
 
-	/* Apply configured VRR (120HS/60PHS) and ACL mode after SLEW_BOOSTING_ON. */
-	if (!dsi_ctx.accum_err)
-		dsi_ctx.accum_err = ana38407_write_vrr_locked(ctx, ctx->vrr_fps);
-	if (!dsi_ctx.accum_err && ctx->acl_mode)
-		dsi_ctx.accum_err = ana38407_write_acl_locked(ctx, ctx->acl_mode);
-
 	/*
 	 * The stock panel declares samsung,delayed-display-on: complete the
 	 * initialisation here, but keep the OLED dark until the bridge's enable
@@ -803,8 +803,30 @@ static int ana38407_enable(struct drm_panel *panel)
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
 	mipi_dsi_msleep(&dsi_ctx, 20);
 	ret = dsi_ctx.accum_err;
-	if (!ret)
+	if (!ret) {
 		ctx->enabled = true;
+		/*
+		 * Restore non-default VRR / ACL in LPM after display-on so
+		 * default boot stays byte-identical to stock init and a failed
+		 * VRR/ACL write can never block panel bring-up.
+		 */
+		if (ctx->vrr_fps != 120) {
+			int vrr_ret = ana38407_write_vrr_locked(ctx, ctx->vrr_fps, true);
+
+			if (vrr_ret)
+				dev_warn(&ctx->dsi->dev,
+					 "failed to restore vrr_fps=%u: %d\n",
+					 ctx->vrr_fps, vrr_ret);
+		}
+		if (ctx->acl_mode) {
+			int acl_ret = ana38407_write_acl_locked(ctx, ctx->acl_mode, true);
+
+			if (acl_ret)
+				dev_warn(&ctx->dsi->dev,
+					 "failed to restore acl_mode=%u: %d\n",
+					 ctx->acl_mode, acl_ret);
+		}
+	}
 
 out_unlock:
 	mutex_unlock(&ctx->lock);
@@ -1420,7 +1442,7 @@ static ssize_t vrr_fps_store(struct device *dev,
 	if (ctx->vrr_fps != fps) {
 		ctx->vrr_fps = fps;
 		if (ctx->prepared && ctx->enabled)
-			ret = ana38407_write_vrr_locked(ctx, ctx->vrr_fps);
+			ret = ana38407_write_vrr_locked(ctx, ctx->vrr_fps, false);
 	}
 	mutex_unlock(&ctx->lock);
 
@@ -1458,7 +1480,7 @@ static ssize_t acl_mode_store(struct device *dev,
 	if (ctx->acl_mode != mode) {
 		ctx->acl_mode = mode;
 		if (ctx->prepared && ctx->enabled && !ctx->fod_mode)
-			ret = ana38407_write_acl_locked(ctx, ctx->acl_mode);
+			ret = ana38407_write_acl_locked(ctx, ctx->acl_mode, false);
 	}
 	mutex_unlock(&ctx->lock);
 
