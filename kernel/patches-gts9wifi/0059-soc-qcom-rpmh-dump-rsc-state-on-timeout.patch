@@ -1,0 +1,167 @@
+Subject: [PATCH] soc: qcom: rpmh: dump RSC TCS and GIC IRQ state on timeout
+
+When an active-only RPMh transaction times out (-ETIMEDOUT), dump the
+RSC DRV IRQ enable/status registers, GIC IRQ pending/active/masked
+state, active TCS control/status registers, and each in-flight command's
+addr/data/status so ramoops captures whether the hang is a lost IRQ or
+an unacknowledged AOP/hardware command. Also avoid freeing the timed-out
+batch request in rpmh_write_batch() to prevent a late tcs_tx_done() UAF.
+
+diff -ruN a/drivers/soc/qcom/rpmh.c b/drivers/soc/qcom/rpmh.c
+--- a/drivers/soc/qcom/rpmh.c	2026-12-28 20:56:08.527688456 +0800
++++ b/drivers/soc/qcom/rpmh.c	2026-12-28 20:56:08.566568825 +0800
+@@ -251,6 +251,12 @@
+ 		return ret;
+ 
+ 	ret = wait_for_completion_timeout(&compl, RPMH_TIMEOUT_MS);
++	if (!ret) {
++		pr_err("RPMH read timeout: dev=%s addr=%#x\n",
++		       dev_name(dev), cmd[0].addr);
++		rpmh_rsc_debug(ctrlr_to_drv(get_rpmh_ctrlr(dev)));
++		WARN_ON(1);
++	}
+ 	cmd[0].data = rpm_msg.cmd[0].data;
+ 
+ 	return (ret > 0) ? 0 : -ETIMEDOUT;
+@@ -319,7 +325,12 @@
+ 		return ret;
+ 
+ 	ret = wait_for_completion_timeout(&compl, RPMH_TIMEOUT_MS);
+-	WARN_ON(!ret);
++	if (!ret) {
++		pr_err("RPMH write timeout: dev=%s n=%u addr0=%#x data0=%#x\n",
++		       dev_name(dev), n, cmd[0].addr, cmd[0].data);
++		rpmh_rsc_debug(ctrlr_to_drv(get_rpmh_ctrlr(dev)));
++		WARN_ON(1);
++	}
+ 	return (ret > 0) ? 0 : -ETIMEDOUT;
+ }
+ EXPORT_SYMBOL_GPL(rpmh_write);
+@@ -433,18 +444,21 @@
+ 	while (i--) {
+ 		time_left = wait_for_completion_timeout(&compls[i], time_left);
+ 		if (!time_left) {
++			pr_err("RPMH batch timeout: dev=%s idx=%d/%d num_cmds=%u addr0=%#x data0=%#x\n",
++			       dev_name(dev), i, count,
++			       rpm_msgs[i].msg.num_cmds,
++			       rpm_msgs[i].msg.cmds[0].addr,
++			       rpm_msgs[i].msg.cmds[0].data);
++			rpmh_rsc_debug(ctrlr_to_drv(ctrlr));
++			WARN_ON(1);
+ 			/*
+-			 * Better hope they never finish because they'll signal
+-			 * the completion that we're going to free once
+-			 * we've returned from this function.
++			 * Leak req rather than risk a UAF if tcs_tx_done()
++			 * completes after the timeout.
+ 			 */
+-			WARN_ON(1);
+-			ret = -ETIMEDOUT;
+-			goto exit;
++			return -ETIMEDOUT;
+ 		}
+ 	}
+ 
+-exit:
+ 	kfree(ptr);
+ 
+ 	return ret;
+diff -ruN a/drivers/soc/qcom/rpmh-internal.h b/drivers/soc/qcom/rpmh-internal.h
+--- a/drivers/soc/qcom/rpmh-internal.h	2026-12-28 20:56:08.521807207 +0800
++++ b/drivers/soc/qcom/rpmh-internal.h	2026-12-28 20:56:08.561804577 +0800
+@@ -130,6 +130,7 @@
+ 	void __iomem *base;
+ 	void __iomem *tcs_base;
+ 	int id;
++	int irq;
+ 	int num_tcs;
+ 	struct notifier_block rsc_pm;
+ 	struct notifier_block genpd_nb;
+@@ -149,6 +150,7 @@
+ 			     const struct tcs_request *msg);
+ void rpmh_rsc_invalidate(struct rsc_drv *drv);
+ void rpmh_rsc_write_next_wakeup(struct rsc_drv *drv);
++void rpmh_rsc_debug(struct rsc_drv *drv);
+ 
+ void rpmh_tx_done(const struct tcs_request *msg);
+ int rpmh_flush(struct rpmh_ctrlr *ctrlr);
+diff -ruN a/drivers/soc/qcom/rpmh-rsc.c b/drivers/soc/qcom/rpmh-rsc.c
+--- a/drivers/soc/qcom/rpmh-rsc.c	2026-12-28 20:56:08.525684864 +0800
++++ b/drivers/soc/qcom/rpmh-rsc.c	2026-12-28 20:56:38.052990771 +0800
+@@ -25,6 +25,7 @@
+ #include <linux/pm_domain.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/slab.h>
++#include <linux/smp.h>
+ #include <linux/spinlock.h>
+ #include <linux/wait.h>
+ 
+@@ -634,6 +635,60 @@
+ 	return find_free_tcs(tcs);
+ }
+ 
++void rpmh_rsc_debug(struct rsc_drv *drv)
++{
++	bool pending = false, active = false, masked = false;
++	int p_ret, a_ret, m_ret;
++	u32 irq_en, irq_stat, solver;
++	int m, j;
++
++	irq_en = readl_relaxed(drv->tcs_base + drv->regs[RSC_DRV_IRQ_ENABLE]);
++	irq_stat = readl_relaxed(drv->tcs_base + drv->regs[RSC_DRV_IRQ_STATUS]);
++	solver = readl_relaxed(drv->base + drv->regs[DRV_SOLVER_CONFIG]);
++
++	p_ret = irq_get_irqchip_state(drv->irq, IRQCHIP_STATE_PENDING, &pending);
++	a_ret = irq_get_irqchip_state(drv->irq, IRQCHIP_STATE_ACTIVE, &active);
++	m_ret = irq_get_irqchip_state(drv->irq, IRQCHIP_STATE_MASKED, &masked);
++
++	pr_err("%s: RPMH timeout dump: ver=%u.%u cpu=%d irqs_off=%d irq=%d (pend=%d/%d act=%d/%d mask=%d/%d) irq_en=%#x irq_stat=%#x solver=%#x tcs_in_use=%*pb\n",
++	       drv->name, drv->ver.major, drv->ver.minor,
++	       raw_smp_processor_id(), irqs_disabled(), drv->irq,
++	       pending, p_ret, active, a_ret, masked, m_ret,
++	       irq_en, irq_stat, solver,
++	       drv->num_tcs, drv->tcs_in_use);
++
++	for (m = 0; m < drv->num_tcs; m++) {
++		unsigned long en;
++		u32 ctrl, stat, wfc;
++
++		ctrl = read_tcs_reg(drv, drv->regs[RSC_DRV_CONTROL], m);
++		stat = read_tcs_reg(drv, drv->regs[RSC_DRV_STATUS], m);
++		en = read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], m);
++		wfc = read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_WAIT_FOR_CMPL], m);
++
++		if (!test_bit(m, drv->tcs_in_use) && !en &&
++		    !(ctrl & (TCS_AMC_MODE_ENABLE | TCS_AMC_MODE_TRIGGER)) &&
++		    (stat & BIT(0)))
++			continue;
++
++		pr_err("%s:  TCS[%d]: in_use=%d ctrl=%#x status=%#x cmd_en=%#lx wait_cmpl=%#x\n",
++		       drv->name, m, test_bit(m, drv->tcs_in_use),
++		       ctrl, stat, en, wfc);
++
++		for_each_set_bit(j, &en, MAX_CMDS_PER_TCS) {
++			u32 addr = read_tcs_cmd(drv, drv->regs[RSC_DRV_CMD_ADDR], m, j);
++			u32 data = read_tcs_cmd(drv, drv->regs[RSC_DRV_CMD_DATA], m, j);
++			u32 msgid = read_tcs_cmd(drv, drv->regs[RSC_DRV_CMD_MSGID], m, j);
++			u32 cstat = read_tcs_cmd(drv, drv->regs[RSC_DRV_CMD_STATUS], m, j);
++
++			pr_err("%s:   cmd[%d]: addr=%#x data=%#x msgid=%#x status=%#x (issued=%d compl=%d)\n",
++			       drv->name, j, addr, data, msgid, cstat,
++			       !!(cstat & CMD_STATUS_ISSUED),
++			       !!(cstat & CMD_STATUS_COMPL));
++		}
++	}
++}
++
+ /**
+  * rpmh_rsc_send_data() - Write / trigger active-only message.
+  * @drv: The controller.
+@@ -1115,6 +1170,7 @@
+ 	irq = platform_get_irq(pdev, drv->id);
+ 	if (irq < 0)
+ 		return irq;
++	drv->irq = irq;
+ 
+ 	ret = devm_request_irq(&pdev->dev, irq, tcs_tx_done,
+ 			       IRQF_TRIGGER_HIGH | IRQF_NO_SUSPEND,

@@ -1621,6 +1621,7 @@
 /* X710 downstream uses PCIe0 and GPIO94/96 for the QCA6490 WLAN endpoint. */
 &pcie0 {
 	wake-gpios = <&tlmm 96 GPIO_ACTIVE_HIGH>;
+	perst-gpios = <&tlmm 94 GPIO_ACTIVE_LOW>;
 	pinctrl-0 = <&pcie0_default_state>;
 	pinctrl-names = "default";
 	aspm-no-l0s;
@@ -1674,8 +1675,6 @@
 };
 
 &pcie0_port0 {
-	perst-gpios = <&tlmm 94 GPIO_ACTIVE_LOW>;
-
 	wifi@0 {
 		compatible = "pci17cb,1103";
 		reg = <0x10000 0x0 0x0 0x0 0x0>;
