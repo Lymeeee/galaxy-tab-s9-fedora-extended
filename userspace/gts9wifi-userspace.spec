@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.22
+Version:        0.18.23
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -456,6 +456,12 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Mon Dec 28 2026 Lymeeee <mr_xunyu@163.com> - 0.18.23-1
+- galaxy-tab-extension/fingerprintOverlay: tighten FOD dim-veil entry/exit
+  timing to match ana38407's single-frame DD=0 SDR handoff (wait 1 painted
+  frame on entry, react early to el721's last-release timestamp, and drop the
+  veil after 1 TE frame instead of 16 ms settle + 35 ms slow fade).
+
 * Mon Dec 28 2026 Lymeeee <mr_xunyu@163.com> - 0.18.22-1
 - galaxy-tab-extension/fingerprintOverlay: pass through pointer/touch events
   outside the FOD target without cancelling verification when GNOME Settings

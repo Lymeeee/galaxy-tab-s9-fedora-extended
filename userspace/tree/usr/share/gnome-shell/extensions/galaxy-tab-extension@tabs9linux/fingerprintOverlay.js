@@ -21,6 +21,7 @@ import * as Config from 'resource:///org/gnome/shell/misc/config.js';
 const RUN_DIR = '/run/gts9wifi-fingerprint';
 const ACTIVE_LEASE = `${RUN_DIR}/active`;
 const LIGHT_REQUEST = `${RUN_DIR}/light`;
+const LIGHT_RELEASE = `${RUN_DIR}/last-release`;
 const BUS_NAME = 'io.github.lymeeee.Gts9wifiFingerprintUI';
 const OBJECT_PATH = '/io/github/lymeeee/Gts9wifiFingerprintUI';
 const INTERFACE = BUS_NAME;
@@ -47,9 +48,10 @@ const DIM_ALPHA_MAX = 0.92;
 const DIM_ALPHA_HDR = 0;
 const TICK_IDLE_MS = 50;
 const TICK_ACTIVE_MS = 16;
+const HBM_EXIT_POLL_MS = 4;
 const HBM_EXIT_MAX_WAIT_MS = 120;
-const HBM_EXIT_SETTLE_MS = 16;
-const HBM_EXIT_FADE_MS = 35;
+const HBM_EXIT_SETTLE_120HZ_MS = 9;
+const HBM_EXIT_SETTLE_60HZ_MS = 17;
 // GNOME 50 removed the X11-only input-region chrome option; non-reactive
 // actors stay input-transparent without it.
 function topChromeOptions(trackFullscreen) {
@@ -130,6 +132,13 @@ function parseLightRequest(contents, now) {
         now - token < 1_000_000 ? token : 0;
 }
 
+function parseLightRelease(contents, now) {
+    const match = /^release ([0-9]+)\n?$/.exec(contents ?? '');
+    const ts = match ? Number(match[1]) : 0;
+    return Number.isSafeInteger(ts) && ts > 0 && ts <= now &&
+        now - ts < 1_000_000 ? ts : 0;
+}
+
 function parseFodRect(contents) {
     const values = (contents ?? '').split(/\s+/).filter(field => field !== '');
     if (values.length !== 4)
@@ -200,6 +209,7 @@ export class FingerprintOverlay {
         this._dimActive = false;
         this._dimOutTimerId = 0;
         this._dimFadeGen = 0;
+        this._exitingRelease = 0;
         this._dismissed = false;
         this._lightToken = 0;
         this._presentedToken = 0;
@@ -309,6 +319,7 @@ export class FingerprintOverlay {
         this._cancelUiReady();
         this._dimLayer?.remove_all_transitions();
         this._dimActive = false;
+        this._exitingRelease = 0;
         this._uiReady = false;
         this._cancelPending = false;
         this._clearSwallow();
@@ -465,6 +476,8 @@ export class FingerprintOverlay {
             this._dismissed = false;
             if (this._active)
                 this._finishHide();
+            else
+                this._exitingRelease = 0;
             return;
         }
 
@@ -472,6 +485,23 @@ export class FingerprintOverlay {
         this._active = true;
         if (this._dismissed)
             return;
+        const releaseTs = parseLightRelease(readText(LIGHT_RELEASE), now);
+        if (releaseTs > 0) {
+            if (this._exitingRelease !== releaseTs) {
+                this._exitingRelease = releaseTs;
+                this._pressed = false;
+                this._uiReady = false;
+                this._cancelUiReady();
+                this._cancelPresentation();
+                this._syncAperture();
+                if (this._icon)
+                    this._icon.visible = false;
+                this._area?.queue_repaint();
+                this._hideWhenHbmClears(releaseTs);
+            }
+            return;
+        }
+        this._exitingRelease = 0;
         if (!wasActive || !this._container.visible)
             this._show(now);
         else
@@ -499,6 +529,7 @@ export class FingerprintOverlay {
     _show(now) {
         this._cancelDimOut();
         this._cancelUiReady();
+        this._exitingRelease = 0;
         this._cancelPending = false;
         this._clearSwallow();
         this._hdrActive = readInt(`${BACKLIGHT_DIR}/hbm_nits`, 0) > 0;
@@ -533,7 +564,11 @@ export class FingerprintOverlay {
         this._presentedToken = 0;
         this._area?.queue_repaint();
         this._pulse(false);
-        this._hideWhenHbmClears();
+        const releaseTs = this._exitingRelease ||
+            parseLightRelease(readText(LIGHT_RELEASE), GLib.get_monotonic_time());
+        if (!this._exitingRelease)
+            this._hideWhenHbmClears(releaseTs);
+        this._exitingRelease = 0;
     }
 
     _clearSwallow() {
@@ -617,19 +652,18 @@ export class FingerprintOverlay {
         this._uiReadyPaints = 0;
     }
 
-    // Wait for two painted frames so the SDR dim veil is scanned out before
-    // el721 receives the UI lease and switches the OLED DDIC into HBM.
+    // Wait for one painted frame so the SDR dim veil is committed to KMS
+    // before el721 receives the UI lease (D-Bus + poll + TE latch already
+    // gives >1 frame of scanout lead, avoiding a white flash without adding an
+    // extra dark frame on entry).
     _scheduleUiReady(_now) {
         this._cancelUiReady();
         this._uiReadyPaints = 0;
         this._uiReadyPaintId = global.stage.connect('after-paint', () => {
             this._uiReadyPaints++;
-            if (this._uiReadyPaints < 2) {
-                this._area?.queue_repaint();
-                return;
-            }
             this._cancelUiReady();
-            if (!this._active || this._dismissed || !this._container?.visible)
+            if (!this._active || this._dismissed || this._exitingRelease ||
+                !this._container?.visible)
                 return;
             this._uiReady = true;
             this._pulse(true);
@@ -651,58 +685,66 @@ export class FingerprintOverlay {
         if (this._dimLayer)
             this._dimLayer.opacity = 0;
         this._dimActive = false;
-        if (!this._active || this._dismissed)
+        if (!this._active || this._dismissed || this._exitingRelease)
             this._container?.hide();
     }
 
-    _fadeOutDim() {
+    _exitSettleMs() {
+        const fps = readInt(`${BACKLIGHT_DIR}/vrr_fps`, 120);
+        return fps <= 60 ? HBM_EXIT_SETTLE_60HZ_MS : HBM_EXIT_SETTLE_120HZ_MS;
+    }
+
+    // ana38407 exits FOD HBM with DCS 0x53 0x20 (DD=0, instant single-frame
+    // handoff back to SDR) rather than a multi-frame dimming ramp.  Wait only
+    // the remaining fraction of one TE frame after el721's last-release
+    // timestamp, then drop the veil immediately so the screen neither flashes
+    // white nor lingers dark.
+    _clearDimAfterSettle(releaseTs = 0) {
         this._cancelDimOut();
         if (!this._dimLayer || !this._dimActive || this._dimLayer.opacity === 0) {
             this._hideDimNow();
             return;
         }
+        const now = GLib.get_monotonic_time();
+        const ts = releaseTs || parseLightRelease(readText(LIGHT_RELEASE), now);
+        const settleMs = this._exitSettleMs();
+        let delayMs = settleMs;
+        if (ts > 0) {
+            const elapsedMs = (now - ts) / 1000;
+            delayMs = Math.max(0, Math.ceil(settleMs - elapsedMs));
+        }
+        if (delayMs === 0) {
+            this._hideDimNow();
+            return;
+        }
         const gen = this._dimFadeGen;
-        // Wait for the DDIC to latch DCS 0x53 0x28 + 0x51 (~2 TE frames), then
-        // fade the veil out in step with the panel's hardware dimming ramp so
-        // the desktop never flashes at 900 nit HBM.
         this._dimOutTimerId = GLib.timeout_add(
-            GLib.PRIORITY_DEFAULT, HBM_EXIT_SETTLE_MS, () => {
+            GLib.PRIORITY_DEFAULT, delayMs, () => {
                 this._dimOutTimerId = 0;
-                if (gen !== this._dimFadeGen || !this._dimLayer)
+                if (gen !== this._dimFadeGen)
                     return GLib.SOURCE_REMOVE;
-                this._dimLayer.ease({
-                    opacity: 0,
-                    duration: HBM_EXIT_FADE_MS,
-                    mode: Clutter.AnimationMode.EASE_OUT_QUAD,
-                    onComplete: () => {
-                        if (gen !== this._dimFadeGen)
-                            return;
-                        this._dimActive = false;
-                        if (!this._active || this._dismissed)
-                            this._container?.hide();
-                    },
-                });
+                this._hideDimNow();
                 return GLib.SOURCE_REMOVE;
             });
     }
 
-    _hideWhenHbmClears() {
+    _hideWhenHbmClears(releaseTs = 0) {
         if (!this._dimLayer || !this._dimActive) {
             this._hideDimNow();
             return;
         }
         if (readInt(`${BACKLIGHT_DIR}/fod_mode`, 0) === 0) {
-            this._fadeOutDim();
+            this._clearDimAfterSettle(releaseTs);
             return;
         }
         this._cancelDimOut();
         const startedAt = GLib.get_monotonic_time();
-        this._dimOutTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 8, () => {
+        this._dimOutTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, HBM_EXIT_POLL_MS, () => {
             const waitedMs = (GLib.get_monotonic_time() - startedAt) / 1000;
             if (readInt(`${BACKLIGHT_DIR}/fod_mode`, 0) === 0 ||
                 waitedMs >= HBM_EXIT_MAX_WAIT_MS) {
                 this._dimOutTimerId = 0;
-                this._fadeOutDim();
+                this._clearDimAfterSettle(releaseTs);
                 return GLib.SOURCE_REMOVE;
             }
             return GLib.SOURCE_CONTINUE;
