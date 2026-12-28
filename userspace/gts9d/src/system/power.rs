@@ -63,7 +63,7 @@ fn params_for(p: PowerProfile) -> ProfileParams {
             uclamp_max: 1024,
             uclamp_min_rt: 0,
             gpu_max: 401_000_000,
-            gpu_poll_ms: 9,
+            gpu_poll_ms: 50,
             wifi_powersave: true,
             cpuidle_teo: true,
         },
@@ -74,7 +74,7 @@ fn params_for(p: PowerProfile) -> ProfileParams {
             uclamp_max: 1024,
             uclamp_min_rt: 128,
             gpu_max: 719_000_000,
-            gpu_poll_ms: 10,
+            gpu_poll_ms: 50,
             wifi_powersave: false,
             cpuidle_teo: false,
         },
@@ -164,6 +164,7 @@ pub fn apply_profile(root: &SysRoot, profile: PowerProfile) -> io::Result<()> {
             }
             let base = format!("/sys/class/devfreq/{}", entry.file_name().to_string_lossy());
             let _ = root.write_line(&format!("{base}/governor"), "simple_ondemand");
+            let _ = root.write_line(&format!("{base}/timer"), "deferrable");
             let _ = root.write_line(&format!("{base}/max_freq"), &params.gpu_max.to_string());
             let _ = root.write_line(&format!("{base}/min_freq"), "220000000");
             let _ = root.write_line(

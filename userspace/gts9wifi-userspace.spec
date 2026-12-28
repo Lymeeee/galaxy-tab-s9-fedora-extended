@@ -468,8 +468,10 @@ fi
   and disabling boost when chassis temperature rises while staying zero-wakeup
   when dark and cool.
 - gts9d/power & systemd slices: lower Performance uclamp_min_rt_default from
-  1024 to 128, add session.slice CPUWeight=200 and background.slice CPUWeight=50,
-  and sync tuned.conf profile summaries.
+  1024 to 128, switch GPU devfreq fallback timer to deferrable @ 50 ms (paired
+  with kernel retire-driven GPU devfreq scaling), add session.slice
+  CPUWeight=200 and background.slice CPUWeight=50, and sync tuned.conf
+  profile summaries.
 - udev: add 90-gts9wifi-ufs-tuning.rules to enable UFS WriteBooster (wb_on=1)
   on 1d84000.ufshc and set internal UFS LUNs to mq-deadline with 256 KiB
   read-ahead.

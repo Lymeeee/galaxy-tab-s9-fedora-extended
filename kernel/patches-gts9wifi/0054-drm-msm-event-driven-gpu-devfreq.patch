@@ -1,0 +1,192 @@
+From: Lymeeee <mr_xunyu@163.com>
+Subject: [PATCH] drm/msm: make GPU devfreq event-driven on submit retirement
+
+Mainline msm_gpu_devfreq relies on a DEVFREQ_TIMER_DELAYED polling timer
+plus a 1 ms idle clamp and an unconditional 2x boost whenever idle_time
+exceeds polling_ms.  With a 9-10 ms polling_interval for 120 Hz
+responsiveness, this caused >100 Hz non-deferrable CPU wakeups and tens
+of thousands of 220 <-> 401 MHz GMU transitions (dropping to min_freq
+between consecutive 60/120 Hz frames and 2x-boosting on every cursor
+blink or 30 fps frame).
+
+Switch GPU devfreq to true event-driven scaling:
+- Trigger update_devfreq() from retire_submits() once >= 16 ms (~2 frames
+  at 120 Hz) have elapsed since the last sample, giving 1-2 frame ramp
+  responsiveness during active rendering with zero timer wakeups.
+- Switch the fallback devfreq timer to DEVFREQ_TIMER_DEFERRABLE (50 ms) so
+  polling never wakes idle CPUs.
+- Extend idle_work delay from 1 ms to 20 ms so 60/120 Hz animations keep
+  their active frequency across inter-frame gaps without GMU ping-pong.
+- Replace the blind 2x wake boost in msm_devfreq_active() with a clean
+  sampling-window reset (and drop stale idle_freq after 250 ms idle);
+  heavy first frames remain protected by dma_fence deadline boosts in
+  msm_fence.c (held for a fixed 40 ms independent of polling_ms).
+---
+diff --git a/drivers/gpu/drm/msm/msm_gpu.c b/drivers/gpu/drm/msm/msm_gpu.c
+index 8319119..fbfc702 100644
+--- a/drivers/gpu/drm/msm/msm_gpu.c
++++ b/drivers/gpu/drm/msm/msm_gpu.c
+@@ -740,6 +740,7 @@ static void retire_submit(struct msm_gpu *gpu, struct msm_ringbuffer *ring,
+ 
+ static void retire_submits(struct msm_gpu *gpu)
+ {
++	bool retired = false;
+ 	int i;
+ 
+ 	/* Retire the commits starting with highest priority */
+@@ -762,6 +763,7 @@ static void retire_submits(struct msm_gpu *gpu)
+ 			 */
+ 			if (submit && dma_fence_is_signaled(submit->hw_fence)) {
+ 				retire_submit(gpu, ring, submit);
++				retired = true;
+ 			} else {
+ 				break;
+ 			}
+@@ -769,6 +771,9 @@ static void retire_submits(struct msm_gpu *gpu)
+ 	}
+ 
+ 	wake_up_all(&gpu->retire_event);
++
++	if (retired)
++		msm_devfreq_retire(gpu);
+ }
+ 
+ static void retire_worker(struct kthread_work *work)
+diff --git a/drivers/gpu/drm/msm/msm_gpu.h b/drivers/gpu/drm/msm/msm_gpu.h
+index bc5b31e..c7d79bd 100644
+--- a/drivers/gpu/drm/msm/msm_gpu.h
++++ b/drivers/gpu/drm/msm/msm_gpu.h
+@@ -734,6 +734,7 @@ void msm_devfreq_resume(struct msm_gpu *gpu);
+ void msm_devfreq_suspend(struct msm_gpu *gpu);
+ void msm_devfreq_boost(struct msm_gpu *gpu, unsigned factor);
+ void msm_devfreq_active(struct msm_gpu *gpu);
++void msm_devfreq_retire(struct msm_gpu *gpu);
+ void msm_devfreq_idle(struct msm_gpu *gpu);
+ 
+ int msm_gpu_hw_init(struct msm_gpu *gpu);
+diff --git a/drivers/gpu/drm/msm/msm_gpu_devfreq.c b/drivers/gpu/drm/msm/msm_gpu_devfreq.c
+index f3c664b..259f891 100644
+--- a/drivers/gpu/drm/msm/msm_gpu_devfreq.c
++++ b/drivers/gpu/drm/msm/msm_gpu_devfreq.c
+@@ -119,8 +119,24 @@ static int msm_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
+ 	return 0;
+ }
+ 
++/*
++ * Event-driven devfreq tuning:
++ * - Evaluate utilization on submit retirement once at least ~2 frames (120 Hz)
++ *   have elapsed, instead of relying on a high-frequency delayed polling timer.
++ * - Hold active frequency across normal 60/120 Hz inter-frame idle gaps (20 ms)
++ *   so the GMU does not ping-pong to min_freq on every single frame.
++ * - Drop stale idle_freq after 250 ms of inactivity and reset the utilization
++ *   window on idle->active so light wakes (cursor blink, clock tick) stay at
++ *   min_freq while real animations scale proportionally within 1-2 frames
++ *   (with dma_fence deadline boosts covering heavy first frames).
++ */
++#define MSM_DEVFREQ_RETIRE_WINDOW_US	16000
++#define MSM_DEVFREQ_IDLE_DELAY_MS	20
++#define MSM_DEVFREQ_STALE_IDLE_MS	250
++#define MSM_DEVFREQ_BOOST_DURATION_MS	40
++
+ static struct devfreq_dev_profile msm_devfreq_profile = {
+-	.timer = DEVFREQ_TIMER_DELAYED,
++	.timer = DEVFREQ_TIMER_DEFERRABLE,
+ 	.polling_ms = 50,
+ 	.target = msm_devfreq_target,
+ 	.get_dev_status = msm_devfreq_get_dev_status,
+@@ -287,7 +303,7 @@ void msm_devfreq_boost(struct msm_gpu *gpu, unsigned factor)
+ 	dev_pm_qos_update_request(&df->boost_freq, freq);
+ 
+ 	msm_hrtimer_queue_work(&df->boost_work,
+-			       ms_to_ktime(msm_devfreq_profile.polling_ms),
++			       ms_to_ktime(MSM_DEVFREQ_BOOST_DURATION_MS),
+ 			       HRTIMER_MODE_REL);
+ }
+ 
+@@ -317,6 +333,15 @@ void msm_devfreq_active(struct msm_gpu *gpu)
+ 
+ 	df->idle_freq = 0;
+ 
++	/*
++	 * If the GPU was idle for a long period (> 250 ms), discard any stale
++	 * pre-idle frequency so light wakes (cursor blink, status updates) do
++	 * not jump back to high clocks; heavy frames are still covered by
++	 * dma_fence deadline boosts and 16 ms retire-driven evaluation.
++	 */
++	if (idle_time >= MSM_DEVFREQ_STALE_IDLE_MS)
++		target_freq = 0;
++
+ 	/*
+ 	 * We could have become active again before the idle work had a
+ 	 * chance to run, in which case the df->idle_freq would have
+@@ -325,16 +350,54 @@ void msm_devfreq_active(struct msm_gpu *gpu)
+ 	if (target_freq)
+ 		msm_devfreq_target(&gpu->pdev->dev, &target_freq, 0);
+ 
+-	mutex_unlock(&df->devfreq->lock);
+-
+ 	/*
+-	 * If we've been idle for a significant fraction of a polling
+-	 * interval, then we won't meet the threshold of busyness for
+-	 * the governor to ramp up the freq.. so give some boost
++	 * After a real idle gap, reset the sampling baseline so the first
++	 * active retire window reflects true utilization instead of being
++	 * diluted by prior idle time.
+ 	 */
+-	if (idle_time > msm_devfreq_profile.polling_ms) {
+-		msm_devfreq_boost(gpu, 2);
++	if (idle_time >= MSM_DEVFREQ_IDLE_DELAY_MS) {
++		mutex_lock(&df->lock);
++		if (!df->suspended) {
++			unsigned long sample_rate;
++
++			df->busy_cycles = gpu->funcs->gpu_busy(gpu, &sample_rate);
++			df->time = ktime_get();
++		}
++		mutex_unlock(&df->lock);
++	}
++
++	mutex_unlock(&df->devfreq->lock);
++}
++
++void msm_devfreq_retire(struct msm_gpu *gpu)
++{
++	struct msm_gpu_devfreq *df = &gpu->devfreq;
++	bool should_update = false;
++
++	if (!has_devfreq(gpu))
++		return;
++
++	mutex_lock(&df->lock);
++	if (!df->suspended &&
++	    ktime_us_delta(ktime_get(), df->time) >= MSM_DEVFREQ_RETIRE_WINDOW_US)
++		should_update = true;
++	mutex_unlock(&df->lock);
++
++	if (!should_update)
++		return;
++
++	mutex_lock(&df->devfreq->lock);
++	if (!df->idle_freq) {
++		mutex_lock(&df->lock);
++		should_update = !df->suspended &&
++			ktime_us_delta(ktime_get(), df->time) >=
++				MSM_DEVFREQ_RETIRE_WINDOW_US;
++		mutex_unlock(&df->lock);
++
++		if (should_update)
++			update_devfreq(df->devfreq);
+ 	}
++	mutex_unlock(&df->devfreq->lock);
+ }
+ 
+ 
+@@ -371,6 +434,7 @@ void msm_devfreq_idle(struct msm_gpu *gpu)
+ 
+ 	df->idle_time = ktime_get();
+ 
+-	msm_hrtimer_queue_work(&df->idle_work, ms_to_ktime(1),
++	msm_hrtimer_queue_work(&df->idle_work,
++			       ms_to_ktime(MSM_DEVFREQ_IDLE_DELAY_MS),
+ 			       HRTIMER_MODE_REL);
+ }
