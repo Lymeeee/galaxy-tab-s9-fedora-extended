@@ -89,6 +89,7 @@ struct fts1ba90a {
 	struct mutex mode_lock;
 	bool charger_mode;
 	bool suspended;
+	bool powered;
 	bool fod_enabled;
 	bool fod_rect_valid;
 	u16 fod_rect[4];	/* x1 y1 x2 y2 */
@@ -248,6 +249,9 @@ static int fts1ba90a_power_on(struct fts1ba90a *ts)
 {
 	int ret;
 
+	if (ts->powered)
+		return 0;
+
 	ret = regulator_enable(ts->vddio);
 	if (ret)
 		return ret;
@@ -261,6 +265,7 @@ static int fts1ba90a_power_on(struct fts1ba90a *ts)
 		return ret;
 	}
 
+	ts->powered = true;
 	usleep_range(10000, 11000);
 
 	return 0;
@@ -270,6 +275,10 @@ static void fts1ba90a_power_off(void *data)
 {
 	struct fts1ba90a *ts = data;
 
+	if (!ts->powered)
+		return;
+
+	ts->powered = false;
 	regulator_disable(ts->avdd);
 	usleep_range(4000, 5000);
 	regulator_disable(ts->vddio);
@@ -419,17 +428,20 @@ static void fts1ba90a_read_events(struct fts1ba90a *ts)
 			count = 1;
 	}
 
+	bool suppressed = false;
+
 	for (i = 0; i < count; i++) {
 		const u8 *ev = ts->events + i * FTS_EVENT_SIZE;
 
 		if (wacom_wez01_should_suppress_touch()) {
 			fts1ba90a_suppress_touch(ts);
+			suppressed = true;
 			break;
 		}
 		fts1ba90a_report_touch(ts, ev);
 	}
 
-	if (!wacom_wez01_should_suppress_touch()) {
+	if (!suppressed) {
 		input_mt_sync_frame(ts->input);
 		input_sync(ts->input);
 	}
@@ -509,7 +521,7 @@ static ssize_t fod_enable_show(struct device *dev,
 {
 	struct fts1ba90a *ts = dev_get_drvdata(dev);
 
-	return sysfs_emit(buf, "%d\n", ts->fod_enabled);
+	return sysfs_emit(buf, "%d\n", READ_ONCE(ts->fod_enabled));
 }
 
 static ssize_t fod_enable_store(struct device *dev,
@@ -588,8 +600,12 @@ static ssize_t charger_mode_store(struct device *dev,
 
 	mutex_lock(&ts->mode_lock);
 	if (ts->charger_mode != enabled) {
+		bool prev = ts->charger_mode;
+
 		ts->charger_mode = enabled;
 		ret = fts1ba90a_apply_charger_mode_locked(ts);
+		if (ret)
+			ts->charger_mode = prev;
 	}
 	mutex_unlock(&ts->mode_lock);
 
@@ -681,15 +697,15 @@ static int fts1ba90a_probe(struct i2c_client *client)
 
 	fts1ba90a_report_version(ts);
 
+	ret = input_register_device(input);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to register input\n");
+
 	ret = devm_request_threaded_irq(dev, client->irq, NULL,
 					fts1ba90a_irq_handler, IRQF_ONESHOT,
 					client->name, ts);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to request irq\n");
-
-	ret = input_register_device(input);
-	if (ret)
-		return dev_err_probe(dev, ret, "failed to register input\n");
 
 	ret = devm_device_add_group(dev, &fts1ba90a_attr_group);
 	if (ret)
@@ -701,6 +717,9 @@ static int fts1ba90a_probe(struct i2c_client *client)
 static int fts1ba90a_suspend(struct device *dev)
 {
 	struct fts1ba90a *ts = dev_get_drvdata(dev);
+	bool fod_changed = false;
+
+	disable_irq(ts->client->irq);
 
 	mutex_lock(&ts->mode_lock);
 	ts->suspended = true;
@@ -716,10 +735,14 @@ static int fts1ba90a_suspend(struct device *dev)
 		ts->fod_slot = -1;
 		ts->fod_state = FTS_FOD_RELEASED;
 		ts->fod_seq++;
+		fod_changed = true;
 	}
 	mutex_unlock(&ts->fod_lock);
 
-	disable_irq(ts->client->irq);
+	if (fod_changed)
+		sysfs_notify(&dev->kobj, NULL, "fod_state");
+
+	fts1ba90a_suppress_touch(ts);
 	fts1ba90a_power_off(ts);
 
 	return 0;
@@ -739,8 +762,13 @@ static int fts1ba90a_resume(struct device *dev)
 	mutex_unlock(&ts->mode_lock);
 
 	ret = fts1ba90a_start(ts);
-	if (ret)
+	if (ret) {
+		mutex_lock(&ts->mode_lock);
+		ts->suspended = true;
+		mutex_unlock(&ts->mode_lock);
+		fts1ba90a_power_off(ts);
 		return ret;
+	}
 
 	enable_irq(ts->client->irq);
 

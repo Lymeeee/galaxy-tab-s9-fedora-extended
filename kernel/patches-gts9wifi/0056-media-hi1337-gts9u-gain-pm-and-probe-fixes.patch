@@ -1,0 +1,116 @@
+Subject: [PATCH] media: hi1337-gts9u: fix analogue gain register, PM ops, and probe cleanup
+
+Fix HI1337_REG_ANALOGUE_GAIN from 0x0213 to 0x0212 (16-bit BE register
+on SK Hynix HI1337; writing 0x0213 pinned the LSB to 0 and clobbered
+digital_gain_gr at 0x0214).
+Power down immediately after hi1337_identify(), free ctrl_handler on
+hi1337_init_controls() failure, and add system suspend/resume PM ops.
+
+diff --git a/drivers/media/i2c/hi1337_gts9u.c b/drivers/media/i2c/hi1337_gts9u.c
+index 11d6632..9f5c59f 100644
+--- a/drivers/media/i2c/hi1337_gts9u.c
++++ b/drivers/media/i2c/hi1337_gts9u.c
+@@ -7,6 +7,7 @@
+ #include <linux/gpio/consumer.h>
+ #include <linux/i2c.h>
+ #include <linux/module.h>
++#include <linux/pm.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/unaligned.h>
+ 
+@@ -38,7 +39,7 @@ static const s64 hi1337_link_freq_menu[] = {
+ #define HI1337_MODE_STREAMING          0x0100
+ #define HI1337_REG_FRAME_LENGTH        0x020e
+ #define HI1337_REG_EXPOSURE            0x020a
+-#define HI1337_REG_ANALOGUE_GAIN       0x0213
++#define HI1337_REG_ANALOGUE_GAIN       0x0212
+ #define HI1337_FRAME_LENGTH_MAX        0x7fff
+ #define HI1337_EXPOSURE_MIN            4
+ #define HI1337_EXPOSURE_MARGIN         4
+@@ -845,13 +846,14 @@ static int hi1337_probe(struct i2c_client *client)
+ 		return dev_err_probe(sensor->dev, ret,
+ 				     "failed to power module\n");
+ 	ret = hi1337_identify(sensor);
++	hi1337_power_off(sensor);
+ 	if (ret)
+-		goto power_off;
++		return ret;
+ 
+ 	mutex_init(&sensor->mutex);
+ 	ret = hi1337_init_controls(sensor);
+ 	if (ret)
+-		goto destroy_mutex;
++		goto free_controls;
+ 
+ 	sensor->sd.internal_ops = &hi1337_internal_ops;
+ 	sensor->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
+@@ -883,7 +885,6 @@ static int hi1337_probe(struct i2c_client *client)
+ 	if (ret)
+ 		goto unregister_subdev;
+ 
+-	hi1337_power_off(sensor);
+ 	return 0;
+ 
+ unregister_subdev:
+@@ -894,10 +895,7 @@ cleanup_entity:
+ 	media_entity_cleanup(&sensor->sd.entity);
+ free_controls:
+ 	v4l2_ctrl_handler_free(&sensor->ctrl_handler);
+-destroy_mutex:
+ 	mutex_destroy(&sensor->mutex);
+-power_off:
+-	hi1337_power_off(sensor);
+ 	return ret;
+ }
+ 
+@@ -924,10 +922,50 @@ static const struct of_device_id hi1337_of_match[] = {
+ };
+ MODULE_DEVICE_TABLE(of, hi1337_of_match);
+ 
++static int hi1337_suspend(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct hi1337 *sensor = to_hi1337(sd);
++
++	mutex_lock(&sensor->mutex);
++	if (sensor->streaming) {
++		hi1337_write_reg(sensor, HI1337_REG_MODE_SELECT,
++				 HI1337_MODE_STANDBY);
++		hi1337_power_off(sensor);
++	}
++	mutex_unlock(&sensor->mutex);
++	return 0;
++}
++
++static int hi1337_resume(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct hi1337 *sensor = to_hi1337(sd);
++	int ret = 0;
++
++	mutex_lock(&sensor->mutex);
++	if (sensor->streaming) {
++		ret = hi1337_power_on(sensor);
++		if (!ret) {
++			ret = hi1337_start_streaming(sensor);
++			if (ret)
++				hi1337_power_off(sensor);
++		}
++		if (ret)
++			sensor->streaming = false;
++	}
++	mutex_unlock(&sensor->mutex);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(hi1337_pm_ops,
++				hi1337_suspend, hi1337_resume);
++
+ static struct i2c_driver hi1337_i2c_driver = {
+ 	.driver = {
+ 		.name = "hi1337-gts9u",
+ 		.of_match_table = hi1337_of_match,
++		.pm = pm_sleep_ptr(&hi1337_pm_ops),
+ 	},
+ 	.probe = hi1337_probe,
+ 	.remove = hi1337_remove,

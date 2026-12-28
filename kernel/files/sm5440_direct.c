@@ -206,6 +206,7 @@ struct sm5440_direct {
 	struct i2c_client *client;
 	struct power_supply *tcpm;
 	struct power_supply *battery;
+	struct mutex lock;
 	struct delayed_work work;
 	struct work_struct psy_event_work;
 	int target_mv;
@@ -820,9 +821,12 @@ static int sm5440_renegotiate_pps(struct sm5440_direct *sm, int desired_mv,
 						   SM5440_REG_CNTL5);
 		status3 = i2c_smbus_read_byte_data(sm->client,
 						   SM5440_REG_STATUS3);
-		if (op_mode >= 0 && status3 >= 0 &&
-		    (!(op_mode & SM5440_CNTL5_CHG_ON) ||
-		     !(status3 & SM5440_STATUS3_VBUSPOK))) {
+		if (op_mode < 0)
+			return op_mode;
+		if (status3 < 0)
+			return status3;
+		if (!(op_mode & SM5440_CNTL5_CHG_ON) ||
+		    !(status3 & SM5440_STATUS3_VBUSPOK)) {
 			int int3 = sm5440_log_faults(sm);
 
 			if (int3 > 0 && (int3 & SM5440_INT3_REVBLK)) {
@@ -901,9 +905,11 @@ static void sm5440_restore_switching(struct sm5440_direct *sm)
 	 * retrying costs nothing and it is the only way out from here.
 	 */
 	WRITE_ONCE(sm->negotiating, true);
-	sm5440_psy_retry(sm, POWER_SUPPLY_PROP_ONLINE, 1);
+	if (sm5440_psy_retry(sm, POWER_SUPPLY_PROP_ONLINE, 1))
+		dev_warn(sm->dev, "failed to restore fixed PD contract\n");
 	WRITE_ONCE(sm->negotiating, false);
-	sm5714_battery_set_direct_charge(false);
+	if (sm5714_battery_set_direct_charge(false))
+		dev_warn(sm->dev, "failed to hand charging back to SM5714\n");
 	sm->cur_freq_khz = 0;
 	sm->thermal_level = 0;
 	sm->cv_low_polls = 0;
@@ -1232,8 +1238,10 @@ static void sm5440_work(struct work_struct *work)
 	unsigned long delay = msecs_to_jiffies(SM5440_POLL_MS);
 	int capacity, die_temp, ibus, op_mode, pack_temp, status3;
 	int vbat, vbus;
+	bool idle_offline = false;
 	int ret;
 
+	mutex_lock(&sm->lock);
 	if (READ_ONCE(sm->reattach_reset)) {
 		WRITE_ONCE(sm->reattach_reset, false);
 		sm->fails = 0;
@@ -1253,10 +1261,22 @@ static void sm5440_work(struct work_struct *work)
 		 * 9 V contract until fast charging is switched on.
 		 */
 		if (!sm5714_battery_fast_charge_enabled()) {
+			if (sm->cached_online <= 0 && !sm->hold &&
+			    sm->offline_since &&
+			    time_after_eq(jiffies, sm->offline_since +
+					  msecs_to_jiffies(SM5440_AC_OFFLINE_GRACE_MS)) &&
+			    !sm->resume_until && !sm->cc_reset_until)
+				idle_offline = true;
 			delay = msecs_to_jiffies(SM5440_RETRY_MS);
 			goto out;
 		}
 		if (!sm5440_eligible(sm)) {
+			if (sm->cached_online <= 0 && !sm->hold &&
+			    sm->offline_since &&
+			    time_after_eq(jiffies, sm->offline_since +
+					  msecs_to_jiffies(SM5440_AC_OFFLINE_GRACE_MS)) &&
+			    !sm->resume_until && !sm->cc_reset_until)
+				idle_offline = true;
 			delay = msecs_to_jiffies(SM5440_RETRY_MS);
 			goto out;
 		}
@@ -1418,8 +1438,17 @@ static void sm5440_work(struct work_struct *work)
 		int desired_mv = sm->target_mv;
 
 		if (curr_dirty) {
+			int cur_ret = sm5440_set_ibus_limit(sm, desired_ma);
+
+			if (cur_ret) {
+				dev_warn(sm->dev,
+					 "failed to update ibus limit to %dmA: %d\n",
+					 desired_ma, cur_ret);
+				sm5440_restore_switching(sm);
+				delay = sm5440_backoff(sm);
+				goto out;
+			}
 			sm->target_ma = desired_ma;
-			sm5440_set_ibus_limit(sm, sm->target_ma);
 		}
 
 		if (!park)
@@ -1479,8 +1508,9 @@ out:
 		delay = msecs_to_jiffies(SM5440_POLL_MS);
 
 	/* The PM notifier owns rescheduling while the system is suspending. */
-	if (!sm->suspending)
+	if (!READ_ONCE(sm->suspending) && !idle_offline)
 		schedule_delayed_work(&sm->work, delay);
+	mutex_unlock(&sm->lock);
 }
 
 static void sm5440_psy_event_work(struct work_struct *work)
@@ -1498,11 +1528,9 @@ static void sm5440_psy_event_work(struct work_struct *work)
 
 	if (online == 0) {
 		if (READ_ONCE(sm->cached_online) > 0 ||
-		    READ_ONCE(sm->fails) > 0 || READ_ONCE(sm->active)) {
-			WRITE_ONCE(sm->reattach_reset, true);
-			mod_delayed_work(system_wq, &sm->work,
+		    READ_ONCE(sm->fails) > 0 || READ_ONCE(sm->active))
+			mod_delayed_work(system_dfl_wq, &sm->work,
 					 msecs_to_jiffies(100));
-		}
 		return;
 	}
 
@@ -1521,7 +1549,7 @@ static void sm5440_psy_event_work(struct work_struct *work)
 			return;
 		WRITE_ONCE(sm->attach_settle_until,
 			   jiffies + msecs_to_jiffies(SM5440_ATTACH_SETTLE_MS));
-		mod_delayed_work(system_wq, &sm->work,
+		mod_delayed_work(system_dfl_wq, &sm->work,
 				 msecs_to_jiffies(SM5440_ATTACH_SETTLE_MS));
 	}
 }
@@ -1590,14 +1618,17 @@ static int sm5440_pm_notify(struct notifier_block *nb, unsigned long action,
 		WRITE_ONCE(sm->suspending, true);
 		cancel_work_sync(&sm->psy_event_work);
 		cancel_delayed_work_sync(&sm->work);
+		mutex_lock(&sm->lock);
 		if (sm->active) {
 			sm5440_pump_off(sm);
 			sm5440_restore_switching(sm);
 			dev_info(sm->dev,
 				 "system suspending: back to the fixed contract\n");
 		}
+		mutex_unlock(&sm->lock);
 		break;
 	case PM_POST_SUSPEND:
+		mutex_lock(&sm->lock);
 		WRITE_ONCE(sm->suspending, false);
 		sm->resume_until = jiffies +
 				   msecs_to_jiffies(SM5440_RESUME_DELAY_MS);
@@ -1608,6 +1639,7 @@ static int sm5440_pm_notify(struct notifier_block *nb, unsigned long action,
 		sm->fails = 0;
 		schedule_delayed_work(&sm->work,
 				      msecs_to_jiffies(SM5440_POLL_MS));
+		mutex_unlock(&sm->lock);
 		break;
 	}
 
@@ -1750,6 +1782,7 @@ static int sm5440_probe(struct i2c_client *client)
 		return -ENOMEM;
 	sm->dev = &client->dev;
 	sm->client = client;
+	mutex_init(&sm->lock);
 	i2c_set_clientdata(client, sm);
 
 	id = i2c_smbus_read_byte_data(client, SM5440_REG_DEVICEID);
@@ -1848,10 +1881,17 @@ static ssize_t charge_hold_store(struct device *dev,
 		return ret;
 
 	if (!enable) {
+		mutex_lock(&sm->lock);
 		sm5440_hold_clear(sm, "user");
+		mutex_unlock(&sm->lock);
 		return count;
 	}
 
+	mutex_lock(&sm->lock);
+	if (READ_ONCE(sm->suspending)) {
+		mutex_unlock(&sm->lock);
+		return -EBUSY;
+	}
 	sm->hold = true;
 	sm->hold_since = jiffies;
 	sm->hold_deadline = jiffies + msecs_to_jiffies(SM5440_HOLD_MAX_MS);
@@ -1859,7 +1899,8 @@ static ssize_t charge_hold_store(struct device *dev,
 	sm->hold_clear = NULL;
 	sm5440_hold_update(sm);
 	if (sm->hold)
-		mod_delayed_work(system_wq, &sm->work, 0);
+		mod_delayed_work(system_dfl_wq, &sm->work, 0);
+	mutex_unlock(&sm->lock);
 
 	return count;
 }
@@ -1898,6 +1939,23 @@ static const struct of_device_id sm5440_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, sm5440_of_match);
 
+static void sm5440_shutdown(struct i2c_client *client)
+{
+	struct sm5440_direct *sm = i2c_get_clientdata(client);
+
+	if (!sm)
+		return;
+	WRITE_ONCE(sm->suspending, true);
+	cancel_work_sync(&sm->psy_event_work);
+	cancel_delayed_work_sync(&sm->work);
+	mutex_lock(&sm->lock);
+	if (sm->active) {
+		sm5440_pump_off(sm);
+		sm5440_restore_switching(sm);
+	}
+	mutex_unlock(&sm->lock);
+}
+
 static struct i2c_driver sm5440_driver = {
 	.driver = {
 		.name = "sm5440-direct",
@@ -1905,6 +1963,7 @@ static struct i2c_driver sm5440_driver = {
 		.dev_groups = sm5440_groups,
 	},
 	.probe = sm5440_probe,
+	.shutdown = sm5440_shutdown,
 };
 module_i2c_driver(sm5440_driver);
 

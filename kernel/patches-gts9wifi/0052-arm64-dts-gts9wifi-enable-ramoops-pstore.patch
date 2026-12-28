@@ -11,7 +11,7 @@ diff --git a/arch/arm64/boot/dts/qcom/sm8550-samsung-gts9wifi.dts b/arch/arm64/b
 index 9949ab1..3473c8c 100644
 --- a/arch/arm64/boot/dts/qcom/sm8550-samsung-gts9wifi.dts
 +++ b/arch/arm64/boot/dts/qcom/sm8550-samsung-gts9wifi.dts
-@@ -2347,3 +2347,21 @@
+@@ -2347,3 +2347,22 @@
  &{/soc@0/ipa@3f40000} {
  	/delete-property/ memory-region;
  };
@@ -31,5 +31,6 @@ index 9949ab1..3473c8c 100644
 +		console-size = <0x100000>;
 +		pmsg-size = <0x0>;
 +		ftrace-size = <0x0>;
++		ecc-size = <16>;
 +	};
 +};

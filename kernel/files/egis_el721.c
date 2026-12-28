@@ -945,6 +945,7 @@ static int __init el721_init(void)
 
 static void __exit el721_exit(void)
 {
+	platform_driver_unregister(&el721_driver);
 	if (el721_fallback_device) {
 		if (el721_fallback_device->dev.of_node == el721_supply_node)
 			device_remove_of_node(&el721_fallback_device->dev);
@@ -959,7 +960,6 @@ static void __exit el721_exit(void)
 		of_changeset_revert(&el721_rail_changeset);
 		of_changeset_destroy(&el721_rail_changeset);
 	}
-	platform_driver_unregister(&el721_driver);
 }
 
 module_init(el721_init);

@@ -360,7 +360,7 @@ static int ana38407_write_fod_locked(struct ana38407 *ctx, bool enable)
 		u16 fod_dbv = ctx->fod_brightness;
 		u8 fod_hi = fod_dbv >> 8;
 		u8 fod_lo = fod_dbv & 0xff;
-		bool already_at_fod_hbm = ctx->hbm_nits &&
+		bool already_at_fod_hbm = !ctx->fod_mode && ctx->hbm_nits &&
 			ana38407_hbm_dbv_from_nits(ctx->hbm_nits) == fod_dbv;
 
 		cancel_delayed_work(&ctx->dimming_restore);
@@ -396,7 +396,7 @@ static int ana38407_write_fod_locked(struct ana38407 *ctx, bool enable)
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x53, 0x20);
 		mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0x51,
 						 brightness_hi, brightness_lo);
-		mod_delayed_work(system_wq, &ctx->dimming_restore,
+		mod_delayed_work(system_dfl_wq, &ctx->dimming_restore,
 				 msecs_to_jiffies(ANA38407_DIMMING_RESTORE_MS));
 	}
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
@@ -467,7 +467,7 @@ static int ana38407_fod_cleanup_locked(struct ana38407 *ctx)
 			ret = tmp;
 		ctx->fod_mode = false;
 		if (ctx->hbm_nits && !ana38407_is_dark(ctx))
-			mod_delayed_work(system_wq, &ctx->hbm_watchdog,
+			mod_delayed_work(system_dfl_wq, &ctx->hbm_watchdog,
 					 msecs_to_jiffies(ANA38407_HBM_WATCHDOG_MS));
 	}
 
@@ -545,7 +545,7 @@ static int ana38407_write_hbm_locked(struct ana38407 *ctx, u16 nits)
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x53, 0x20);
 		mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0x51,
 						 dbv_hi, dbv_lo);
-		mod_delayed_work(system_wq, &ctx->dimming_restore,
+		mod_delayed_work(system_dfl_wq, &ctx->dimming_restore,
 				 msecs_to_jiffies(ANA38407_DIMMING_RESTORE_MS));
 	}
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
@@ -938,6 +938,12 @@ static int ana38407_unprepare(struct drm_panel *panel)
 		goto out_unlock;
 
 	cleanup_ret = ana38407_fod_cleanup_locked(ctx);
+	if (ctx->hbm_nits) {
+		int hbm_ret = ana38407_hbm_cleanup_locked(ctx);
+
+		if (!cleanup_ret)
+			cleanup_ret = hbm_ret;
+	}
 	ret = ana38407_sleep_in(ctx);
 	ctx->enabled = false;
 	ctx->prepared = false;
@@ -947,6 +953,7 @@ static int ana38407_unprepare(struct drm_panel *panel)
 out_unlock:
 	mutex_unlock(&ctx->lock);
 	cancel_delayed_work_sync(&ctx->fod_watchdog);
+	cancel_delayed_work_sync(&ctx->hbm_watchdog);
 	cancel_delayed_work_sync(&ctx->dimming_restore);
 
 	return ret ?: cleanup_ret;
@@ -1061,7 +1068,7 @@ static struct ana38407 *ana38407_from_bl_dev(struct device *dev)
 static void ana38407_update_fod_watchdog_locked(struct ana38407 *ctx)
 {
 	if (ctx->fod_mode || ctx->fod_circle)
-		mod_delayed_work(system_wq, &ctx->fod_watchdog,
+		mod_delayed_work(system_dfl_wq, &ctx->fod_watchdog,
 				 msecs_to_jiffies(ANA38407_FOD_WATCHDOG_MS));
 	else
 		cancel_delayed_work(&ctx->fod_watchdog);
@@ -1284,7 +1291,7 @@ static ssize_t hbm_nits_store(struct device *dev,
 		} else {
 			ctx->hbm_nits = min_t(unsigned int, req,
 					      ctx->hbm_max_nits);
-			mod_delayed_work(system_wq, &ctx->hbm_watchdog,
+			mod_delayed_work(system_dfl_wq, &ctx->hbm_watchdog,
 					 msecs_to_jiffies(ANA38407_HBM_WATCHDOG_MS));
 			ret = 0;
 		}
@@ -1313,7 +1320,7 @@ static ssize_t hbm_nits_store(struct device *dev,
 		}
 		ctx->hbm_nits = req;
 	}
-	mod_delayed_work(system_wq, &ctx->hbm_watchdog,
+	mod_delayed_work(system_dfl_wq, &ctx->hbm_watchdog,
 			 msecs_to_jiffies(ANA38407_HBM_WATCHDOG_MS));
 	ret = 0;
 
@@ -1440,9 +1447,10 @@ static ssize_t vrr_fps_store(struct device *dev,
 
 	mutex_lock(&ctx->lock);
 	if (ctx->vrr_fps != fps) {
-		ctx->vrr_fps = fps;
 		if (ctx->prepared && ctx->enabled)
-			ret = ana38407_write_vrr_locked(ctx, ctx->vrr_fps, false);
+			ret = ana38407_write_vrr_locked(ctx, fps, false);
+		if (!ret)
+			ctx->vrr_fps = fps;
 	}
 	mutex_unlock(&ctx->lock);
 
@@ -1478,9 +1486,10 @@ static ssize_t acl_mode_store(struct device *dev,
 
 	mutex_lock(&ctx->lock);
 	if (ctx->acl_mode != mode) {
-		ctx->acl_mode = mode;
 		if (ctx->prepared && ctx->enabled && !ctx->fod_mode)
-			ret = ana38407_write_acl_locked(ctx, ctx->acl_mode, false);
+			ret = ana38407_write_acl_locked(ctx, mode, false);
+		if (!ret)
+			ctx->acl_mode = mode;
 	}
 	mutex_unlock(&ctx->lock);
 
@@ -1626,7 +1635,7 @@ int ana38407_atomic_set_hbm(unsigned int req)
 		} else {
 			ctx->hbm_nits = min_t(unsigned int, req,
 					      ctx->hbm_max_nits);
-			mod_delayed_work(system_wq, &ctx->hbm_watchdog,
+			mod_delayed_work(system_dfl_wq, &ctx->hbm_watchdog,
 					 msecs_to_jiffies(ANA38407_HBM_WATCHDOG_MS));
 		}
 		goto out_unlock;
@@ -1654,7 +1663,7 @@ int ana38407_atomic_set_hbm(unsigned int req)
 		}
 		ctx->hbm_nits = req;
 	}
-	mod_delayed_work(system_wq, &ctx->hbm_watchdog,
+	mod_delayed_work(system_dfl_wq, &ctx->hbm_watchdog,
 			 msecs_to_jiffies(ANA38407_HBM_WATCHDOG_MS));
 
 out_unlock:
@@ -1789,7 +1798,6 @@ static int ana38407_probe(struct mipi_dsi_device *dsi)
 	ctx->hbm_max_nits = ANA38407_HBM_MAX_NITS;
 	ctx->vrr_fps = 120;
 	ctx->acl_mode = 0;
-	WRITE_ONCE(ana38407_active_ctx, ctx);
 
 	dsi->lanes = 4;
 	dsi->format = MIPI_DSI_FMT_RGB888;
@@ -1827,12 +1835,12 @@ static int ana38407_probe(struct mipi_dsi_device *dsi)
 
 	ret = mipi_dsi_attach(dsi);
 	if (ret < 0) {
-		WRITE_ONCE(ana38407_active_ctx, NULL);
 		drm_panel_remove(&ctx->panel);
 		sysfs_remove_group(&ctx->panel.backlight->dev.kobj,
 				   &ana38407_bl_attr_group);
 		return dev_err_probe(dev, ret, "failed to attach to DSI host\n");
 	}
+	WRITE_ONCE(ana38407_active_ctx, ctx);
 
 	return 0;
 }
@@ -1843,20 +1851,19 @@ static void ana38407_remove(struct mipi_dsi_device *dsi)
 	int ret;
 
 	WRITE_ONCE(ana38407_active_ctx, NULL);
-	WRITE_ONCE(ana38407_cover_ctx, NULL);
-	cancel_work_sync(&ctx->cover_work);
+	devm_release_action(&dsi->dev, ana38407_cover_cleanup, ctx);
 
 	sysfs_remove_group(&ctx->panel.backlight->dev.kobj,
 			   &ana38407_bl_attr_group);
-	cancel_delayed_work_sync(&ctx->fod_watchdog);
-	cancel_delayed_work_sync(&ctx->hbm_watchdog);
-	cancel_delayed_work_sync(&ctx->dimming_restore);
 	mutex_lock(&ctx->lock);
 	if (ctx->prepared) {
 		ana38407_fod_cleanup_locked(ctx);
 		ana38407_hbm_cleanup_locked(ctx);
 	}
 	mutex_unlock(&ctx->lock);
+	cancel_delayed_work_sync(&ctx->fod_watchdog);
+	cancel_delayed_work_sync(&ctx->hbm_watchdog);
+	cancel_delayed_work_sync(&ctx->dimming_restore);
 
 	ret = mipi_dsi_detach(dsi);
 	if (ret < 0)

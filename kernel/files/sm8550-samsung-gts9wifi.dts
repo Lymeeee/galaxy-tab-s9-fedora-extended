@@ -57,26 +57,12 @@
 
 	reserved-memory {
 		/*
-		 * Samsung ABL patches the /memory ranges but, without the stock
-		 * overlay, does not add the board-only protected carveouts below.
-		 * Keep them out of the buddy allocator: touching one of these ranges
-		 * can make the secure firmware reset the SoC with a fatal NoC error.
+		 * Samsung ABL patches the /memory ranges and injects kaslr_region,
+		 * uh_heap_region and uh_guest_region itself.  Keep the remaining
+		 * board-only protected carveouts below out of the buddy allocator:
+		 * touching one of these ranges can make the secure firmware reset
+		 * the SoC with a fatal NoC error.
 		 */
-		kaslr_mem: kaslr@b01ff000 {
-			reg = <0x0 0xb01ff000 0x0 0x1000>;
-			no-map;
-		};
-
-		uh_heap_mem: uh-heap@b0200000 {
-			reg = <0x0 0xb0200000 0x0 0x40000>;
-			no-map;
-		};
-
-		uh_guest_mem: uh-guest@b1000000 {
-			reg = <0x0 0xb1000000 0x0 0x3000000>;
-			no-map;
-		};
-
 		chipinfo_mem: chipinfo@81cf4000 {
 			reg = <0x0 0x81cf4000 0x0 0x1000>;
 			no-map;
@@ -1635,14 +1621,8 @@
 /* X710 downstream uses PCIe0 and GPIO94/96 for the QCA6490 WLAN endpoint. */
 &pcie0 {
 	wake-gpios = <&tlmm 96 GPIO_ACTIVE_HIGH>;
-	perst-gpios = <&tlmm 94 GPIO_ACTIVE_LOW>;
 	pinctrl-0 = <&pcie0_default_state>;
 	pinctrl-names = "default";
-	/* Suspend tuning copied from the stock X710 DT; unverified on mainline. */
-	qcom,aux-clk-freq = <20>;
-	qcom,drv-l1ss-timeout-us = <5000>;
-	qcom,l1-2-th-scale = <2>;
-	qcom,l1-2-th-value = <150>;
 	aspm-no-l0s;
 	status = "okay";
 };
@@ -1694,6 +1674,8 @@
 };
 
 &pcie0_port0 {
+	perst-gpios = <&tlmm 94 GPIO_ACTIVE_LOW>;
+
 	wifi@0 {
 		compatible = "pci17cb,1103";
 		reg = <0x10000 0x0 0x0 0x0 0x0>;

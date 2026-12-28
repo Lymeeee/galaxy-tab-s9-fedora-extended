@@ -1,0 +1,103 @@
+Subject: [PATCH] media: dw9808: enable pm_runtime before subdev registration and order rail flags
+
+Enable pm_runtime before v4l2_async_register_subdev() so an immediate
+open() cannot race with -EACCES, and use READ_ONCE/WRITE_ONCE for the
+rail_up and inited fields shared with the regulator notifier.
+
+diff --git a/drivers/media/i2c/dw9808_vcm.c b/drivers/media/i2c/dw9808_vcm.c
+index 425e290..242845e 100755
+--- a/drivers/media/i2c/dw9808_vcm.c
++++ b/drivers/media/i2c/dw9808_vcm.c
+@@ -114,7 +114,7 @@ static bool dw9808_rail_ready(struct dw9808_device *dw9808)
+ {
+ 	if (!regulator_is_enabled(dw9808->vcc))
+ 		return false;
+-	return ktime_ms_delta(ktime_get(), dw9808->rail_up) >= DW9808_RAIL_SETTLE_MS;
++	return ktime_ms_delta(ktime_get(), READ_ONCE(dw9808->rail_up)) >= DW9808_RAIL_SETTLE_MS;
+ }
+ 
+ static int dw9808_rail_event(struct notifier_block *nb, unsigned long event,
+@@ -124,10 +124,10 @@ static int dw9808_rail_event(struct notifier_block *nb, unsigned long event,
+ 						    rail_nb);
+ 
+ 	if (event & REGULATOR_EVENT_ENABLE)
+-		dw9808->rail_up = ktime_get();
++		WRITE_ONCE(dw9808->rail_up, ktime_get());
+ 	if (event & (REGULATOR_EVENT_PRE_DISABLE | REGULATOR_EVENT_DISABLE |
+ 		     REGULATOR_EVENT_FORCE_DISABLE))
+-		dw9808->inited = false;
++		WRITE_ONCE(dw9808->inited, false);
+ 	return NOTIFY_OK;
+ }
+ 
+@@ -137,18 +137,18 @@ static int dw9808_ensure_ready(struct dw9808_device *dw9808,
+ 	int ret;
+ 
+ 	if (!dw9808_rail_ready(dw9808)) {
+-		dw9808->inited = false;
++		WRITE_ONCE(dw9808->inited, false);
+ 		return -EAGAIN;
+ 	}
+ 
+-	if (dw9808->inited)
++	if (READ_ONCE(dw9808->inited))
+ 		return 0;
+ 
+ 	ret = dw9808_init(client);
+ 	if (ret)
+ 		return ret;
+ 
+-	dw9808->inited = true;
++	WRITE_ONCE(dw9808->inited, true);
+ 	return 0;
+ }
+ 
+@@ -177,7 +177,7 @@ static int dw9808_set_control(struct v4l2_ctrl *control)
+ 	 * request that carried it.
+ 	 */
+ 	if (ret == -EAGAIN || ret == -ETIMEDOUT || ret == -EREMOTEIO || ret == -EIO) {
+-		dw9808->inited = false;
++		WRITE_ONCE(dw9808->inited, false);
+ 		return 0;
+ 	}
+ 	return ret;
+@@ -215,7 +215,7 @@ static int dw9808_suspend(struct device *dev)
+ 	int position;
+ 
+ 	/* Park the lens softly only if the sensor still powers the rail. */
+-	if (dw9808->inited && dw9808_rail_ready(dw9808)) {
++	if (READ_ONCE(dw9808->inited) && dw9808_rail_ready(dw9808)) {
+ 		for (position = dw9808->position & ~(DW9808_CTRL_STEPS - 1);
+ 		     position >= 0; position -= DW9808_CTRL_STEPS) {
+ 			if (dw9808_set_position(client, position))
+@@ -224,7 +224,7 @@ static int dw9808_suspend(struct device *dev)
+ 		}
+ 		dw9808_write(client, DW9808_REG_CONTROL, 0x01);
+ 	}
+-	dw9808->inited = false;
++	WRITE_ONCE(dw9808->inited, false);
+ 	return 0;
+ }
+ 
+@@ -276,15 +276,17 @@ static int dw9808_probe(struct i2c_client *client)
+ 	if (ret)
+ 		goto free_controls;
+ 
++	pm_runtime_set_suspended(&client->dev);
++	pm_runtime_enable(&client->dev);
++
+ 	ret = v4l2_async_register_subdev(&dw9808->subdev);
+ 	if (ret)
+-		goto clean_entity;
++		goto disable_pm;
+ 
+-	pm_runtime_set_suspended(&client->dev);
+-	pm_runtime_enable(&client->dev);
+ 	return 0;
+ 
+-clean_entity:
++disable_pm:
++	pm_runtime_disable(&client->dev);
+ 	media_entity_cleanup(&dw9808->subdev.entity);
+ free_controls:
+ 	v4l2_ctrl_handler_free(&dw9808->controls);

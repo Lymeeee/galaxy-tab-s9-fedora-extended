@@ -167,6 +167,8 @@ struct wacom_wez01 {
 	struct power_supply *pen_supply;
 	struct delayed_work charge_work;
 	struct mutex command_lock;
+	struct mutex charge_lock;
+	spinlock_t prox_lock;
 	int pdct_irq;
 	u16 max_x;
 	u16 max_y;
@@ -354,16 +356,18 @@ static void wacom_wez01_charge_work(struct work_struct *work)
 		if (ret) {
 			dev_warn(&w->client->dev,
 				 "could not start S Pen charging: %d\n", ret);
-			mod_delayed_work(system_wq, &w->charge_work,
+			mod_delayed_work(system_dfl_wq, &w->charge_work,
 					 msecs_to_jiffies(WEZ01_CHARGE_START_DELAY_MS));
 			return;
 		}
 
+		mutex_lock(&w->charge_lock);
 		w->charge_stage = 1;
 		WRITE_ONCE(w->charge_status, POWER_SUPPLY_STATUS_CHARGING);
+		mutex_unlock(&w->charge_lock);
 		wacom_wez01_notify_garage(w);
 		dev_info(&w->client->dev, "S Pen charging started\n");
-		mod_delayed_work(system_wq, &w->charge_work,
+		mod_delayed_work(system_dfl_wq, &w->charge_work,
 				 msecs_to_jiffies(WEZ01_CHARGE_START_DELAY_MS));
 		return;
 	}
@@ -373,11 +377,13 @@ static void wacom_wez01_charge_work(struct work_struct *work)
 		if (ret) {
 			dev_warn(&w->client->dev,
 				 "could not keep S Pen charging: %d\n", ret);
-			mod_delayed_work(system_wq, &w->charge_work,
+			mod_delayed_work(system_dfl_wq, &w->charge_work,
 					 msecs_to_jiffies(WEZ01_CHARGE_START_DELAY_MS));
 			return;
 		}
+		mutex_lock(&w->charge_lock);
 		w->charge_stage = 2;
+		mutex_unlock(&w->charge_lock);
 	}
 
 	if (READ_ONCE(w->charge_status) == POWER_SUPPLY_STATUS_FULL)
@@ -387,9 +393,12 @@ static void wacom_wez01_charge_work(struct work_struct *work)
 	if (ret)
 		dev_warn(&w->client->dev,
 			 "could not query S Pen charge state: %d\n", ret);
-	if (READ_ONCE(w->charge_status) != POWER_SUPPLY_STATUS_FULL)
-		mod_delayed_work(system_wq, &w->charge_work,
+	mutex_lock(&w->charge_lock);
+	if (READ_ONCE(w->docked) &&
+	    READ_ONCE(w->charge_status) != POWER_SUPPLY_STATUS_FULL)
+		mod_delayed_work(system_dfl_wq, &w->charge_work,
 				 msecs_to_jiffies(WEZ01_CHARGE_STATUS_PERIOD_MS));
+	mutex_unlock(&w->charge_lock);
 }
 
 static bool wacom_wez01_handle_garage_reply(struct wacom_wez01 *w,
@@ -404,9 +413,13 @@ static bool wacom_wez01_handle_garage_reply(struct wacom_wez01 *w,
 		return false;
 
 	charge_state = data[2] & 0x0f;
+	mutex_lock(&w->charge_lock);
 	old_status = READ_ONCE(w->charge_status);
 	new_status = wacom_wez01_charge_status(charge_state);
 	WRITE_ONCE(w->charge_status, new_status);
+	if (new_status == POWER_SUPPLY_STATUS_FULL)
+		cancel_delayed_work(&w->charge_work);
+	mutex_unlock(&w->charge_lock);
 	if (!w->garage_logged ||
 	    w->last_logged_docked != READ_ONCE(w->docked) ||
 	    w->last_logged_charge_state != charge_state) {
@@ -421,8 +434,6 @@ static bool wacom_wez01_handle_garage_reply(struct wacom_wez01 *w,
 			"S Pen garage reply: docked=%u charge-state=%u\n",
 			READ_ONCE(w->docked), charge_state);
 	}
-	if (new_status == POWER_SUPPLY_STATUS_FULL)
-		cancel_delayed_work(&w->charge_work);
 	if (new_status != old_status)
 		wacom_wez01_notify_garage(w);
 	return true;
@@ -430,20 +441,24 @@ static bool wacom_wez01_handle_garage_reply(struct wacom_wez01 *w,
 
 static void wacom_wez01_set_docked(struct wacom_wez01 *w, bool docked)
 {
-	if (docked == READ_ONCE(w->docked))
+	mutex_lock(&w->charge_lock);
+	if (docked == READ_ONCE(w->docked)) {
+		mutex_unlock(&w->charge_lock);
 		return;
+	}
 
 	WRITE_ONCE(w->docked, docked);
 	w->charge_stage = 0;
 	if (!docked)
 		WRITE_ONCE(w->charge_status, POWER_SUPPLY_STATUS_NOT_CHARGING);
+	mod_delayed_work(system_dfl_wq, &w->charge_work, 0);
+	mutex_unlock(&w->charge_lock);
 
 	input_report_switch(w->input, SW_PEN_INSERTED, docked);
 	input_sync(w->input);
 	wacom_wez01_notify_garage(w);
 	dev_info(&w->client->dev, "S Pen %s\n",
 		 docked ? "docked" : "undocked");
-	mod_delayed_work(system_wq, &w->charge_work, 0);
 }
 
 static bool wacom_wez01_handle_cover(struct wacom_wez01 *w, const u8 *data)
@@ -537,15 +552,17 @@ static ssize_t pen_ble_reset_store(struct device *dev,
 	cancel_delayed_work_sync(&w->charge_work);
 	ret = wacom_wez01_send(w, WEZ01_CMD_BLE_PAIR_RESET);
 	if (ret) {
-		mod_delayed_work(system_wq, &w->charge_work, 0);
+		mod_delayed_work(system_dfl_wq, &w->charge_work, 0);
 		return ret;
 	}
 
+	mutex_lock(&w->charge_lock);
 	w->charge_stage = 1;
 	WRITE_ONCE(w->charge_status, POWER_SUPPLY_STATUS_CHARGING);
-	wacom_wez01_notify_garage(w);
-	mod_delayed_work(system_wq, &w->charge_work,
+	mod_delayed_work(system_dfl_wq, &w->charge_work,
 			 msecs_to_jiffies(WEZ01_CHARGE_START_DELAY_MS));
+	mutex_unlock(&w->charge_lock);
+	wacom_wez01_notify_garage(w);
 	dev_info(dev, "S Pen BLE pairing reset requested\n");
 
 	return count;
@@ -562,8 +579,11 @@ static void wacom_wez01_wake_pen(struct wacom_wez01 *w)
 	 */
 	wacom_wez01_send(w, WEZ01_CMD_BLE_CHARGE_KEEP_OFF);
 	usleep_range(20000, 25000);
+	mutex_lock(&w->charge_lock);
 	w->charge_stage = 0;
-	mod_delayed_work(system_wq, &w->charge_work, 0);
+	if (READ_ONCE(w->docked))
+		mod_delayed_work(system_dfl_wq, &w->charge_work, 0);
+	mutex_unlock(&w->charge_lock);
 }
 
 static ssize_t pen_ble_wake_store(struct device *dev,
@@ -607,7 +627,7 @@ static const struct attribute_group wacom_wez01_group = {
  * that gates touchscreen reporting.  Only the first caller out of the IRQ
  * thread and the silence timer actually emits the release events.
  */
-static void wacom_wez01_leave_range(struct wacom_wez01 *w)
+static void wacom_wez01_leave_range_locked(struct wacom_wez01 *w)
 {
 	if (atomic_cmpxchg(&wez01_pen_proximity, 1, 0) == 1) {
 		if (w->prox) {
@@ -623,13 +643,22 @@ static void wacom_wez01_leave_range(struct wacom_wez01 *w)
 	}
 }
 
+static void wacom_wez01_leave_range(struct wacom_wez01 *w)
+{
+	spin_lock_bh(&w->prox_lock);
+	wacom_wez01_leave_range_locked(w);
+	spin_unlock_bh(&w->prox_lock);
+}
+
 static void wacom_wez01_prox_timeout(struct timer_list *t)
 {
 	struct wacom_wez01 *w = timer_container_of(w, t, prox_timer);
 
 	dev_dbg(&w->client->dev, "no pen report in %u ms; synthesising "
 		"proximity out\n", WEZ01_PROXIMITY_TIMEOUT_MS);
-	wacom_wez01_leave_range(w);
+	spin_lock(&w->prox_lock);
+	wacom_wez01_leave_range_locked(w);
+	spin_unlock(&w->prox_lock);
 }
 
 static irqreturn_t wacom_wez01_irq_handler(int irq, void *dev_id)
@@ -652,11 +681,12 @@ static irqreturn_t wacom_wez01_irq_handler(int irq, void *dev_id)
 		return IRQ_HANDLED;
 
 	if (!(data[0] & WEZ01_RDY)) {
-		timer_shutdown_sync(&w->prox_timer);
+		timer_delete_sync(&w->prox_timer);
 		wacom_wez01_leave_range(w);
 		return IRQ_HANDLED;
 	}
 
+	spin_lock_bh(&w->prox_lock);
 	input_report_key(w->input, BTN_TOOL_RUBBER, !!(data[0] & WEZ01_ERASER));
 	input_report_key(w->input, BTN_TOOL_PEN, !(data[0] & WEZ01_ERASER));
 	input_report_key(w->input, BTN_TOUCH, !!(data[0] & WEZ01_TIP));
@@ -691,12 +721,13 @@ static irqreturn_t wacom_wez01_irq_handler(int irq, void *dev_id)
 		input_report_abs(w->input, ABS_TILT_X, tx);
 		input_report_abs(w->input, ABS_TILT_Y, ty);
 	}
-	input_sync(w->input);
 	w->prox = true;
 	atomic_set(&wez01_pen_proximity, 1);
+	input_sync(w->input);
 	mod_timer(&w->prox_timer,
 		  jiffies + msecs_to_jiffies(clamp(READ_ONCE(proximity_timeout_ms),
 						   20U, 2000U)));
+	spin_unlock_bh(&w->prox_lock);
 
 	return IRQ_HANDLED;
 }
@@ -781,6 +812,8 @@ static int wacom_wez01_probe(struct i2c_client *client)
 	w->charge_status = w->docked ? POWER_SUPPLY_STATUS_UNKNOWN :
 				       POWER_SUPPLY_STATUS_NOT_CHARGING;
 	mutex_init(&w->command_lock);
+	mutex_init(&w->charge_lock);
+	spin_lock_init(&w->prox_lock);
 	INIT_DELAYED_WORK(&w->charge_work, wacom_wez01_charge_work);
 
 	input = devm_input_allocate_device(dev);
@@ -845,14 +878,10 @@ static int wacom_wez01_probe(struct i2c_client *client)
 	if (ret)
 		dev_warn(dev, "failed to disable S Pen wakeup: %d\n", ret);
 
-	ret = devm_device_add_group(dev, &wacom_wez01_group);
-	if (ret)
-		return dev_err_probe(dev, ret,
-				     "failed to expose S Pen dock state\n");
-
 	/*
-	 * Register the teardown actions last so they run before the input
-	 * device and power supply disappear when the driver is unbound.
+	 * Register teardown actions before exposing sysfs attributes so LIFO
+	 * unwind removes pen_ble_reset/pen_ble_wake before cancelling work,
+	 * while input and power supply remain registered.
 	 */
 	ret = devm_add_action_or_reset(dev, wacom_wez01_stop_timer, w);
 	if (ret)
@@ -860,6 +889,11 @@ static int wacom_wez01_probe(struct i2c_client *client)
 	ret = devm_add_action_or_reset(dev, wacom_wez01_cancel_charge_work, w);
 	if (ret)
 		return ret;
+
+	ret = devm_device_add_group(dev, &wacom_wez01_group);
+	if (ret)
+		return dev_err_probe(dev, ret,
+				     "failed to expose S Pen dock state\n");
 
 	ret = devm_request_threaded_irq(dev, client->irq, NULL,
 					wacom_wez01_irq_handler, IRQF_ONESHOT,
@@ -900,7 +934,7 @@ static int wacom_wez01_probe(struct i2c_client *client)
 
 	wacom_wez01_send(w, WEZ01_COM_SAMPLERATE_START);
 	if (w->docked)
-		mod_delayed_work(system_wq, &w->charge_work, 0);
+		mod_delayed_work(system_dfl_wq, &w->charge_work, 0);
 
 	return 0;
 }
@@ -909,9 +943,10 @@ static int wacom_wez01_suspend(struct device *dev)
 {
 	struct wacom_wez01 *w = dev_get_drvdata(dev);
 
+	disable_irq(w->client->irq);
 	disable_irq(w->pdct_irq);
 	cancel_delayed_work_sync(&w->charge_work);
-	timer_shutdown_sync(&w->prox_timer);
+	timer_delete_sync(&w->prox_timer);
 	wacom_wez01_leave_range(w);
 
 	/*
@@ -919,10 +954,12 @@ static int wacom_wez01_suspend(struct device *dev)
 	 * active scanning into low-power survey mode while keeping avdd and
 	 * the data IRQ armed for keyboard folio lid-open wake notifications.
 	 */
+	mutex_lock(&w->charge_lock);
 	if (READ_ONCE(w->docked) || w->charge_stage) {
 		wacom_wez01_send(w, WEZ01_CMD_BLE_CHARGE_KEEP_OFF);
 		w->charge_stage = 0;
 	}
+	mutex_unlock(&w->charge_lock);
 	wacom_wez01_send(w, WEZ01_COM_SAMPLERATE_STOP);
 	usleep_range(20000, 25000);
 	wacom_wez01_send(w, WEZ01_COM_SURVEY_SCAN);
@@ -937,12 +974,13 @@ static int wacom_wez01_resume(struct device *dev)
 
 	wacom_wez01_send(w, WEZ01_COM_SURVEY_EXIT);
 	wacom_wez01_send(w, WEZ01_COM_SAMPLERATE_START);
-	enable_irq(w->pdct_irq);
 	docked = gpiod_get_value_cansleep(w->pdct) > 0;
 	if (docked != READ_ONCE(w->docked))
 		wacom_wez01_set_docked(w, docked);
 	else if (docked)
 		wacom_wez01_wake_pen(w);
+	enable_irq(w->pdct_irq);
+	enable_irq(w->client->irq);
 
 	return 0;
 }

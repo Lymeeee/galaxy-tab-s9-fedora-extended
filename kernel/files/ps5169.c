@@ -113,7 +113,7 @@ static int ps5169_program(struct ps5169 *ps)
 		 * the direction register once role switching settles.
 		 */
 		if (ps->role_switch)
-			mod_delayed_work(system_wq, &ps->role_sync_work,
+			mod_delayed_work(system_dfl_wq, &ps->role_sync_work,
 					 msecs_to_jiffies(50));
 		return 0;
 
@@ -128,7 +128,16 @@ static int ps5169_program(struct ps5169 *ps)
 		ret = regmap_write(ps->regmap, 0xa0, 0x00);
 		if (ret)
 			return ret;
-		return regmap_write(ps->regmap, 0xa1, 0x04);
+		ret = regmap_write(ps->regmap, 0xa1, 0x04);
+		if (ret)
+			return ret;
+		ret = regmap_write(ps->regmap, PS5169_REG_USB_DIRECTION, 0x00);
+		if (ret)
+			return ret;
+		ret = regmap_write(ps->regmap, 0x8d, 0x00);
+		if (ret)
+			return ret;
+		return regmap_write(ps->regmap, 0x90, 0x00);
 
 	case TYPEC_DP_STATE_D:
 	case TYPEC_DP_STATE_F:
@@ -168,9 +177,17 @@ static void ps5169_role_sync_work(struct work_struct *work)
 	    ps->mode == TYPEC_STATE_USB && ps->role_switch) {
 		role = usb_role_switch_get_role(ps->role_switch);
 		if (role != ps->programmed_role) {
-			regmap_write(ps->regmap, PS5169_REG_USB_DIRECTION,
-				     role == USB_ROLE_DEVICE ? 0x44 : 0x00);
-			ps->programmed_role = role;
+			int ret = regmap_write(ps->regmap,
+					       PS5169_REG_USB_DIRECTION,
+					       role == USB_ROLE_DEVICE ?
+					       0x44 : 0x00);
+
+			if (!ret)
+				ps->programmed_role = role;
+			else
+				dev_warn(ps->dev,
+					 "failed to sync USB role %d: %d\n",
+					 role, ret);
 		}
 	}
 	mutex_unlock(&ps->lock);
@@ -180,16 +197,27 @@ static int ps5169_switch_set(struct typec_switch_dev *sw,
 			      enum typec_orientation orientation)
 {
 	struct ps5169 *ps = typec_switch_get_drvdata(sw);
+	enum typec_orientation prev;
 	int ret;
 
-	ret = typec_switch_set(ps->typec_switch, orientation);
-	if (ret)
-		return ret;
-
 	mutex_lock(&ps->lock);
+	prev = ps->orientation;
 	ps->orientation = orientation;
 	ret = ps5169_program(ps);
+	if (ret) {
+		ps->orientation = prev;
+		mutex_unlock(&ps->lock);
+		return ret;
+	}
 	mutex_unlock(&ps->lock);
+
+	ret = typec_switch_set(ps->typec_switch, orientation);
+	if (ret) {
+		mutex_lock(&ps->lock);
+		ps->orientation = prev;
+		ps5169_program(ps);
+		mutex_unlock(&ps->lock);
+	}
 	return ret;
 }
 
@@ -202,15 +230,23 @@ static int ps5169_mux_set(struct typec_mux_dev *mux,
 		.data = state->data,
 		.mode = state->mode,
 	};
+	unsigned long prev_mode;
+	u16 prev_svid;
 	int ret;
 
 	mutex_lock(&ps->lock);
+	prev_mode = ps->mode;
+	prev_svid = ps->svid;
 	ps->mode = state->mode;
 	ps->svid = state->alt ? state->alt->svid : 0;
 	ret = ps5169_program(ps);
-	mutex_unlock(&ps->lock);
-	if (ret)
+	if (ret) {
+		ps->mode = prev_mode;
+		ps->svid = prev_svid;
+		mutex_unlock(&ps->lock);
 		return ret;
+	}
+	mutex_unlock(&ps->lock);
 
 	return typec_mux_set(ps->typec_mux, &mux_state);
 }
@@ -219,22 +255,27 @@ static int ps5169_retimer_set(struct typec_retimer *retimer,
 			       struct typec_retimer_state *state)
 {
 	struct ps5169 *ps = typec_retimer_get_drvdata(retimer);
-	struct typec_mux_state mux_state = {
-		.alt = state->alt,
-		.data = state->data,
-		.mode = state->mode,
-	};
+	unsigned long prev_mode;
+	u16 svid = state->alt ? state->alt->svid : 0;
+	u16 prev_svid;
 	int ret;
 
 	mutex_lock(&ps->lock);
+	if (ps->mode == state->mode && ps->svid == svid) {
+		mutex_unlock(&ps->lock);
+		return 0;
+	}
+	prev_mode = ps->mode;
+	prev_svid = ps->svid;
 	ps->mode = state->mode;
-	ps->svid = state->alt ? state->alt->svid : 0;
+	ps->svid = svid;
 	ret = ps5169_program(ps);
+	if (ret) {
+		ps->mode = prev_mode;
+		ps->svid = prev_svid;
+	}
 	mutex_unlock(&ps->lock);
-	if (ret)
-		return ret;
-
-	return typec_mux_set(ps->typec_mux, &mux_state);
+	return ret;
 }
 
 static int ps5169_hw_init(struct ps5169 *ps)

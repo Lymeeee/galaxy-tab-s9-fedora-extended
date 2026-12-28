@@ -1,0 +1,187 @@
+Subject: [PATCH] power: sm5714: guard direct/offline charging, fix locking/UAF, and add shutdown
+
+- Guard sm5714_configure_charging() against direct_charging and offline==0.
+- Check old_vbus/old_fast I2C read errors before writing charger registers.
+- Reject direct charge activation while OTG boost is active, restore MUIC
+  path before clearing otg_active, and disable OTG on .shutdown.
+- Lock CNTL1 update in poll_work, avoid UAF in fast_charge_enabled(),
+  publish sm5714_primary after init, and replace system_wq with system_dfl_wq.
+
+diff --git a/drivers/power/supply/sm5714_battery.c b/drivers/power/supply/sm5714_battery.c
+index ba69ab6..f1349ed 100644
+--- a/drivers/power/supply/sm5714_battery.c
++++ b/drivers/power/supply/sm5714_battery.c
+@@ -424,11 +424,17 @@ static int sm5714_configure_charging(struct sm5714_battery *sm)
+ 	int ret;
+ 
+ 	mutex_lock(&sm->chg_lock);
+-	if (READ_ONCE(sm->otg_active)) {
++	if (READ_ONCE(sm->otg_active) || READ_ONCE(sm->direct_charging)) {
+ 		ret = -EBUSY;
+ 		goto out_unlock;
+ 	}
+ 
++	if (sm5714_get_online(sm) <= 0) {
++		ret = sm5714_chg_update_bits(sm, SM5714_CHG_REG_CNTL1,
++					     SM5714_CHG_CNTL1_ENQ4FET, 0);
++		goto out_unlock;
++	}
++
+ 	typec_mv = sm->typec_mv;
+ 	typec_ma = sm->typec_ma;
+ 	usb_type = sm5714_get_usb_type(sm);
+@@ -539,8 +545,16 @@ static int sm5714_configure_charging(struct sm5714_battery *sm)
+ 
+ 		old_vbus = i2c_smbus_read_byte_data(sm->chg,
+ 						    SM5714_CHG_REG_VBUSCNTL);
++		if (old_vbus < 0) {
++			ret = old_vbus;
++			goto out_unlock;
++		}
+ 		old_fast = i2c_smbus_read_byte_data(sm->chg,
+ 						    SM5714_CHG_REG_CHGCNTL2);
++		if (old_fast < 0) {
++			ret = old_fast;
++			goto out_unlock;
++		}
+ 
+ 		/*
+ 		 * Re-arm the float voltage as well: the charger block loses its
+@@ -669,7 +683,7 @@ int sm5714_battery_set_direct_charge(bool active)
+ 	}
+ 
+ 	if (active) {
+-		if (sm5714_charge_paused(sm)) {
++		if (READ_ONCE(sm->otg_active) || sm5714_charge_paused(sm)) {
+ 			ret = -EBUSY;
+ 			goto out;
+ 		}
+@@ -704,7 +718,7 @@ EXPORT_SYMBOL_GPL(sm5714_battery_set_direct_charge);
+ 
+ /*
+  * Feed VBUS while TCPM owns the source role.  Samsung's downstream charger
+- * driver uses mode 0x7 with a 5.1 V / 900 mA boost setting on this exact
++ * driver uses mode 0x7 with a 5.1 V / 1500 mA boost setting on this exact
+  * board.  Keep that conservative stock limit: it is sufficient for keyboards,
+  * storage and self-powered docks without inventing a larger board budget.
+  *
+@@ -783,8 +797,12 @@ int sm5714_battery_set_otg(bool active)
+ 			SM5714_CHG_CNTL2_MODE_MASK,
+ 			SM5714_CHG_CNTL2_CHARGING);
+ 		if (!ret) {
+-			WRITE_ONCE(sm->otg_active, false);
+ 			ret = sm5714_muic_set_otg_path(sm, false);
++			if (ret)
++				dev_warn(sm->dev,
++					 "failed to restore MUIC path on OTG off: %d\n",
++					 ret);
++			WRITE_ONCE(sm->otg_active, false);
+ 		}
+ 		mutex_unlock(&sm->chg_lock);
+ 
+@@ -1422,9 +1440,12 @@ static void sm5714_poll_work(struct work_struct *work)
+ 
+ 	if (online >= 0 && !!online != sm->last_online) {
+ 		sm->last_online = online;
+-		if (!online)
++		if (!online) {
++			mutex_lock(&sm->chg_lock);
+ 			sm5714_chg_update_bits(sm, SM5714_CHG_REG_CNTL1,
+ 					       SM5714_CHG_CNTL1_ENQ4FET, 0);
++			mutex_unlock(&sm->chg_lock);
++		}
+ 		sm5714_psy_changed(sm, sm->psy_usb);
+ 		/*
+ 		 * UPower keeps a separate battery object.  Wake it as well when
+@@ -1555,7 +1576,7 @@ static ssize_t fast_poll_store(struct device *dev,
+ 
+ 	WRITE_ONCE(sm->fast_poll, enabled);
+ 	if (enabled)
+-		mod_delayed_work(system_wq, &sm->poll_work, 0);
++		mod_delayed_work(system_dfl_wq, &sm->poll_work, 0);
+ 
+ 	return count;
+ }
+@@ -1642,13 +1663,16 @@ static const struct attribute_group sm5714_attr_group = {
+ bool sm5714_battery_fast_charge_enabled(void)
+ {
+ 	struct sm5714_battery *sm;
++	bool enabled;
+ 
+ 	mutex_lock(&sm5714_global_lock);
+ 	sm = sm5714_primary;
++	/* A paused battery path also hands the pack back from the SM5440. */
++	enabled = sm && READ_ONCE(sm->fast_charge) &&
++		  !sm5714_charge_paused(sm);
+ 	mutex_unlock(&sm5714_global_lock);
+ 
+-	/* A paused battery path also hands the pack back from the SM5440. */
+-	return sm && sm->fast_charge && !sm5714_charge_paused(sm);
++	return enabled;
+ }
+ EXPORT_SYMBOL_GPL(sm5714_battery_fast_charge_enabled);
+ 
+@@ -1736,18 +1760,6 @@ static int sm5714_probe(struct i2c_client *client)
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "cannot add sysfs attributes\n");
+ 
+-	ret = 0;
+-	mutex_lock(&sm5714_global_lock);
+-	if (sm5714_primary)
+-		ret = -EBUSY;
+-	else
+-		sm5714_primary = sm;
+-	mutex_unlock(&sm5714_global_lock);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "only one SM5714 is supported\n");
+-	ret = devm_add_action_or_reset(dev, sm5714_clear_primary, sm);
+-	if (ret)
+-		return ret;
+ 
+ 	/* Design capacity is board data; absent monitored-battery, skip it. */
+ 	if (power_supply_get_battery_info(sm->psy_bat, &sm->info))
+@@ -1782,6 +1794,18 @@ static int sm5714_probe(struct i2c_client *client)
+ 	}
+ 
+ 	INIT_DELAYED_WORK(&sm->poll_work, sm5714_poll_work);
++	ret = 0;
++	mutex_lock(&sm5714_global_lock);
++	if (sm5714_primary)
++		ret = -EBUSY;
++	else
++		sm5714_primary = sm;
++	mutex_unlock(&sm5714_global_lock);
++	if (ret)
++		return dev_err_probe(dev, ret, "only one SM5714 is supported\n");
++	ret = devm_add_action_or_reset(dev, sm5714_clear_primary, sm);
++	if (ret)
++		return ret;
+ 	ret = devm_add_action_or_reset(dev, sm5714_cancel_poll, sm);
+ 	if (ret)
+ 		return ret;
+@@ -1805,6 +1829,17 @@ static const struct i2c_device_id sm5714_i2c_id[] = {
+ };
+ MODULE_DEVICE_TABLE(i2c, sm5714_i2c_id);
+ 
++static void sm5714_shutdown(struct i2c_client *client)
++{
++	struct sm5714_battery *sm = i2c_get_clientdata(client);
++
++	if (!sm)
++		return;
++	cancel_delayed_work_sync(&sm->poll_work);
++	if (READ_ONCE(sm->otg_active))
++		sm5714_battery_set_otg(false);
++}
++
+ static struct i2c_driver sm5714_driver = {
+ 	.driver = {
+ 		.name = "sm5714-battery",
+@@ -1812,6 +1847,7 @@ static struct i2c_driver sm5714_driver = {
+ 		.pm = pm_sleep_ptr(&sm5714_pm_ops),
+ 	},
+ 	.probe = sm5714_probe,
++	.shutdown = sm5714_shutdown,
+ 	.id_table = sm5714_i2c_id,
+ };
+ module_i2c_driver(sm5714_driver);

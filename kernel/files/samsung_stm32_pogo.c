@@ -94,6 +94,8 @@ struct samsung_pogo {
 	struct work_struct fw_work;
 	struct mutex lock;
 	struct mutex power_lock;
+	struct mutex irq_lock;
+	struct mutex fw_lock;
 	int data_irq;
 	int connection_irq;
 	DECLARE_BITMAP(keys_down, KEY_MAX + 1);
@@ -523,17 +525,23 @@ static int samsung_pogo_do_firmware_update(struct samsung_pogo *pogo)
 	const struct firmware *firmware;
 	int ret;
 
-	if (!pogo->bootloader_reachable)
+	mutex_lock(&pogo->fw_lock);
+	if (!pogo->bootloader_reachable) {
+		mutex_unlock(&pogo->fw_lock);
 		return -ENODEV;
+	}
 	if (!memcmp(pogo->flash_version, expected_version,
 		    sizeof(expected_version))) {
 		dev_info(dev, "STM32 firmware is already current\n");
+		mutex_unlock(&pogo->fw_lock);
 		return 0;
 	}
 
 	ret = request_firmware(&firmware, STM32_FW_NAME, dev);
-	if (ret)
+	if (ret) {
+		mutex_unlock(&pogo->fw_lock);
 		return ret;
+	}
 	if (firmware->size != STM32_FW_SIZE ||
 	    memcmp(firmware->data + STM32_FW_VERSION_OFFSET,
 		   expected_version, sizeof(expected_version))) {
@@ -551,6 +559,7 @@ static int samsung_pogo_do_firmware_update(struct samsung_pogo *pogo)
 	cancel_delayed_work_sync(&pogo->application_work);
 	mutex_lock(&pogo->lock);
 	ret = samsung_pogo_update_firmware(pogo, firmware);
+	samsung_pogo_unregister_input(pogo);
 	pogo->attached = false;
 	pogo->model = 0;
 	mutex_unlock(&pogo->lock);
@@ -559,6 +568,7 @@ static int samsung_pogo_do_firmware_update(struct samsung_pogo *pogo)
 
 out_release:
 	release_firmware(firmware);
+	mutex_unlock(&pogo->fw_lock);
 	return ret;
 }
 
@@ -1165,7 +1175,6 @@ static irqreturn_t samsung_pogo_irq_thread(int irq, void *data)
 	bool reset = false;
 	int ret;
 
-	pm_wakeup_event(&pogo->client->dev, 1000);
 	mutex_lock(&pogo->lock);
 	ret = pogo->attached ? samsung_pogo_read_event(pogo) : -ENODEV;
 	if (ret && ret != -ENODEV && pogo->powered &&
@@ -1193,14 +1202,18 @@ static irqreturn_t samsung_pogo_irq_thread(int irq, void *data)
 
 static void samsung_pogo_set_data_irq(struct samsung_pogo *pogo, bool enable)
 {
-	if (enable == pogo->data_irq_enabled)
+	mutex_lock(&pogo->irq_lock);
+	if (enable == pogo->data_irq_enabled) {
+		mutex_unlock(&pogo->irq_lock);
 		return;
+	}
 
 	if (enable)
 		enable_irq(pogo->data_irq);
 	else
 		disable_irq(pogo->data_irq);
 	pogo->data_irq_enabled = enable;
+	mutex_unlock(&pogo->irq_lock);
 }
 
 static void samsung_pogo_connection_work(struct work_struct *work)
@@ -1395,6 +1408,8 @@ static int samsung_pogo_probe(struct i2c_client *client)
 	atomic64_set(&pogo->read_retry_release_count, 0);
 	mutex_init(&pogo->lock);
 	mutex_init(&pogo->power_lock);
+	mutex_init(&pogo->irq_lock);
+	mutex_init(&pogo->fw_lock);
 	INIT_DELAYED_WORK(&pogo->connection_work, samsung_pogo_connection_work);
 	INIT_DELAYED_WORK(&pogo->application_work, samsung_pogo_application_work);
 	INIT_WORK(&pogo->fw_work, samsung_pogo_fw_work);
@@ -1435,13 +1450,6 @@ static int samsung_pogo_probe(struct i2c_client *client)
 
 	samsung_pogo_probe_bootloader(pogo);
 
-	if (pogo->bootloader_reachable &&
-	    memcmp(pogo->flash_version, (u8[]){ 0x00, 0x37, 0x00, 0x37 }, 4)) {
-		dev_warn(dev, "STM32 firmware is %*ph (expected V37); queuing auto-update\n",
-			 (int)sizeof(pogo->flash_version), pogo->flash_version);
-		schedule_work(&pogo->fw_work);
-	}
-
 	pogo->data_ready = devm_gpiod_get(dev, "data-ready", GPIOD_IN);
 	if (IS_ERR(pogo->data_ready))
 		return dev_err_probe(dev, PTR_ERR(pogo->data_ready),
@@ -1468,11 +1476,10 @@ static int samsung_pogo_probe(struct i2c_client *client)
 					 * The hard handler preserves short pulses by deciding
 					 * validity before the threaded I2C reader is scheduled.
 					 */
-					IRQF_TRIGGER_LOW | IRQF_ONESHOT,
+					IRQF_TRIGGER_LOW | IRQF_ONESHOT | IRQF_NO_AUTOEN,
 					dev_name(dev), pogo);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to request data-ready IRQ\n");
-	disable_irq(pogo->data_irq);
 	pogo->data_irq_enabled = false;
 
 	pogo->connection_irq = gpiod_to_irq(pogo->connected);
@@ -1499,25 +1506,50 @@ static int samsung_pogo_probe(struct i2c_client *client)
 		}
 	}
 	ret = device_create_file(dev, &dev_attr_firmware_update);
-	if (ret)
-		return dev_err_probe(dev, ret,
-				     "failed to create firmware update control\n");
+	if (ret) {
+		dev_err_probe(dev, ret,
+			      "failed to create firmware update control\n");
+		goto err_wake;
+	}
 	ret = device_create_file(dev, &dev_attr_diagnostics);
-	if (ret)
-		return dev_err_probe(dev, ret,
-				     "failed to create diagnostics\n");
+	if (ret) {
+		dev_err_probe(dev, ret,
+			      "failed to create diagnostics\n");
+		goto err_fw_attr;
+	}
 	ret = device_create_file(dev, &dev_attr_event_poll);
-	if (ret)
-		return dev_err_probe(dev, ret,
-				     "failed to create event poll control\n");
+	if (ret) {
+		dev_err_probe(dev, ret,
+			      "failed to create event poll control\n");
+		goto err_diag_attr;
+	}
 	dev_info(dev, "STM32 pogo controller ready (connected=%d, data-ready=%d)\n",
 		 gpiod_get_value_cansleep(pogo->connected),
 		 gpiod_get_value_cansleep(pogo->data_ready));
+
+	if (pogo->bootloader_reachable &&
+	    memcmp(pogo->flash_version, (u8[]){ 0x00, 0x37, 0x00, 0x37 }, 4)) {
+		dev_warn(dev, "STM32 firmware is %*ph (expected V37); queuing auto-update\n",
+			 (int)sizeof(pogo->flash_version), pogo->flash_version);
+		schedule_work(&pogo->fw_work);
+	}
 
 	/* Register the input device only if the physical connection is present. */
 	mod_delayed_work(system_dfl_wq, &pogo->connection_work, 0);
 
 	return 0;
+
+err_diag_attr:
+	device_remove_file(dev, &dev_attr_diagnostics);
+err_fw_attr:
+	device_remove_file(dev, &dev_attr_firmware_update);
+err_wake:
+	if (pogo->wake_enabled) {
+		disable_irq_wake(pogo->connection_irq);
+		pogo->wake_enabled = false;
+	}
+	device_init_wakeup(dev, false);
+	return ret;
 }
 
 static void samsung_pogo_remove(struct i2c_client *client)
@@ -1527,9 +1559,10 @@ static void samsung_pogo_remove(struct i2c_client *client)
 	device_remove_file(&client->dev, &dev_attr_firmware_update);
 	device_remove_file(&client->dev, &dev_attr_diagnostics);
 	device_remove_file(&client->dev, &dev_attr_event_poll);
+	disable_irq(pogo->connection_irq);
+	cancel_work_sync(&pogo->fw_work);
 	cancel_delayed_work_sync(&pogo->connection_work);
 	cancel_delayed_work_sync(&pogo->application_work);
-	cancel_work_sync(&pogo->fw_work);
 	if (pogo->wake_enabled)
 		disable_irq_wake(pogo->connection_irq);
 	samsung_pogo_set_data_irq(pogo, false);
@@ -1544,6 +1577,8 @@ static int samsung_pogo_suspend(struct device *dev)
 {
 	struct samsung_pogo *pogo = dev_get_drvdata(dev);
 
+	disable_irq(pogo->connection_irq);
+	flush_work(&pogo->fw_work);
 	cancel_delayed_work_sync(&pogo->connection_work);
 	cancel_delayed_work_sync(&pogo->application_work);
 	samsung_pogo_set_data_irq(pogo, false);
@@ -1579,6 +1614,7 @@ static int samsung_pogo_resume(struct device *dev)
 		mod_delayed_work(system_dfl_wq, &pogo->connection_work, 0);
 	}
 	mutex_unlock(&pogo->lock);
+	enable_irq(pogo->connection_irq);
 
 	return 0;
 }

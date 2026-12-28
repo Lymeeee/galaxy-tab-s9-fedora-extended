@@ -78,6 +78,7 @@ struct sm5714_usbpd {
 	struct device *dev;
 	struct regmap *regmap;
 	struct mutex lock;
+	spinlock_t irq_lock;
 	struct tcpc_dev tcpc;
 	struct tcpm_port *port;
 	struct fwnode_handle *connector;
@@ -151,38 +152,37 @@ static void sm5714_usbpd_cc_resync_work(struct work_struct *work)
 		return;
 
 	if (!regmap_read(sm->regmap, SM5714_REG_CC_STATUS, &cc)) {
+		bool recovery;
+
 		dev_info(sm->dev, "resynchronizing TCPM, CC status 0x%02x\n",
 			 cc);
-		if (sm->cc_reset_recovery_pending) {
-			sm->cc_reset_recovery_pending = false;
-			if (!cc) {
-				dev_warn(sm->dev,
-					 "CC status stuck at 0x00 after CC reset; kickstarting Sink->DRP\n");
-				mutex_lock(&sm->lock);
-				if (!sm->removing && !sm->suspended &&
-				    !sm->quiet) {
-					regmap_write(sm->regmap,
-						     SM5714_REG_CC_CNTL1, 0x45);
-					regmap_write(sm->regmap,
-						     SM5714_REG_CC_CNTL3, 0x82);
-					msleep(100);
-					if (regmap_read(sm->regmap,
-							SM5714_REG_CC_STATUS,
-							&cc) ||
-					    (cc & SM5714_CC_ATTACH_MASK) !=
-					    SM5714_CC_ATTACH_SOURCE) {
-						regmap_write(sm->regmap,
-							     SM5714_REG_CC_CNTL1,
-							     0x40);
-						regmap_write(sm->regmap,
-							     SM5714_REG_CC_CNTL3,
-							     0x80);
-					}
-				}
-				mutex_unlock(&sm->lock);
+		mutex_lock(&sm->lock);
+		recovery = sm->cc_reset_recovery_pending;
+		sm->cc_reset_recovery_pending = false;
+		if (recovery && !cc && !READ_ONCE(sm->removing) &&
+		    !READ_ONCE(sm->suspended) && !READ_ONCE(sm->quiet)) {
+			dev_warn(sm->dev,
+				 "CC status stuck at 0x00 after CC reset; kickstarting Sink->DRP\n");
+			regmap_write(sm->regmap, SM5714_REG_CC_CNTL1, 0x45);
+			regmap_write(sm->regmap, SM5714_REG_CC_CNTL3, 0x82);
+			msleep(100);
+			if (regmap_read(sm->regmap, SM5714_REG_CC_STATUS,
+					&cc) ||
+			    (cc & SM5714_CC_ATTACH_MASK) !=
+			    SM5714_CC_ATTACH_SOURCE) {
+				if (regmap_write(sm->regmap,
+						 SM5714_REG_CC_CNTL1, 0x40) ||
+				    regmap_write(sm->regmap,
+						 SM5714_REG_CC_CNTL3, 0x80))
+					dev_warn(sm->dev,
+						 "failed to restore DRP after kickstart\n");
 			}
 		}
+		mutex_unlock(&sm->lock);
 	}
+	if (READ_ONCE(sm->removing) || READ_ONCE(sm->suspended) ||
+	    READ_ONCE(sm->quiet))
+		return;
 	tcpm_cc_change(sm->port);
 	tcpm_vbus_change(sm->port);
 }
@@ -652,8 +652,12 @@ static int sm5714_usbpd_set_pd_rx(struct tcpc_dev *tcpc, bool on)
 
 	mutex_lock(&sm->lock);
 	if (on && !regmap_read(sm->regmap, SM5714_REG_PD_STATE3, &state3) &&
-	    (state3 & 0x06))
-		sm5714_usbpd_protocol_layer_reset(sm);
+	    (state3 & 0x06)) {
+		ret = sm5714_usbpd_protocol_layer_reset(sm);
+		if (ret)
+			dev_warn(sm->dev, "protocol layer reset failed: %d\n",
+				 ret);
+	}
 	ret = regmap_write(sm->regmap, SM5714_REG_PD_CNTL1,
 			   on ? 0x08 : 0x00);
 	mutex_unlock(&sm->lock);
@@ -675,26 +679,18 @@ static int sm5714_usbpd_set_roles(struct tcpc_dev *tcpc, bool attached,
 				  enum typec_data_role data)
 {
 	struct sm5714_usbpd *sm = tcpc_to_sm5714(tcpc);
-	unsigned int val;
-	int ret;
+	unsigned int val = 0;
 
-	if (sm->quiet)
+	if (READ_ONCE(sm->quiet))
 		return 0;
-
-	ret = regmap_read(sm->regmap, SM5714_REG_PD_CNTL2, &val);
-	if (ret)
-		return ret;
 
 	if (role == TYPEC_SOURCE)
 		val |= BIT(1);
-	else
-		val &= ~BIT(1);
 	if (data == TYPEC_HOST)
 		val |= BIT(0);
-	else
-		val &= ~BIT(0);
 
-	return regmap_write(sm->regmap, SM5714_REG_PD_CNTL2, val);
+	return regmap_update_bits(sm->regmap, SM5714_REG_PD_CNTL2,
+				  GENMASK(1, 0), val);
 }
 
 static int sm5714_usbpd_transmit(struct tcpc_dev *tcpc,
@@ -752,20 +748,23 @@ out:
 	return ret;
 }
 
-static void sm5714_usbpd_receive(struct sm5714_usbpd *sm)
+static bool sm5714_usbpd_receive(struct sm5714_usbpd *sm,
+				 struct pd_message *out_msg,
+				 enum tcpm_transmit_type *out_sop)
 {
 	struct pd_message msg = {};
 	enum tcpm_transmit_type sop;
 	unsigned int origin;
 	unsigned int status;
 	unsigned int count;
+	bool valid = false;
 	u8 type;
 	int ret;
 
 	ret = regmap_bulk_read(sm->regmap, SM5714_REG_RX_HEADER,
 			       &msg.header, sizeof(msg.header));
 	if (ret)
-		return;
+		return false;
 	count = pd_header_cnt_le(msg.header);
 	if (count > PD_MAX_PAYLOAD)
 		goto acknowledge;
@@ -815,14 +814,23 @@ static void sm5714_usbpd_receive(struct sm5714_usbpd *sm)
 				 "Source-to-Sink PR_SWAP: CC hold released\n");
 		}
 	}
-	tcpm_pd_receive(sm->port, &msg, sop);
+	*out_msg = msg;
+	*out_sop = sop;
+	valid = true;
 
 acknowledge:
 	regmap_write(sm->regmap, SM5714_REG_RX_BUF, 0x80);
+	return valid;
 }
 
 static int sm5714_usbpd_handle_interrupts(struct sm5714_usbpd *sm)
 {
+	struct pd_message rx_msg = {};
+	enum tcpm_transmit_type rx_sop = TCPC_TX_SOP;
+	enum tcpm_transmit_status tx_status = TCPC_TX_SUCCESS;
+	bool has_rx = false;
+	bool has_tx = false;
+	bool has_hrst = false;
 	u8 intr[5];
 	int ret;
 
@@ -833,31 +841,42 @@ static int sm5714_usbpd_handle_interrupts(struct sm5714_usbpd *sm)
 		goto out;
 
 	if (intr[3] & SM5714_INT4_RX_DONE)
-		sm5714_usbpd_receive(sm);
-	if (intr[3] & SM5714_INT4_TX_DONE)
-		tcpm_pd_transmit_complete(sm->port, TCPC_TX_SUCCESS);
-	else if (intr[3] & SM5714_INT4_HCRST_DONE) {
+		has_rx = sm5714_usbpd_receive(sm, &rx_msg, &rx_sop);
+	if (intr[3] & SM5714_INT4_TX_DONE) {
+		has_tx = true;
+		tx_status = TCPC_TX_SUCCESS;
+	} else if (intr[3] & SM5714_INT4_HCRST_DONE) {
 		sm5714_usbpd_protocol_layer_reset(sm);
-		tcpm_pd_transmit_complete(sm->port, TCPC_TX_SUCCESS);
-	} else if (intr[3] & SM5714_INT4_TX_DISCARD)
-		tcpm_pd_transmit_complete(sm->port, TCPC_TX_DISCARDED);
-	else if (intr[3] & SM5714_INT4_TX_SOP_ERR)
-		tcpm_pd_transmit_complete(sm->port, TCPC_TX_FAILED);
+		has_tx = true;
+		tx_status = TCPC_TX_SUCCESS;
+	} else if (intr[3] & SM5714_INT4_TX_DISCARD) {
+		has_tx = true;
+		tx_status = TCPC_TX_DISCARDED;
+	} else if (intr[3] & SM5714_INT4_TX_SOP_ERR) {
+		has_tx = true;
+		tx_status = TCPC_TX_FAILED;
+	}
 	if (intr[3] & SM5714_INT4_HRST_RX) {
 		sm->pr_swap_src_to_snk = false;
 		sm->pr_swap_snk_to_src = false;
 		sm5714_usbpd_set_cc_hold(sm, 0);
 		sm5714_usbpd_protocol_layer_reset(sm);
-		tcpm_pd_hard_reset(sm->port);
+		has_hrst = true;
 	}
+	if (intr[0] & (SM5714_INT1_ATTACH | SM5714_INT1_VBUS_POK))
+		sm->cc_reset_recovery_pending = false;
 out:
 	mutex_unlock(&sm->lock);
 
 	if (ret)
 		return ret;
 
-	if (intr[0] & (SM5714_INT1_ATTACH | SM5714_INT1_VBUS_POK))
-		sm->cc_reset_recovery_pending = false;
+	if (has_rx)
+		tcpm_pd_receive(sm->port, &rx_msg, rx_sop);
+	if (has_tx)
+		tcpm_pd_transmit_complete(sm->port, tx_status);
+	if (has_hrst)
+		tcpm_pd_hard_reset(sm->port);
 
 	if (intr[0] & (SM5714_INT1_ATTACH | SM5714_INT1_DETACH) ||
 	    intr[1] & SM5714_INT2_SRC_ADV)
@@ -910,8 +929,10 @@ static void sm5714_usbpd_irq_retry_work(struct work_struct *work)
 	struct sm5714_usbpd *sm =
 		container_of(to_delayed_work(work), struct sm5714_usbpd,
 			     irq_retry_work);
+	unsigned long flags;
+	bool do_enable = false;
 
-	if (sm->removing || sm->suspended)
+	if (READ_ONCE(sm->removing) || READ_ONCE(sm->suspended))
 		return;
 
 	if (sm5714_usbpd_handle_interrupts(sm)) {
@@ -929,11 +950,15 @@ static void sm5714_usbpd_irq_retry_work(struct work_struct *work)
 		sm->pending_init = false;
 	}
 
-	sm->quiet = false;
+	spin_lock_irqsave(&sm->irq_lock, flags);
+	WRITE_ONCE(sm->quiet, false);
 	if (sm->irq_masked) {
 		sm->irq_masked = false;
-		enable_irq(sm->irq);
+		do_enable = true;
 	}
+	spin_unlock_irqrestore(&sm->irq_lock, flags);
+	if (do_enable)
+		enable_irq(sm->irq);
 
 	/*
 	 * Force one TCPM re-read even if the latched interrupt block was
@@ -947,10 +972,12 @@ static void sm5714_usbpd_irq_retry_work(struct work_struct *work)
 static irqreturn_t sm5714_usbpd_irq(int irq, void *data)
 {
 	struct sm5714_usbpd *sm = data;
+	unsigned long flags;
 
-	if (sm->removing)
+	if (READ_ONCE(sm->removing))
 		return IRQ_HANDLED;
 
+	spin_lock_irqsave(&sm->irq_lock, flags);
 	if (sm->quiet || sm->suspended) {
 		/*
 		 * The tablet is suspended or resuming, with or without a
@@ -962,8 +989,10 @@ static irqreturn_t sm5714_usbpd_irq(int irq, void *data)
 			sm->irq_masked = true;
 			disable_irq_nosync(sm->irq);
 		}
+		spin_unlock_irqrestore(&sm->irq_lock, flags);
 		return IRQ_HANDLED;
 	}
+	spin_unlock_irqrestore(&sm->irq_lock, flags);
 
 	if (sm5714_usbpd_handle_interrupts(sm)) {
 		/*
@@ -972,10 +1001,12 @@ static irqreturn_t sm5714_usbpd_irq(int irq, void *data)
 		 * line cannot be acknowledged, so mask it here and retry from
 		 * process context once the bus is usable again.
 		 */
+		spin_lock_irqsave(&sm->irq_lock, flags);
 		if (!sm->irq_masked) {
 			sm->irq_masked = true;
 			disable_irq_nosync(sm->irq);
 		}
+		spin_unlock_irqrestore(&sm->irq_lock, flags);
 		schedule_delayed_work(&sm->irq_retry_work,
 				      msecs_to_jiffies(50));
 	}
@@ -989,6 +1020,9 @@ static int sm5714_usbpd_suspend(struct device *dev)
 	enum typec_cc_status cc1 = TYPEC_CC_RD, cc2 = TYPEC_CC_RD;
 	unsigned int status;
 	bool attached;
+	unsigned long flags;
+	bool need_drain;
+	bool do_enable = false;
 	bool allow_wake;
 	int limit;
 	int ret;
@@ -998,7 +1032,10 @@ static int sm5714_usbpd_suspend(struct device *dev)
 	 * the bus.  A GPIO/PMIC wake IRQ can fire before the I2C parent has
 	 * resumed, and that early transfer is what wedges the resume.
 	 */
-	sm->suspended = true;
+	spin_lock_irqsave(&sm->irq_lock, flags);
+	WRITE_ONCE(sm->suspended, true);
+	need_drain = sm->quiet || sm->irq_masked;
+	spin_unlock_irqrestore(&sm->irq_lock, flags);
 
 	/*
 	 * Do not let deferred bus work survive into the sleep window.  A
@@ -1007,15 +1044,18 @@ static int sm5714_usbpd_suspend(struct device *dev)
 	 */
 	cancel_delayed_work_sync(&sm->irq_retry_work);
 	cancel_delayed_work_sync(&sm->cc_resync_work);
-	if ((sm->quiet || sm->irq_masked) &&
-	    !sm5714_usbpd_handle_interrupts(sm)) {
-		sm->quiet = false;
+	if (need_drain && !sm5714_usbpd_handle_interrupts(sm)) {
 		if (sm->pending_init && !sm5714_usbpd_hw_init(sm))
 			sm->pending_init = false;
+		spin_lock_irqsave(&sm->irq_lock, flags);
+		WRITE_ONCE(sm->quiet, false);
 		if (sm->irq_masked) {
 			sm->irq_masked = false;
-			enable_irq(sm->irq);
+			do_enable = true;
 		}
+		spin_unlock_irqrestore(&sm->irq_lock, flags);
+		if (do_enable)
+			enable_irq(sm->irq);
 	}
 
 	ret = regmap_read(sm->regmap, SM5714_REG_STATUS1, &status);
@@ -1041,8 +1081,10 @@ static int sm5714_usbpd_suspend(struct device *dev)
 				  sm5714_battery_is_otg_active();
 	}
 
+	spin_lock_irqsave(&sm->irq_lock, flags);
 	allow_wake = device_may_wakeup(dev) && !attached &&
 		     !sm->quiet && !sm->irq_masked && !sm->pending_init;
+	spin_unlock_irqrestore(&sm->irq_lock, flags);
 
 	if (allow_wake) {
 		if (!sm->wake_armed) {
@@ -1078,37 +1120,45 @@ static int sm5714_usbpd_suspend(struct device *dev)
 		sm->cached_cc2 = cc2;
 	}
 
-	sm->quiet = true;
+	spin_lock_irqsave(&sm->irq_lock, flags);
+	WRITE_ONCE(sm->quiet, true);
+	spin_unlock_irqrestore(&sm->irq_lock, flags);
 	return 0;
 }
 
 static int sm5714_usbpd_resume(struct device *dev)
 {
 	struct sm5714_usbpd *sm = dev_get_drvdata(dev);
+	unsigned long flags;
+	bool was_quiet, was_masked;
 
 	/*
 	 * The I2C parent has resumed before this callback, so the bus is
 	 * usable again.  Any IRQ that arrived before this point only masked
 	 * the line; schedule its latched event now.
 	 */
-	sm->suspended = false;
+	spin_lock_irqsave(&sm->irq_lock, flags);
+	WRITE_ONCE(sm->suspended, false);
+	was_quiet = sm->quiet;
+	was_masked = sm->irq_masked;
+	spin_unlock_irqrestore(&sm->irq_lock, flags);
 
 	if (sm->wake_armed) {
 		sm->wake_armed = false;
 		disable_irq_wake(sm->irq);
 	}
 
-	if (sm->quiet) {
+	if (was_quiet) {
 		/*
 		 * The controller was quiet for the sleep window.  Let the
 		 * system finish resuming before touching the bus; the retry
 		 * work clears the latched event, drops ->quiet and enables the
 		 * IRQ.
 		 */
-		mod_delayed_work(system_wq, &sm->irq_retry_work,
+		mod_delayed_work(system_dfl_wq, &sm->irq_retry_work,
 				 msecs_to_jiffies(1500));
-	} else if (sm->irq_masked) {
-		mod_delayed_work(system_wq, &sm->irq_retry_work,
+	} else if (was_masked) {
+		mod_delayed_work(system_dfl_wq, &sm->irq_retry_work,
 				 msecs_to_jiffies(10));
 	}
 
@@ -1166,15 +1216,19 @@ int sm5714_usbpd_reset_cc_source(void)
 	regmap_write(sm->regmap, SM5714_REG_RX_BUF_ST, 0x10);
 	ret = regmap_write(sm->regmap, SM5714_REG_CC_CNTL1, 0x49);
 	if (ret)
-		goto out_unlock;
+		goto err_restore_drp;
 	ret = regmap_write(sm->regmap, SM5714_REG_CC_CNTL3, 0x81);
 	if (ret)
-		goto out_unlock;
+		goto err_restore_drp;
 	msleep(200);
 	ret = regmap_write(sm->regmap, SM5714_REG_CC_CNTL3, 0x88);
 	if (ret)
-		goto out_unlock;
+		goto err_restore_drp;
 	msleep(100);
+	goto out_unlock;
+err_restore_drp:
+	regmap_write(sm->regmap, SM5714_REG_CC_CNTL1, 0x40);
+	regmap_write(sm->regmap, SM5714_REG_CC_CNTL3, 0x80);
 out_unlock:
 	mutex_unlock(&sm->lock);
 
@@ -1196,16 +1250,22 @@ out_unlock:
 		 */
 		msleep(50);
 		mutex_lock(&sm->lock);
-		if (!sm->removing && !sm->suspended && !sm->quiet &&
+		if (!READ_ONCE(sm->removing) && !READ_ONCE(sm->suspended) &&
+		    !READ_ONCE(sm->quiet) &&
 		    !regmap_read(sm->regmap, SM5714_REG_CC_CNTL3, &cc_cntl3) &&
 		    (cc_cntl3 & BIT(3))) {
-			regmap_write(sm->regmap, SM5714_REG_CC_CNTL1, 0x45);
-			regmap_write(sm->regmap, SM5714_REG_CC_CNTL3, 0x82);
+			if (regmap_write(sm->regmap, SM5714_REG_CC_CNTL1, 0x45) ||
+			    regmap_write(sm->regmap, SM5714_REG_CC_CNTL3, 0x82))
+				dev_warn(sm->dev,
+					 "failed to pulse DRP comparators after CC reset\n");
 			msleep(50);
-			regmap_write(sm->regmap, SM5714_REG_CC_CNTL1, 0x40);
-			regmap_write(sm->regmap, SM5714_REG_CC_CNTL3, 0x80);
-			dev_info(sm->dev,
-				 "restored SM5714 DRP comparators after CC reset\n");
+			if (regmap_write(sm->regmap, SM5714_REG_CC_CNTL1, 0x40) ||
+			    regmap_write(sm->regmap, SM5714_REG_CC_CNTL3, 0x80))
+				dev_warn(sm->dev,
+					 "failed to restore DRP comparators after CC reset\n");
+			else
+				dev_info(sm->dev,
+					 "restored SM5714 DRP comparators after CC reset\n");
 		}
 		sm->cc_reset_recovery_pending = true;
 		mutex_unlock(&sm->lock);
@@ -1241,6 +1301,7 @@ static int sm5714_usbpd_probe(struct i2c_client *client)
 	if (IS_ERR(sm->regmap))
 		return PTR_ERR(sm->regmap);
 	mutex_init(&sm->lock);
+	spin_lock_init(&sm->irq_lock);
 	INIT_DELAYED_WORK(&sm->cc_resync_work, sm5714_usbpd_cc_resync_work);
 	INIT_DELAYED_WORK(&sm->otg_det_work, sm5714_usbpd_otg_det_work);
 	INIT_DELAYED_WORK(&sm->irq_retry_work, sm5714_usbpd_irq_retry_work);
@@ -1387,17 +1448,13 @@ static void sm5714_usbpd_remove(struct i2c_client *client)
 		sm5714_usbpd_inst = NULL;
 	mutex_unlock(&sm5714_usbpd_inst_lock);
 
-	sm->removing = true;
-	synchronize_irq(sm->irq);
+	WRITE_ONCE(sm->removing, true);
+	disable_irq(sm->irq);
 	cancel_delayed_work_sync(&sm->cc_resync_work);
 	cancel_delayed_work_sync(&sm->otg_det_work);
 	cancel_delayed_work_sync(&sm->irq_retry_work);
 	if (sm->otg_det_gpio)
 		gpiod_set_value_cansleep(sm->otg_det_gpio, 0);
-	if (sm->irq_masked) {
-		sm->irq_masked = false;
-		enable_irq(sm->irq);
-	}
 	if (sm->wake_armed) {
 		sm->wake_armed = false;
 		disable_irq_wake(sm->irq);

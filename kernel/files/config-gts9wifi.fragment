@@ -149,7 +149,7 @@ CONFIG_TOUCHSCREEN_WACOM_WEZ01=y
 CONFIG_PSTORE=y
 CONFIG_PSTORE_RAM=y
 CONFIG_PSTORE_CONSOLE=y
-CONFIG_PSTORE_PMSG=y
+# CONFIG_PSTORE_PMSG is not set
 
 # Adreno 740 GPU bring-up.  gpucc built-in gives the GPU SMMU (3da0000) and the
 # GMU their clocks so they stop failing probe with -110.  drm/msm is built-in
@@ -271,7 +271,9 @@ CONFIG_TYPEC_MUX_PS5169=y
 CONFIG_MEDIA_SUPPORT=y
 CONFIG_VIDEO_DEV=y
 CONFIG_SM_VIDEOCC_8550=y
-CONFIG_VIDEO_QCOM_IRIS=y
+# Keep iris modular so udev loads it once rootfs (and qcom/vpu/vpu30_4v.mbn)
+# is mounted, avoiding early-boot -ENOENT firmware load failures.
+CONFIG_VIDEO_QCOM_IRIS=m
 
 # Linux 7.4 removed the legacy C Binder driver; CONFIG_ANDROID_BINDER_IPC now
 # requires Rust, and the EL721 fingerprint stack (ctxmgr) depends on
