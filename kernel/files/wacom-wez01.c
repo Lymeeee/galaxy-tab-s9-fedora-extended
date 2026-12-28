@@ -350,17 +350,23 @@ static void wacom_wez01_charge_work(struct work_struct *work)
 		w->charge_stage = 2;
 	}
 
+	if (READ_ONCE(w->charge_status) == POWER_SUPPLY_STATUS_FULL)
+		return;
+
 	ret = wacom_wez01_send(w, WEZ01_CMD_GARAGE_STATUS);
 	if (ret)
 		dev_warn(&w->client->dev,
 			 "could not query S Pen charge state: %d\n", ret);
-	mod_delayed_work(system_wq, &w->charge_work,
-			 msecs_to_jiffies(WEZ01_CHARGE_STATUS_PERIOD_MS));
+	if (READ_ONCE(w->charge_status) != POWER_SUPPLY_STATUS_FULL)
+		mod_delayed_work(system_wq, &w->charge_work,
+				 msecs_to_jiffies(WEZ01_CHARGE_STATUS_PERIOD_MS));
 }
 
 static bool wacom_wez01_handle_garage_reply(struct wacom_wez01 *w,
 					    const u8 *data)
 {
+	int old_status;
+	int new_status;
 	u8 charge_state;
 
 	if ((data[0] & 0x0f) != WEZ01_PKT_REPLY ||
@@ -368,7 +374,9 @@ static bool wacom_wez01_handle_garage_reply(struct wacom_wez01 *w,
 		return false;
 
 	charge_state = data[2] & 0x0f;
-	WRITE_ONCE(w->charge_status, wacom_wez01_charge_status(charge_state));
+	old_status = READ_ONCE(w->charge_status);
+	new_status = wacom_wez01_charge_status(charge_state);
+	WRITE_ONCE(w->charge_status, new_status);
 	if (!w->garage_logged ||
 	    w->last_logged_docked != READ_ONCE(w->docked) ||
 	    w->last_logged_charge_state != charge_state) {
@@ -383,7 +391,10 @@ static bool wacom_wez01_handle_garage_reply(struct wacom_wez01 *w,
 			"S Pen garage reply: docked=%u charge-state=%u\n",
 			READ_ONCE(w->docked), charge_state);
 	}
-	wacom_wez01_notify_garage(w);
+	if (new_status == POWER_SUPPLY_STATUS_FULL)
+		cancel_delayed_work(&w->charge_work);
+	if (new_status != old_status)
+		wacom_wez01_notify_garage(w);
 	return true;
 }
 
