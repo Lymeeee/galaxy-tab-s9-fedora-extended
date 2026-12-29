@@ -45,6 +45,7 @@ PANEL_ACL_NODE = '/sys/class/backlight/ae94000.dsi.0/acl_mode'
 PANEL_ACL_CONF = '/var/lib/gts9wifi/panel-acl-mode'
 ADAPTIVE_VRR_CONF = '/var/lib/gts9wifi/adaptive-vrr'
 CAMERA_AUTO_FLASH_CONF = '/var/lib/gts9wifi/camera-auto-flash'
+SPEAKER_PROTECTION_CONF = '/var/lib/gts9wifi/speaker-protection'
 WIFI_REGDOM_CONF = '/var/lib/gts9wifi/wifi-regdom'
 WIFI_REGDOM_PRESETS = [
     ('auto', '自动（跟随路由器 802.11d）'),
@@ -984,6 +985,39 @@ class Settings(Adw.Application):
         self.action_row(applications, '重载扬声器调音',
             '应用对内置调音配置的修改，或恢复默认调音。',
             '重载', self.reload_speaker_eq)
+        spk_prot_on = (read(SPEAKER_PROTECTION_CONF) or '1').strip().lower() not in ('0', 'false', 'off', 'no')
+        spk_prot_row = Adw.SwitchRow(
+            title='扬声器硬件保护（CS35L45 DSP1）',
+            subtitle='默认开启，加载功放 DSP1 保护固件与原厂校准限制振幅；关闭后切为 I2S 直通（休眠唤醒不再重载 DSP1，请避免长时间满音量）。',
+            active=spk_prot_on)
+        spk_prot_guard = {'busy': False}
+
+        def on_spk_prot_toggled(row, _pspec):
+            if spk_prot_guard['busy']:
+                return
+            want = '1' if row.get_active() else '0'
+            spk_prot_guard['busy'] = True
+            row.set_sensitive(False)
+
+            def worker():
+                result = run(['pkexec', HW_TOGGLE, 'speaker-protection', want], timeout=60)
+                GLib.idle_add(finish, result)
+
+            def finish(result):
+                spk_prot_guard['busy'] = False
+                row.set_sensitive(True)
+                if result is None or result.returncode != 0:
+                    spk_prot_guard['busy'] = True
+                    cur = (read(SPEAKER_PROTECTION_CONF) or '1').strip().lower() not in ('0', 'false', 'off', 'no')
+                    row.set_active(cur)
+                    spk_prot_guard['busy'] = False
+                    self.alert('无法切换扬声器硬件保护', '需要 root 授权，或声卡正忙。')
+                return False
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        spk_prot_row.connect('notify::active', on_spk_prot_toggled)
+        applications.add(spk_prot_row)
         self.show_direct_row = Adw.SwitchRow(
             title='显示 CS35L45 Direct 调试输出',
             subtitle='默认隐藏底层直通声卡以防误切导致 100% 爆音；仅调试硬件时开启。',

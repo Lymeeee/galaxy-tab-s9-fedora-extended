@@ -13,12 +13,30 @@
 set -u
 
 RESUME_MODE=0
-if [ "${1:-}" = "--resume" ]; then
-	RESUME_MODE=1
-fi
+ACTION="apply"
+case "${1:-}" in
+	--resume)
+		RESUME_MODE=1
+		;;
+	--disable)
+		ACTION="disable"
+		;;
+	--enable)
+		ACTION="enable"
+		;;
+esac
 
+PROTECTION_CONF="/var/lib/gts9wifi/speaker-protection"
 CAL_DIR="/var/lib/gts9wifi/speaker-cal"
 CAL_FILES="temp_cal rdc_cal rdc_cal_r rdc_cal_b rdc_cal_br vsc_cal vsc_cal_r vsc_cal_b vsc_cal_br isc_cal isc_cal_r isc_cal_b isc_cal_br"
+
+protection_disabled() {
+	[ -r "$PROTECTION_CONF" ] || return 1
+	case "$(tr -d ' \t\r\n' < "$PROTECTION_CONF" 2>/dev/null)" in
+		0|off|false|no) return 0 ;;
+	esac
+	return 1
+}
 
 for f in cs35l45-dsp1-spk-prot.wmfw cs35l45-dsp1-spk-prot.bin; do
 	[ -e "/lib/firmware/$f" ] && continue
@@ -112,12 +130,34 @@ run_pass() {
 		return 0
 	fi
 
+	if [ "$ACTION" = "disable" ] || { [ "$ACTION" = "apply" ] && protection_disabled; }; then
+		disable_amp "Front Left"  ASP_RX1
+		disable_amp "Front Right" ASP_RX2
+		disable_amp "Rear Left"   ASP_RX1
+		disable_amp "Rear Right"  ASP_RX2
+		return 0
+	fi
+
 	TEMP=$(read_u24 "$CAL_DIR/temp_cal" 2>/dev/null || true)
 
 	apply_amp "Front Left"  ASP_RX1 ""
 	apply_amp "Front Right" ASP_RX2 "_r"
 	apply_amp "Rear Left"   ASP_RX1 "_b"
 	apply_amp "Rear Right"  ASP_RX2 "_br"
+}
+
+disable_amp() {
+	amp="$1"
+	fallback_slot="$2"
+
+	# Preserve current orientation-aware ASP slot when toggling live.
+	cur_slot=$(amixer -c "$CARD" sget "$amp DSP_RX1 Source" 2>/dev/null \
+		| sed -n "s/.*Item0: '\(ASP_RX[12]\)'.*/\1/p" | head -n 1)
+	[ -n "$cur_slot" ] || cur_slot="$fallback_slot"
+
+	amixer -c "$CARD" cset name="$amp Amplifier Mode" SPK >/dev/null 2>&1 || true
+	amixer -c "$CARD" cset name="$amp DACPCM Source" "$cur_slot" >/dev/null 2>&1 || true
+	amixer -c "$CARD" cset name="$amp DSP1 Preload Switch" off >/dev/null 2>&1 || true
 }
 
 apply_amp() {
@@ -201,6 +241,8 @@ if [ "$RESUME_MODE" -eq 1 ]; then
 		break
 	done
 else
-	cache_cal_from_secefs
+	if [ "$ACTION" != "disable" ] && ! protection_disabled; then
+		cache_cal_from_secefs
+	fi
 	run_pass
 fi

@@ -11,9 +11,15 @@ UNIT=gts9wifi-speaker-protection-resume.service
 PENDING=/run/gts9wifi-speaker-protection-resume.pending
 RUNNING=/run/gts9wifi-speaker-protection-resume.running
 LOCK=/run/gts9wifi-speaker-protection-resume.lock
+PROTECTION_CONF=/var/lib/gts9wifi/speaker-protection
 
 case "${1:-}" in
 post)
+	if [ -r "$PROTECTION_CONF" ]; then
+		case "$(tr -d ' \t\r\n' < "$PROTECTION_CONF" 2>/dev/null)" in
+			0|off|false|no) exit 0 ;;
+		esac
+	fi
 	i=0
 	while [ "$i" -lt 10 ]; do
 		if (

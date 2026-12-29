@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.28
+Version:        0.18.29
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -455,6 +455,13 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Tue Dec 29 2026 Lymeeee <mr_xunyu@163.com> - 0.18.29-1
+- gts9wifi-settings / gts9wifi-hardware-toggle / gts9wifi-speaker-protection:
+  add a persistent toggle in Tab9 Settings (配置 -> 应用与音效) to enable or
+  disable CS35L45 Halo DSP1 hardware speaker protection. Disabling switches
+  all four amps to direct ASP_RX1/ASP_RX2 bypass (preserving current screen
+  orientation), unloads DSP1 preload, and skips DSP1 reload on boot/resume.
+
 * Mon Dec 28 2026 Lymeeee <mr_xunyu@163.com> - 0.18.28-1
 - pipewire: drop 91-gts9wifi-mic-aec.conf; module-echo-cancel in monitor.mode
   still activates its shared node.group (and the internal DMIC + GNOME mic

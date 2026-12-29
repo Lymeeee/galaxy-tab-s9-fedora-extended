@@ -9,6 +9,7 @@
 #   display-acl <0|1|2|3>
 #   camera-auto-flash <0|1>
 #   camera-awb <front|rear> <rGainScale> <bGainScale> <maxBlueGain>
+#   speaker-protection <0|1>
 
 set -eu
 
@@ -141,6 +142,25 @@ EOF
 		chmod 0664 /var/lib/gts9wifi/camera-auto-flash 2>/dev/null || true
 		;;
 
+	speaker-protection)
+		val="${1:-}"
+		case "$val" in
+			0|1) ;;
+			*) echo "speaker-protection: value must be 0 or 1" >&2; exit 2 ;;
+		esac
+		install -d -m 0775 -g video /var/lib/gts9wifi 2>/dev/null || mkdir -p /var/lib/gts9wifi
+		printf '%s\n' "$val" > /var/lib/gts9wifi/speaker-protection
+		chgrp video /var/lib/gts9wifi/speaker-protection 2>/dev/null || true
+		chmod 0664 /var/lib/gts9wifi/speaker-protection 2>/dev/null || true
+		if [ -x /usr/libexec/gts9wifi-speaker-protection ]; then
+			if [ "$val" = "1" ]; then
+				/usr/libexec/gts9wifi-speaker-protection --enable
+			else
+				/usr/libexec/gts9wifi-speaker-protection --disable
+			fi
+		fi
+		;;
+
 	camera-awb)
 		cam="${1:-}"
 		rgain="${2:-}"
@@ -241,7 +261,7 @@ PY
 		;;
 
 	*)
-		echo "usage: gts9wifi-hardware-toggle <flashlight|vibrator|spen-palm|spen-parallax|display-vrr|display-acl|camera-auto-flash|camera-awb> ..." >&2
+		echo "usage: gts9wifi-hardware-toggle <flashlight|vibrator|spen-palm|spen-parallax|display-vrr|display-acl|camera-auto-flash|camera-awb|speaker-protection> ..." >&2
 		exit 2
 		;;
 esac

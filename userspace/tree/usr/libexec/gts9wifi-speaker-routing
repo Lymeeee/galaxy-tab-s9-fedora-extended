@@ -70,12 +70,19 @@ amixer -c "$CARD" cset name='Rear Left DSP_RX2 Source' "$RL_SLOT" >/dev/null 2>&
 amixer -c "$CARD" cset name='Rear Right DSP_RX1 Source' "$RR_SLOT" >/dev/null 2>&1 || true
 amixer -c "$CARD" cset name='Rear Right DSP_RX2 Source' "$RR_SLOT" >/dev/null 2>&1 || true
 
-# Use CS35L45 Halo DSP1 speaker protection (DSP_TX1) when firmware is preloaded;
-# otherwise fall back safely to direct ASP_RX1/ASP_RX2 bypass.
+# Use CS35L45 Halo DSP1 speaker protection (DSP_TX1) when enabled and firmware
+# is preloaded; otherwise route directly via ASP_RX1/ASP_RX2 bypass.
+PROTECTION_DISABLED=0
+if [ -r /var/lib/gts9wifi/speaker-protection ]; then
+    case "$(tr -d ' \t\r\n' < /var/lib/gts9wifi/speaker-protection 2>/dev/null)" in
+        0|off|false|no) PROTECTION_DISABLED=1 ;;
+    esac
+fi
+
 for amp_slot in "Front Left:$FL_SLOT" "Front Right:$FR_SLOT" "Rear Left:$RL_SLOT" "Rear Right:$RR_SLOT"; do
     amp="${amp_slot%:*}"
     slot="${amp_slot#*:}"
-    if amixer -c "$CARD" cget name="$amp DSP1 Preload Switch" 2>/dev/null | grep -q 'values=on'; then
+    if [ "$PROTECTION_DISABLED" -eq 0 ] && amixer -c "$CARD" cget name="$amp DSP1 Preload Switch" 2>/dev/null | grep -q 'values=on'; then
         amixer -c "$CARD" cset name="$amp DACPCM Source" DSP_TX1 >/dev/null
     else
         amixer -c "$CARD" cset name="$amp DACPCM Source" "$slot" >/dev/null
