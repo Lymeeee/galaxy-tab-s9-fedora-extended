@@ -144,6 +144,67 @@ impl SysRoot {
         fs::rename(&tmp, &p)?;
         Ok(())
     }
+
+    /// Resolve a sysfs I2C device name (`<bus>-<addr>`, e.g. `2-0049`) by
+    /// driver binding first, falling back to `/sys/bus/i2c/devices/*` with an
+    /// optional `name` match for mock/test roots.
+    pub fn find_i2c_device_name(
+        &self,
+        driver: &str,
+        addr_suffix: &str,
+        dev_name: Option<&str>,
+    ) -> Option<String> {
+        let drv_dir = self.path(&format!("/sys/bus/i2c/drivers/{driver}"));
+        if let Ok(entries) = fs::read_dir(drv_dir) {
+            let mut names: Vec<String> = entries
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| n.ends_with(addr_suffix))
+                .collect();
+            names.sort();
+            if let Some(first) = names.into_iter().next() {
+                return Some(first);
+            }
+        }
+        if let Some(expected) = dev_name {
+            let dev_dir = self.path("/sys/bus/i2c/devices");
+            if let Ok(entries) = fs::read_dir(dev_dir) {
+                let mut names: Vec<String> = entries
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .filter(|n| n.ends_with(addr_suffix))
+                    .collect();
+                names.sort();
+                for name in names {
+                    let name_path = format!("/sys/bus/i2c/devices/{name}/name");
+                    if self.read_trimmed(&name_path).as_deref() == Some(expected) {
+                        return Some(name);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolve an attribute path on an I2C device regardless of bus number.
+    pub fn find_i2c_attr(
+        &self,
+        driver: &str,
+        addr_suffix: &str,
+        dev_name: Option<&str>,
+        attr: &str,
+    ) -> Option<String> {
+        let dev = self.find_i2c_device_name(driver, addr_suffix, dev_name)?;
+        let dev_attr = format!("/sys/bus/i2c/devices/{dev}/{attr}");
+        if self.exists(&dev_attr) {
+            return Some(dev_attr);
+        }
+        let drv_attr = format!("/sys/bus/i2c/drivers/{driver}/{dev}/{attr}");
+        if self.exists(&drv_attr) {
+            return Some(drv_attr);
+        }
+        Some(dev_attr)
+    }
 }
 
 pub fn lookup_gid(group_name: &str) -> Option<u32> {

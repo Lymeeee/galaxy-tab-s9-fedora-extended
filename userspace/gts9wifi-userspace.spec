@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.29
+Version:        0.18.30
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -130,6 +130,8 @@ udevadm control --reload-rules >/dev/null 2>&1 || :
 udevadm trigger --subsystem-match=platform --sysname-match=1d84000.ufshc >/dev/null 2>&1 || :
 udevadm trigger --subsystem-match=block >/dev/null 2>&1 || :
 udevadm trigger --subsystem-match=power_supply >/dev/null 2>&1 || :
+udevadm trigger --subsystem-match=i2c --attr-match=name=sm5714 >/dev/null 2>&1 || :
+udevadm trigger --subsystem-match=i2c --attr-match=name=sm5440 >/dev/null 2>&1 || :
 # 0.17.2: double-tap-to-wake was removed from the kernel driver.
 rm -f /usr/lib/udev/rules.d/71-gts9wifi-touchscreen-perms.rules
 # 0.18.4: gts9wifi.repo (priority=10) handles port package precedence
@@ -139,11 +141,13 @@ rm -f %{_datadir}/gts9wifi/versionlock.d/*.list >/dev/null 2>&1 || :
 if [ -x %{_libexecdir}/gts9wifi-protect ] && [ "$(%{_libexecdir}/gts9wifi-protect status 2>/dev/null)" = protected ]; then
     %{_libexecdir}/gts9wifi-protect on >/dev/null 2>&1 || :
 fi
-# 0.17.123: restore Wacom WEZ01 (10-0056) wakeup if 0.17.122 disabled it so
+# 0.17.123: restore Wacom WEZ01 wakeup if 0.17.122 disabled it so
 # keyboard folio lid-open wake works immediately without rebooting.
-if [ -w /sys/bus/i2c/devices/10-0056/power/wakeup ]; then
-    echo enabled > /sys/bus/i2c/devices/10-0056/power/wakeup 2>/dev/null || :
-fi
+for w in /sys/bus/i2c/drivers/w90xx/*/power/wakeup; do
+    if [ -w "$w" ]; then
+        echo enabled > "$w" 2>/dev/null || :
+    fi
+done
 systemctl daemon-reload >/dev/null 2>&1 || :
 if command -v systemd-tmpfiles >/dev/null 2>&1; then
     systemd-tmpfiles --create 90-gts9wifi-thp.conf >/dev/null 2>&1 || :
@@ -193,6 +197,7 @@ systemctl try-restart gts9d.service >/dev/null 2>&1 || :
 systemctl --global enable gts9d-session.service >/dev/null 2>&1 || :
 systemctl enable gts9wifi-bt-provision.service >/dev/null 2>&1 || :
 systemctl enable gts9wifi-device-control.service >/dev/null 2>&1 || :
+systemctl restart gts9wifi-device-control.service >/dev/null 2>&1 || :
 systemctl enable gts9wifi-speaker-protection.service >/dev/null 2>&1 || :
 # Stop idle CDSP if 0.18.13/14 booted it without a QNN sleep-vote keeper.
 for rp in /sys/class/remoteproc/remoteproc*; do
@@ -455,6 +460,13 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Tue Dec 29 2026 Lymeeee <mr_xunyu@163.com> - 0.18.30-1
+- gts9d / udev / systemd / gts9wifi-settings: resolve SM5714 (-0049), SM5440
+  (-0063), SM5714-USBPD (-0033), and Wacom WEZ01 (-0056) sysfs paths and wake
+  IRQ names dynamically by I2C driver binding instead of hardcoding bus numbers
+  (which shifted from 6-0049/4-0063/7-0033 to 2-0049/0-0063/3-0033 on kernel
+  7.4), restoring fast_charge=1 and 45 W PPS direct charging.
+
 * Tue Dec 29 2026 Lymeeee <mr_xunyu@163.com> - 0.18.29-1
 - gts9wifi-settings / gts9wifi-hardware-toggle / gts9wifi-speaker-protection:
   add a persistent toggle in Tab9 Settings (配置 -> 应用与音效) to enable or

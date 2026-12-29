@@ -110,9 +110,6 @@ def rpm(name):
     return '未安装'
 
 
-FAST_POLL_PATH = '/sys/bus/i2c/devices/6-0049/fast_poll'
-
-
 def daemon_call(method, args=None, timeout_ms=10000):
     try:
         bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
@@ -128,11 +125,13 @@ def daemon_call(method, args=None, timeout_ms=10000):
 def set_fast_poll(enabled):
     if daemon_call('SetFastPoll', GLib.Variant('(b)', (bool(enabled),)), 2000) is not None:
         return
-    try:
-        with open(FAST_POLL_PATH, 'w', encoding='utf-8') as f:
-            f.write('1\n' if enabled else '0\n')
-    except OSError:
-        pass
+    for path in glob.glob('/sys/bus/i2c/drivers/sm5714-battery/*/fast_poll'):
+        try:
+            with open(path, 'w', encoding='utf-8') as f:
+                f.write('1\n' if enabled else '0\n')
+            return
+        except OSError:
+            pass
 
 
 def read(path):

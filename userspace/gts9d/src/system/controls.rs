@@ -12,9 +12,22 @@ pub const CHARGE_BYPASS_LATCH: &str = "/var/lib/gts9wifi/charge-full-bypass.latc
 pub const END_THR_NODE: &str = "/sys/class/power_supply/sm5714-battery/charge_control_end_threshold";
 pub const START_THR_NODE: &str =
     "/sys/class/power_supply/sm5714-battery/charge_control_start_threshold";
-pub const FAST_CHARGE_NODE: &str = "/sys/bus/i2c/devices/6-0049/fast_charge";
-pub const CHARGE_BYPASS_NODE: &str = "/sys/bus/i2c/devices/6-0049/charge_bypass";
-pub const FAST_POLL_NODE: &str = "/sys/bus/i2c/devices/6-0049/fast_poll";
+
+pub fn sm5714_attr(root: &SysRoot, attr: &str) -> Option<String> {
+    root.find_i2c_attr("sm5714-battery", "-0049", Some("sm5714"), attr)
+}
+
+pub fn fast_charge_node(root: &SysRoot) -> Option<String> {
+    sm5714_attr(root, "fast_charge")
+}
+
+pub fn charge_bypass_node(root: &SysRoot) -> Option<String> {
+    sm5714_attr(root, "charge_bypass")
+}
+
+pub fn fast_poll_node(root: &SysRoot) -> Option<String> {
+    sm5714_attr(root, "fast_poll")
+}
 pub const SPEN_SUPPRESSION_FILE: &str = "/var/lib/gts9wifi/spen-touch-suppression";
 pub const SPEN_TIMEOUT_FILE: &str = "/var/lib/gts9wifi/spen-proximity-timeout-ms";
 pub const SPEN_PARALLAX_FILE: &str = "/var/lib/gts9wifi/spen-tilt-parallax";
@@ -81,8 +94,8 @@ pub fn write_charge_limit_nodes(root: &SysRoot, raw: &str) -> io::Result<&'stati
     root.write_line(START_THR_NODE, &start_pct.to_string())?;
 
     if canon != "off" {
-        if root.exists(CHARGE_BYPASS_NODE) {
-            let _ = root.write_line(CHARGE_BYPASS_NODE, "0");
+        if let Some(node) = charge_bypass_node(root) {
+            let _ = root.write_line(&node, "0");
         }
         let _ = root.remove_file(CHARGE_BYPASS_LATCH);
     }
@@ -100,8 +113,8 @@ pub fn apply_saved_controls(root: &SysRoot) -> io::Result<()> {
         }
         thread::sleep(Duration::from_secs(1));
     }
-    if root.exists(FAST_CHARGE_NODE) {
-        let _ = root.write_line(FAST_CHARGE_NODE, "1");
+    if let Some(node) = fast_charge_node(root) {
+        let _ = root.write_line(&node, "1");
     }
     let saved = root
         .read_trimmed(CHARGE_LIMIT_FILE)
@@ -234,13 +247,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gts9d-ctl-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("sys/class/power_supply/sm5714-battery")).unwrap();
-        fs::create_dir_all(dir.join("sys/bus/i2c/devices/6-0049")).unwrap();
+        fs::create_dir_all(dir.join("sys/bus/i2c/drivers/sm5714-battery/2-0049")).unwrap();
         fs::create_dir_all(dir.join("var/lib/gts9wifi")).unwrap();
         let root = SysRoot::new(dir);
         root.write_str(END_THR_NODE, "100\n").unwrap();
         root.write_str(START_THR_NODE, "85\n").unwrap();
-        root.write_str(FAST_CHARGE_NODE, "0\n").unwrap();
-        root.write_str(CHARGE_BYPASS_NODE, "0\n").unwrap();
+        root.write_str("/sys/bus/i2c/drivers/sm5714-battery/2-0049/fast_charge", "0\n")
+            .unwrap();
+        root.write_str(
+            "/sys/bus/i2c/drivers/sm5714-battery/2-0049/charge_bypass",
+            "0\n",
+        )
+        .unwrap();
         root
     }
 
@@ -253,10 +271,16 @@ mod tests {
 
         root.write_str(CHARGE_LIMIT_FILE, "1\n").unwrap();
         apply_saved_controls(&root).unwrap();
-        assert_eq!(root.read_trimmed(FAST_CHARGE_NODE).as_deref(), Some("1"));
+        assert_eq!(
+            root.read_trimmed(&fast_charge_node(&root).unwrap()).as_deref(),
+            Some("1")
+        );
         assert_eq!(root.read_trimmed(END_THR_NODE).as_deref(), Some("90"));
         assert_eq!(root.read_trimmed(START_THR_NODE).as_deref(), Some("85"));
-        assert_eq!(root.read_trimmed(CHARGE_BYPASS_NODE).as_deref(), Some("0"));
+        assert_eq!(
+            root.read_trimmed(&charge_bypass_node(&root).unwrap()).as_deref(),
+            Some("0")
+        );
         assert_eq!(root.read_trimmed(CHARGE_LIMIT_FILE).as_deref(), Some("90"));
 
         for (input, canon, end, start) in [

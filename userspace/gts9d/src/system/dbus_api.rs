@@ -1,10 +1,10 @@
 use crate::sys::fs::SysRoot;
 use crate::system::controls::{
-    list_controls, live_charge_limit, write_charge_limit_nodes, FAST_CHARGE_NODE, FAST_POLL_NODE,
+    fast_charge_node, fast_poll_node, list_controls, live_charge_limit, write_charge_limit_nodes,
 };
 use crate::system::power::{apply_cgroup_uclamp, apply_profile, get_saved_profile, PowerProfile};
 use crate::system::spen_button::{get_button_raw, set_button_raw};
-use crate::system::suspend_guard::CHARGE_HOLD_NODE;
+use crate::system::suspend_guard::charge_hold_node;
 use crate::system::wifi_regdom::{get_saved_regdom, live_phy0_country, set_regdom};
 use std::collections::HashMap;
 use zbus::message::Header;
@@ -128,9 +128,9 @@ impl Gts9wifiService {
     ) -> fdo::Result<()> {
         self.authorize(&hdr, ACTION_CONTROL).await?;
         let val = if enabled { "1" } else { "0" };
-        if self.root.exists(CHARGE_HOLD_NODE) {
+        if let Some(node) = charge_hold_node(&self.root) {
             self.root
-                .write_line(CHARGE_HOLD_NODE, val)
+                .write_line(&node, val)
                 .map_err(|e| fdo::Error::Failed(e.to_string()))?;
         }
         Ok(())
@@ -143,9 +143,9 @@ impl Gts9wifiService {
     ) -> fdo::Result<()> {
         self.authorize(&hdr, ACTION_CONTROL).await?;
         let val = if enabled { "1" } else { "0" };
-        if self.root.exists(FAST_CHARGE_NODE) {
+        if let Some(node) = fast_charge_node(&self.root) {
             self.root
-                .write_line(FAST_CHARGE_NODE, val)
+                .write_line(&node, val)
                 .map_err(|e| fdo::Error::Failed(e.to_string()))?;
         }
         Ok(())
@@ -158,9 +158,9 @@ impl Gts9wifiService {
     ) -> fdo::Result<()> {
         self.authorize(&hdr, ACTION_CONTROL).await?;
         let val = if enabled { "1" } else { "0" };
-        if self.root.exists(FAST_POLL_NODE) {
+        if let Some(node) = fast_poll_node(&self.root) {
             self.root
-                .write_line(FAST_POLL_NODE, val)
+                .write_line(&node, val)
                 .map_err(|e| fdo::Error::Failed(e.to_string()))?;
         }
         Ok(())

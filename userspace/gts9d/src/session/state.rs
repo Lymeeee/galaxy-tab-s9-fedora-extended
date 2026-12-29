@@ -1,7 +1,7 @@
 use crate::sys::fs::SysRoot;
 use crate::system::charge_guard::{BAT_CAP_NODE, BAT_STATUS_NODE, USB_ONLINE_NODE};
-use crate::system::controls::{CHARGE_BYPASS_NODE, END_THR_NODE, FAST_CHARGE_NODE};
-use crate::system::suspend_guard::{CHARGE_HOLD_NODE, CHARGE_LIMIT_NODE};
+use crate::system::controls::{charge_bypass_node, fast_charge_node, END_THR_NODE};
+use crate::system::suspend_guard::{charge_hold_node, charge_limit_node};
 
 pub const LONG_MS: u64 = 700;
 pub const LOCK_WAIT_MS: u64 = 2000;
@@ -19,7 +19,14 @@ pub const IDLE_MS: u64 = 5000;
 pub const POWER_KEY_GRACE_S: f64 = 5.0;
 pub const WAKE_GRACE_S: f64 = 15.0;
 
-pub const HOLD_STATUS_NODE: &str = "/sys/bus/i2c/devices/4-0063/charge_hold_status";
+pub fn hold_status_node(root: &SysRoot) -> Option<String> {
+    root.find_i2c_attr(
+        "sm5440-direct",
+        "-0063",
+        Some("sm5440"),
+        "charge_hold_status",
+    )
+}
 pub const DPMS_NODE: &str = "/sys/class/drm/card0-DSI-1/dpms";
 pub const GSD_RESTORE_FILE: &str = "/var/lib/gts9wifi/charge-mode-gsd";
 
@@ -53,7 +60,7 @@ impl SessionState {
         if let Some(thr) = root.read_i64(END_THR_NODE) {
             return thr.clamp(50, 100);
         }
-        if root.read_i64(CHARGE_LIMIT_NODE) == Some(1) {
+        if charge_limit_node(root).and_then(|n| root.read_i64(&n)) == Some(1) {
             90
         } else {
             100
@@ -69,7 +76,7 @@ impl SessionState {
     }
 
     pub fn bypass_active(&self, root: &SysRoot) -> bool {
-        root.read_i64(CHARGE_BYPASS_NODE) == Some(1)
+        charge_bypass_node(root).and_then(|n| root.read_i64(&n)) == Some(1)
     }
 
     pub fn charge_hold_eligible(&self, root: &SysRoot) -> bool {
@@ -79,13 +86,13 @@ impl SessionState {
         if root.read_i64(USB_ONLINE_NODE) != Some(1) {
             return false;
         }
-        if let Some(status) = root.read_trimmed(HOLD_STATUS_NODE) {
+        if let Some(status) = hold_status_node(root).and_then(|n| root.read_trimmed(&n)) {
             if status.contains("cleared=nopps") {
                 return false;
             }
         }
         let cap = root.read_i64(BAT_CAP_NODE).unwrap_or(100);
-        cap < self.pps_threshold(root) && root.exists(CHARGE_HOLD_NODE)
+        cap < self.pps_threshold(root) && charge_hold_node(root).is_some()
     }
 
     /// Exact port of `guard_reason()` from `gts9wifi-charge-mode`.
@@ -165,7 +172,7 @@ impl SessionState {
     pub fn want_poll(&mut self, root: &SysRoot, now: f64, has_guard_inhibit: bool) -> bool {
         let online = root.read_i64(USB_ONLINE_NODE) == Some(1);
         let pps_poll =
-            root.exists(CHARGE_HOLD_NODE) && (online || self.engaged || self.in_wake_grace(now));
+            charge_hold_node(root).is_some() && (online || self.engaged || self.in_wake_grace(now));
         let guard_poll = has_guard_inhibit || self.guard_reason(root, now).is_some();
         pps_poll || guard_poll
     }
@@ -187,12 +194,14 @@ impl SessionState {
     }
 
     pub fn restore_state_files(&mut self, root: &SysRoot) {
-        if root.exists(CHARGE_HOLD_NODE) {
-            let _ = root.write_line(CHARGE_HOLD_NODE, "0");
+        if let Some(node) = charge_hold_node(root) {
+            let _ = root.write_line(&node, "0");
         }
         if let Some(prev) = self.saved_fast_charge.take() {
-            if root.exists(FAST_CHARGE_NODE) && !prev.is_empty() {
-                let _ = root.write_line(FAST_CHARGE_NODE, &prev);
+            if !prev.is_empty() {
+                if let Some(node) = fast_charge_node(root) {
+                    let _ = root.write_line(&node, &prev);
+                }
             }
         }
     }
@@ -208,12 +217,20 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("sys/class/power_supply/sm5714-battery")).unwrap();
         fs::create_dir_all(dir.join("sys/class/power_supply/sm5714-usb")).unwrap();
-        fs::create_dir_all(dir.join("sys/bus/i2c/devices/6-0049")).unwrap();
-        fs::create_dir_all(dir.join("sys/bus/i2c/devices/4-0063")).unwrap();
+        fs::create_dir_all(dir.join("sys/bus/i2c/drivers/sm5714-battery/2-0049")).unwrap();
+        fs::create_dir_all(dir.join("sys/bus/i2c/drivers/sm5440-direct/0-0063")).unwrap();
         let root = SysRoot::new(dir);
         root.write_str(USB_ONLINE_NODE, "1\n").unwrap();
-        root.write_str(CHARGE_BYPASS_NODE, "0\n").unwrap();
-        root.write_str(CHARGE_HOLD_NODE, "0\n").unwrap();
+        root.write_str(
+            "/sys/bus/i2c/drivers/sm5714-battery/2-0049/charge_bypass",
+            "0\n",
+        )
+        .unwrap();
+        root.write_str(
+            "/sys/bus/i2c/drivers/sm5440-direct/0-0063/charge_hold",
+            "0\n",
+        )
+        .unwrap();
         root.write_str(BAT_STATUS_NODE, "Charging\n").unwrap();
         root
     }

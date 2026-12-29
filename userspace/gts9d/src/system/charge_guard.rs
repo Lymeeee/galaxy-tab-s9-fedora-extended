@@ -1,5 +1,5 @@
 use crate::sys::fs::SysRoot;
-use crate::system::controls::{CHARGE_BYPASS_LATCH, CHARGE_BYPASS_NODE, END_THR_NODE, STATE_DIR};
+use crate::system::controls::{charge_bypass_node, CHARGE_BYPASS_LATCH, END_THR_NODE, STATE_DIR};
 use std::fs;
 
 pub const BOOT_ID_NODE: &str = "/proc/sys/kernel/random/boot_id";
@@ -40,13 +40,17 @@ pub fn evaluate_charge_guard(root: &SysRoot) {
     }
 
     let end_thr = root.read_i64(END_THR_NODE).unwrap_or(100);
-    let bypass = root.read_i64(CHARGE_BYPASS_NODE).unwrap_or(0);
+    let bypass_node = charge_bypass_node(root);
+    let bypass = bypass_node
+        .as_deref()
+        .and_then(|n| root.read_i64(n))
+        .unwrap_or(0);
     let has_latch = root.exists(CHARGE_BYPASS_LATCH);
 
     if end_thr < 100 {
         if has_latch || bypass == 1 {
-            if root.exists(CHARGE_BYPASS_NODE) {
-                let _ = root.write_line(CHARGE_BYPASS_NODE, "0");
+            if let Some(ref node) = bypass_node {
+                let _ = root.write_line(node, "0");
             }
             let _ = root.remove_file(CHARGE_BYPASS_LATCH);
         }
@@ -58,8 +62,8 @@ pub fn evaluate_charge_guard(root: &SysRoot) {
 
     if online != 1 {
         if has_latch && cap <= 95 {
-            if root.exists(CHARGE_BYPASS_NODE) {
-                let _ = root.write_line(CHARGE_BYPASS_NODE, "0");
+            if let Some(ref node) = bypass_node {
+                let _ = root.write_line(node, "0");
             }
             let _ = root.remove_file(CHARGE_BYPASS_LATCH);
         }
@@ -67,14 +71,16 @@ pub fn evaluate_charge_guard(root: &SysRoot) {
     }
 
     if cap >= 100 || (status == "Full" && cap >= 95) {
-        if bypass != 1 && root.exists(CHARGE_BYPASS_NODE) {
-            let _ = root.write_line(CHARGE_BYPASS_NODE, "1");
+        if bypass != 1 {
+            if let Some(ref node) = bypass_node {
+                let _ = root.write_line(node, "1");
+            }
         }
         let _ = root.ensure_dir(STATE_DIR, 0o775, Some("video"));
         let _ = root.atomic_write(CHARGE_BYPASS_LATCH, &format!("{boot_id}\n"), 0o664, Some("video"));
     } else if cap <= 95 && has_latch {
-        if root.exists(CHARGE_BYPASS_NODE) {
-            let _ = root.write_line(CHARGE_BYPASS_NODE, "0");
+        if let Some(ref node) = bypass_node {
+            let _ = root.write_line(node, "0");
         }
         let _ = root.remove_file(CHARGE_BYPASS_LATCH);
     }
@@ -85,21 +91,23 @@ mod tests {
     use super::*;
     use std::fs;
 
+    const TEST_BYPASS: &str = "/sys/bus/i2c/drivers/sm5714-battery/2-0049/charge_bypass";
+
     fn temp_root(name: &str) -> SysRoot {
         let dir = std::env::temp_dir().join(format!("gts9d-cg-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("proc/sys/kernel/random")).unwrap();
         fs::create_dir_all(dir.join("sys/class/power_supply/sm5714-battery")).unwrap();
         fs::create_dir_all(dir.join("sys/class/power_supply/sm5714-usb")).unwrap();
-        fs::create_dir_all(dir.join("sys/bus/i2c/devices/6-0049")).unwrap();
-        fs::create_dir_all(dir.join("sys/bus/i2c/drivers/fts1ba90a/11-0049")).unwrap();
+        fs::create_dir_all(dir.join("sys/bus/i2c/drivers/sm5714-battery/2-0049")).unwrap();
+        fs::create_dir_all(dir.join("sys/bus/i2c/drivers/fts1ba90a/7-0049")).unwrap();
         fs::create_dir_all(dir.join("var/lib/gts9wifi")).unwrap();
         let root = SysRoot::new(dir);
         root.write_str(BOOT_ID_NODE, "boot-a\n").unwrap();
         root.write_str(END_THR_NODE, "100\n").unwrap();
         root.write_str(USB_ONLINE_NODE, "1\n").unwrap();
-        root.write_str(CHARGE_BYPASS_NODE, "0\n").unwrap();
-        root.write_str("/sys/bus/i2c/drivers/fts1ba90a/11-0049/charger_mode", "0\n")
+        root.write_str(TEST_BYPASS, "0\n").unwrap();
+        root.write_str("/sys/bus/i2c/drivers/fts1ba90a/7-0049/charger_mode", "0\n")
             .unwrap();
         root
     }
@@ -110,9 +118,9 @@ mod tests {
         root.write_str(BAT_CAP_NODE, "100\n").unwrap();
         root.write_str(BAT_STATUS_NODE, "Full\n").unwrap();
         evaluate_charge_guard(&root);
-        assert_eq!(root.read_trimmed(CHARGE_BYPASS_NODE).as_deref(), Some("1"));
+        assert_eq!(root.read_trimmed(TEST_BYPASS).as_deref(), Some("1"));
         assert_eq!(
-            root.read_trimmed("/sys/bus/i2c/drivers/fts1ba90a/11-0049/charger_mode")
+            root.read_trimmed("/sys/bus/i2c/drivers/fts1ba90a/7-0049/charger_mode")
                 .as_deref(),
             Some("1")
         );
@@ -121,18 +129,18 @@ mod tests {
         root.write_str(BAT_CAP_NODE, "95\n").unwrap();
         root.write_str(BAT_STATUS_NODE, "Charging\n").unwrap();
         evaluate_charge_guard(&root);
-        assert_eq!(root.read_trimmed(CHARGE_BYPASS_NODE).as_deref(), Some("0"));
+        assert_eq!(root.read_trimmed(TEST_BYPASS).as_deref(), Some("0"));
         assert!(!root.exists(CHARGE_BYPASS_LATCH));
 
         // Re-latch and verify switching to 80% forces clear.
         root.write_str(BAT_CAP_NODE, "100\n").unwrap();
         root.write_str(BAT_STATUS_NODE, "Full\n").unwrap();
         evaluate_charge_guard(&root);
-        assert_eq!(root.read_trimmed(CHARGE_BYPASS_NODE).as_deref(), Some("1"));
+        assert_eq!(root.read_trimmed(TEST_BYPASS).as_deref(), Some("1"));
 
         root.write_str(END_THR_NODE, "80\n").unwrap();
         evaluate_charge_guard(&root);
-        assert_eq!(root.read_trimmed(CHARGE_BYPASS_NODE).as_deref(), Some("0"));
+        assert_eq!(root.read_trimmed(TEST_BYPASS).as_deref(), Some("0"));
         assert!(!root.exists(CHARGE_BYPASS_LATCH));
         let _ = fs::remove_dir_all(root.root());
     }

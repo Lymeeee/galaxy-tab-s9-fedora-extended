@@ -5,5 +5,8 @@
 # /usr/libexec/gts9wifi-device-control).  Open it to group video, the same group
 # 71-gts9wifi-touchscreen-perms.rules uses, because that is the group the seat
 # user already has.
-ACTION=="add|change", SUBSYSTEM=="i2c", KERNEL=="6-0049", \
-	RUN+="/bin/sh -c 'chgrp video %S%p/fast_charge && chmod 0664 %S%p/fast_charge'"
+ACTION=="add|change|bind", SUBSYSTEM=="i2c", DRIVER=="sm5714-battery", \
+	RUN+="/bin/sh -c 'for a in charge_limit charge_bypass fast_poll; do f=%S%p/$$a; [ -e $$f ] && chgrp video $$f && chmod 0664 $$f; done; f=%S%p/fast_charge; [ -e $$f ] && chgrp video $$f && chmod 0666 $$f; true'"
+
+ACTION=="add|change|bind", SUBSYSTEM=="i2c", DRIVER=="sm5440-direct", \
+	RUN+="/bin/sh -c 'for a in charge_hold charge_hold_status; do f=%S%p/$$a; [ -e $$f ] && chgrp video $$f && chmod 0666 $$f; done; true'"

@@ -1,14 +1,14 @@
 pub mod state;
 
-use crate::sys::fs::{find_irq_by_suffix, woke_by_irq, SysRoot};
+use crate::sys::fs::{find_irq_by_suffix, SysRoot};
 use crate::sys::inotify::DirWatcher;
 use crate::sys::input::{find_event_device, AsyncInputDevice, EV_KEY, KEY_POWER};
 use crate::sys::netlink::NetlinkSocket;
 use crate::sys::time::{asleep_secs, monotonic_secs};
 use crate::system::charge_guard::{BAT_CAP_NODE, USB_ONLINE_NODE};
-use crate::system::controls::{FAST_CHARGE_NODE, STATE_DIR};
+use crate::system::controls::{fast_charge_node, STATE_DIR};
 use crate::system::dbus_api::{BUS_NAME, OBJECT_PATH};
-use crate::system::suspend_guard::CHARGE_HOLD_NODE;
+use crate::system::suspend_guard::{charge_hold_node, woke_by_pd_irq};
 use futures_util::StreamExt;
 use state::{
     SessionState, BLANK_AFTER_LOCK_MS, DPMS_NODE, GSD_RESTORE_FILE, IDLE_MS, LOCK_IDLE_RETRY_S,
@@ -218,12 +218,15 @@ fn gsettings_set(schema: &str, key: &str, val: &str) {
 
 async fn set_charge_hold(sys_conn: &Connection, root: &SysRoot, enabled: bool) {
     let want = if enabled { 1 } else { 0 };
-    if root.read_i64(CHARGE_HOLD_NODE) == Some(want) {
+    let node = charge_hold_node(root);
+    if node.as_deref().and_then(|n| root.read_i64(n)) == Some(want) {
         return;
     }
     let val = if enabled { "1" } else { "0" };
-    if root.exists(CHARGE_HOLD_NODE) && root.write_line(CHARGE_HOLD_NODE, val).is_ok() {
-        return;
+    if let Some(node) = node {
+        if root.write_line(&node, val).is_ok() {
+            return;
+        }
     }
     let _ = tokio::time::timeout(
         DBUS_TIMEOUT,
@@ -240,12 +243,15 @@ async fn set_charge_hold(sys_conn: &Connection, root: &SysRoot, enabled: bool) {
 
 async fn set_fast_charge(sys_conn: &Connection, root: &SysRoot, enabled: bool) {
     let want = if enabled { 1 } else { 0 };
-    if root.read_i64(FAST_CHARGE_NODE) == Some(want) {
+    let node = fast_charge_node(root);
+    if node.as_deref().and_then(|n| root.read_i64(n)) == Some(want) {
         return;
     }
     let val = if enabled { "1" } else { "0" };
-    if root.exists(FAST_CHARGE_NODE) && root.write_line(FAST_CHARGE_NODE, val).is_ok() {
-        return;
+    if let Some(node) = node {
+        if root.write_line(&node, val).is_ok() {
+            return;
+        }
     }
     let _ = tokio::time::timeout(
         DBUS_TIMEOUT,
@@ -438,15 +444,17 @@ async fn trigger_shutdown_dialog(sess_conn: &Connection) {
 }
 
 pub fn run_restore(root: &SysRoot) -> i32 {
-    if root.exists(CHARGE_HOLD_NODE) {
-        let _ = root.write_line(CHARGE_HOLD_NODE, "0");
+    if let Some(node) = charge_hold_node(root) {
+        let _ = root.write_line(&node, "0");
     }
     let sf = state_file_path();
     if let Ok(text) = fs::read_to_string(&sf) {
         for line in text.lines() {
             if let Some(val) = line.strip_prefix("fast_charge=") {
-                if !val.is_empty() && root.exists(FAST_CHARGE_NODE) {
-                    let _ = root.write_line(FAST_CHARGE_NODE, val);
+                if !val.is_empty() {
+                    if let Some(node) = fast_charge_node(root) {
+                        let _ = root.write_line(&node, val);
+                    }
                 }
             } else if let Some(val) = line.strip_prefix("gsd_ac_type=") {
                 if !val.is_empty() {
@@ -492,7 +500,7 @@ async fn engage_charge_mode(
     if st.engaged {
         return;
     }
-    let prev_fast = root.read_trimmed(FAST_CHARGE_NODE);
+    let prev_fast = fast_charge_node(root).and_then(|n| root.read_trimmed(&n));
     let prev_gsd = gsettings_get(
         "org.gnome.settings-daemon.plugins.power",
         "sleep-inactive-ac-type",
@@ -616,13 +624,13 @@ async fn charge_tick(
     }
 
     // 2. PPS charge_hold
-    if !root.exists(CHARGE_HOLD_NODE) {
+    let Some(hold_node) = charge_hold_node(root) else {
         if st.engaged {
             release_charge_mode(sys_conn, root, st, ppd_cookie).await;
         }
         *inhibit_fd = None;
         return;
-    }
+    };
 
     let online = root.read_i64(USB_ONLINE_NODE) == Some(1);
     let cap = root.read_i64(BAT_CAP_NODE);
@@ -665,7 +673,7 @@ async fn charge_tick(
         return;
     }
 
-    if !st.engaged && root.read_i64(CHARGE_HOLD_NODE) != Some(1) {
+    if !st.engaged && root.read_i64(&hold_node) != Some(1) {
         set_charge_hold(sys_conn, root, true).await;
     }
 
@@ -682,14 +690,15 @@ async fn charge_tick(
             } else {
                 set_power_save_mode(sess_conn, 1).await;
             }
-        } else if root.read_i64(CHARGE_HOLD_NODE) != Some(1) {
-            if let Some(status) = root.read_trimmed(state::HOLD_STATUS_NODE) {
+        } else if root.read_i64(&hold_node) != Some(1) {
+            if let Some(status) = state::hold_status_node(root).and_then(|n| root.read_trimmed(&n))
+            {
                 if status.contains("cleared=nopps") {
                     st.nopps_ac = true;
                 }
             }
             release_charge_mode(sys_conn, root, st, ppd_cookie).await;
-        } else if root.read_i64(FAST_CHARGE_NODE) != Some(1) {
+        } else if fast_charge_node(root).and_then(|n| root.read_i64(&n)) != Some(1) {
             set_fast_charge(sys_conn, root, true).await;
         }
     } else {
@@ -1096,7 +1105,7 @@ pub async fn run_session(root: SysRoot) -> i32 {
                             st.reset_inhibit_backoff();
                             if !st.bypass_active(&root)
                                 && (root.read_i64(USB_ONLINE_NODE) == Some(1)
-                                    || woke_by_irq(&root, "7-0033"))
+                                    || woke_by_pd_irq(&root))
                                 && root
                                     .read_i64(BAT_CAP_NODE)
                                     .map(|c| c < st.pps_threshold(&root))
