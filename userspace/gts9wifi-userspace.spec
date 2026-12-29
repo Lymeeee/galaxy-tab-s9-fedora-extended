@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.36
+Version:        0.18.37
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -95,28 +95,35 @@ install -d %{buildroot}%{_datadir}/gts9wifi/selinux
 install -m 0644 gts9wifi.pp %{buildroot}%{_datadir}/gts9wifi/selinux/gts9wifi.pp
 
 %post
+install -d /var/lib/gts9wifi >/dev/null 2>&1 || :
 if command -v semodule >/dev/null 2>&1; then
-    if semodule -i %{_datadir}/gts9wifi/selinux/gts9wifi.pp >/dev/null 2>&1; then
-        for path in /run/gts9wifi-fingerprint /run/gts9wifi-fingerprint-ui \
-                    /var/lib/gts9wifi/fingerprint; do
-            [ -e "$path" ] && restorecon -RF "$path" >/dev/null 2>&1 || :
-        done
-        [ -e /dev/esfp0 ] && restorecon -F /dev/esfp0 >/dev/null 2>&1 || :
-        [ -e /dev/tee0 ] && restorecon -F /dev/tee0 >/dev/null 2>&1 || :
-        [ -e /dev/k250a ] && restorecon -F /dev/k250a >/dev/null 2>&1 || :
-        # A fresh image boots permissive, relabels the tree, then reboots.
-        # Only switch to enforcing once that relabel is done and the module
-        # is loaded; the stamp keeps a later manual revert intact.
-        if selinuxenabled 2>/dev/null && [ ! -e /.autorelabel ] \
-               && [ ! -e /var/lib/gts9wifi/selinux-enforcing ] \
-               && grep -q '^SELINUX=permissive' /etc/selinux/config; then
-            install -d /var/lib/gts9wifi
-            sed -i 's/^SELINUX=.*/SELINUX=enforcing/' /etc/selinux/config
-            touch /var/lib/gts9wifi/selinux-enforcing
-            echo "SELinux will run enforcing from the next boot" >&2
+    _sel_pp="%{_datadir}/gts9wifi/selinux/gts9wifi.pp"
+    _sel_stamp="/var/lib/gts9wifi/selinux-policy.sha256"
+    _sel_hash="$(sha256sum "$_sel_pp" 2>/dev/null | awk '{print $1}')"
+    _sel_old="$(cat "$_sel_stamp" 2>/dev/null || :)"
+    if [ "${1:-1}" -eq 1 ] || [ -z "$_sel_hash" ] || [ "$_sel_hash" != "$_sel_old" ]; then
+        if semodule -i "$_sel_pp" >/dev/null 2>&1; then
+            [ -n "$_sel_hash" ] && printf '%s\n' "$_sel_hash" > "$_sel_stamp"
+            for path in /run/gts9wifi-fingerprint /run/gts9wifi-fingerprint-ui \
+                        /var/lib/gts9wifi/fingerprint; do
+                [ -e "$path" ] && restorecon -RF "$path" >/dev/null 2>&1 || :
+            done
+            [ -e /dev/esfp0 ] && restorecon -F /dev/esfp0 >/dev/null 2>&1 || :
+            [ -e /dev/tee0 ] && restorecon -F /dev/tee0 >/dev/null 2>&1 || :
+            [ -e /dev/k250a ] && restorecon -F /dev/k250a >/dev/null 2>&1 || :
+            # A fresh image boots permissive, relabels the tree, then reboots.
+            # Only switch to enforcing once that relabel is done and the module
+            # is loaded; the stamp keeps a later manual revert intact.
+            if selinuxenabled 2>/dev/null && [ ! -e /.autorelabel ] \
+                   && [ ! -e /var/lib/gts9wifi/selinux-enforcing ] \
+                   && grep -q '^SELINUX=permissive' /etc/selinux/config; then
+                sed -i 's/^SELINUX=.*/SELINUX=enforcing/' /etc/selinux/config
+                touch /var/lib/gts9wifi/selinux-enforcing
+                echo "SELinux will run enforcing from the next boot" >&2
+            fi
+        else
+            echo "warning: could not load the gts9wifi SELinux policy" >&2
         fi
-    else
-        echo "warning: could not load the gts9wifi SELinux policy" >&2
     fi
 fi
 glib-compile-schemas %{_datadir}/glib-2.0/schemas >/dev/null 2>&1 || :
@@ -126,12 +133,20 @@ fi
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database %{_datadir}/applications >/dev/null 2>&1 || :
 fi
-udevadm control --reload-rules >/dev/null 2>&1 || :
-udevadm trigger --subsystem-match=platform --sysname-match=1d84000.ufshc >/dev/null 2>&1 || :
-udevadm trigger --subsystem-match=block >/dev/null 2>&1 || :
-udevadm trigger --subsystem-match=power_supply >/dev/null 2>&1 || :
-udevadm trigger --subsystem-match=i2c --attr-match=name=sm5714 >/dev/null 2>&1 || :
-udevadm trigger --subsystem-match=i2c --attr-match=name=sm5440 >/dev/null 2>&1 || :
+# Only reload/trigger udev rules on fresh install or when our rules changed,
+# avoiding synthetic block/power_supply uevent storms on minor upgrades.
+_udev_stamp="/var/lib/gts9wifi/udev-rules.sha256"
+_udev_hash="$(sha256sum %{_udevrulesdir}/*gts9wifi*.rules 2>/dev/null | sha256sum | awk '{print $1}')"
+_udev_old="$(cat "$_udev_stamp" 2>/dev/null || :)"
+if [ "${1:-1}" -eq 1 ] || [ -z "$_udev_hash" ] || [ "$_udev_hash" != "$_udev_old" ]; then
+    udevadm control --reload-rules >/dev/null 2>&1 || :
+    udevadm trigger --subsystem-match=platform --sysname-match=1d84000.ufshc >/dev/null 2>&1 || :
+    udevadm trigger --subsystem-match=block >/dev/null 2>&1 || :
+    udevadm trigger --subsystem-match=power_supply >/dev/null 2>&1 || :
+    udevadm trigger --subsystem-match=i2c --attr-match=name=sm5714 >/dev/null 2>&1 || :
+    udevadm trigger --subsystem-match=i2c --attr-match=name=sm5440 >/dev/null 2>&1 || :
+    [ -n "$_udev_hash" ] && printf '%s\n' "$_udev_hash" > "$_udev_stamp"
+fi
 # 0.17.2: double-tap-to-wake was removed from the kernel driver.
 rm -f /usr/lib/udev/rules.d/71-gts9wifi-touchscreen-perms.rules
 # 0.18.4: gts9wifi.repo (priority=10) handles port package precedence
@@ -144,7 +159,7 @@ fi
 # 0.17.123: restore Wacom WEZ01 wakeup if 0.17.122 disabled it so
 # keyboard folio lid-open wake works immediately without rebooting.
 for w in /sys/bus/i2c/drivers/w90xx/*/power/wakeup; do
-    if [ -w "$w" ]; then
+    if [ -w "$w" ] && [ "$(cat "$w" 2>/dev/null)" != "enabled" ]; then
         echo enabled > "$w" 2>/dev/null || :
     fi
 done
@@ -152,43 +167,50 @@ systemctl daemon-reload >/dev/null 2>&1 || :
 if command -v systemd-tmpfiles >/dev/null 2>&1; then
     systemd-tmpfiles --create 90-gts9wifi-thp.conf >/dev/null 2>&1 || :
 fi
-# The dynpart mount units depend on a mapper device unit this kernel never
-# creates; mount the mapper directly from the userspace helper instead.
-systemctl disable vendor.mount vendor-dsp.mount vendor-firmware_mnt.mount \
-    >/dev/null 2>&1 || :
-systemctl stop vendor.mount vendor-dsp.mount vendor-firmware_mnt.mount \
-    >/dev/null 2>&1 || :
-systemctl reset-failed vendor.mount vendor-dsp.mount \
-    vendor-firmware_mnt.mount >/dev/null 2>&1 || :
-if [ -x %{_libexecdir}/gts9wifi-android-mounts ]; then
+if [ ! -e /var/lib/gts9wifi/legacy-units-retired-v1 ]; then
+    # The dynpart mount units depend on a mapper device unit this kernel never
+    # creates; mount the mapper directly from the userspace helper instead.
+    systemctl disable vendor.mount vendor-dsp.mount vendor-firmware_mnt.mount \
+        >/dev/null 2>&1 || :
+    systemctl stop vendor.mount vendor-dsp.mount vendor-firmware_mnt.mount \
+        >/dev/null 2>&1 || :
+    systemctl reset-failed vendor.mount vendor-dsp.mount \
+        vendor-firmware_mnt.mount >/dev/null 2>&1 || :
+    # Retire legacy Python/shell daemons & timers superseded by gts9d.
+    for old_unit in \
+        gts9wifi-hbm-guard.service \
+        gts9wifi-charge-guard.timer \
+        gts9wifi-charge-guard.service \
+        gts9wifi-rtc-anchor.timer \
+        gts9wifi-rtc-anchor.service \
+        gts9wifi-spen-remote.service \
+        gts9wifi-power.service \
+        gts9wifi-cover-boot-guard.service \
+        gts9wifi-mem-reclaim.service; do
+        systemctl disable --now "$old_unit" >/dev/null 2>&1 || :
+    done
+    # Remove obsolete unowned rootfs DTB reclaim files (superseded by kernel patch
+    # 0008; its hardcoded list stripped the CDSP NPU memory-region carveouts).
+    rm -f /usr/lib/systemd/system/gts9wifi-mem-reclaim.service \
+          /usr/libexec/gts9wifi-mem-reclaim
+    systemctl --global disable gts9wifi-charge-mode.service gts9wifi-power-key.service \
+        >/dev/null 2>&1 || :
+    # Keep NetworkManager and gssproxy off the GDM / user-sessions critical path
+    # (this tablet does not mount NFS on boot).
+    systemctl disable nfs-client.target NetworkManager-wait-online.service >/dev/null 2>&1 || :
+    touch /var/lib/gts9wifi/legacy-units-retired-v1
+fi
+if [ -x %{_libexecdir}/gts9wifi-android-mounts ] && ! mountpoint -q /vendor 2>/dev/null; then
     %{_libexecdir}/gts9wifi-android-mounts >/dev/null 2>&1 || :
 fi
-# Retire legacy Python/shell daemons & timers superseded by gts9d.
-for old_unit in \
-    gts9wifi-hbm-guard.service \
-    gts9wifi-charge-guard.timer \
-    gts9wifi-charge-guard.service \
-    gts9wifi-rtc-anchor.timer \
-    gts9wifi-rtc-anchor.service \
-    gts9wifi-spen-remote.service \
-    gts9wifi-power.service \
-    gts9wifi-cover-boot-guard.service \
-    gts9wifi-mem-reclaim.service; do
-    systemctl disable --now "$old_unit" >/dev/null 2>&1 || :
-done
-# Remove obsolete unowned rootfs DTB reclaim files (superseded by kernel patch
-# 0008; its hardcoded list stripped the CDSP NPU memory-region carveouts).
-rm -f /usr/lib/systemd/system/gts9wifi-mem-reclaim.service \
-      /usr/libexec/gts9wifi-mem-reclaim
-systemctl --global disable gts9wifi-charge-mode.service gts9wifi-power-key.service \
-    >/dev/null 2>&1 || :
 dbus-send --system --type=method_call --dest=org.freedesktop.DBus \
     / org.freedesktop.DBus.ReloadConfig >/dev/null 2>&1 || :
 # Always enable the convertible power-key handler (short press locks/blanks,
 # long press opens the power menu) and ensure CHASSIS="convertible" so
 # gsd-media-keys does not suspend on key-down.
 if grep -q '^CHASSIS=' /etc/machine-info 2>/dev/null; then
-    sed -i 's/^CHASSIS=.*/CHASSIS="convertible"/' /etc/machine-info
+    grep -q '^CHASSIS="convertible"$' /etc/machine-info 2>/dev/null || \
+        sed -i 's/^CHASSIS=.*/CHASSIS="convertible"/' /etc/machine-info
 else
     printf 'CHASSIS="convertible"\n' >> /etc/machine-info
 fi
@@ -213,7 +235,7 @@ systemctl enable --now gts9wifi-device-name.service >/dev/null 2>&1 || :
 systemctl enable gts9wifi-rtc-time.service >/dev/null 2>&1 || :
 systemctl enable --now irqbalance.service >/dev/null 2>&1 || :
 # Wire GNOME's native power-profile switcher (tuned-ppd) to the GTS9
-# SM8550-AC profiles and retire the standalone boot-time power service.
+# SM8550-AC profiles and only restart tuned-ppd when profiles/config changed.
 if [ -d /etc/tuned ]; then
     cat > /etc/tuned/ppd.conf <<'EOF'
 [main]
@@ -227,12 +249,14 @@ balanced=gts9wifi-balanced
 performance=gts9wifi-performance
 EOF
 fi
-systemctl disable gts9wifi-power.service >/dev/null 2>&1 || :
-# Keep NetworkManager and gssproxy off the GDM / user-sessions critical path
-# (this tablet does not mount NFS on boot).
-systemctl disable nfs-client.target NetworkManager-wait-online.service >/dev/null 2>&1 || :
 systemctl enable --now tuned.service tuned-ppd.service >/dev/null 2>&1 || :
-systemctl try-restart tuned-ppd.service >/dev/null 2>&1 || :
+_tuned_stamp="/var/lib/gts9wifi/tuned-profiles.sha256"
+_tuned_hash="$(sha256sum /etc/tuned/ppd.conf %{_prefix}/lib/tuned/profiles/gts9wifi-*/* 2>/dev/null | sha256sum | awk '{print $1}')"
+_tuned_old="$(cat "$_tuned_stamp" 2>/dev/null || :)"
+if [ "${1:-1}" -eq 1 ] || [ -z "$_tuned_hash" ] || [ "$_tuned_hash" != "$_tuned_old" ]; then
+    systemctl try-restart tuned-ppd.service >/dev/null 2>&1 || :
+    [ -n "$_tuned_hash" ] && printf '%s\n' "$_tuned_hash" > "$_tuned_stamp"
+fi
 # Keep the PMIC counter continuous; the anchor stores its own UTC relation.
 if [ -f /etc/chrony.conf ] && \
    grep -qE '^[[:space:]]*rtcsync[[:space:]]*$' /etc/chrony.conf; then
@@ -242,6 +266,7 @@ fi
 if getent group video >/dev/null 2>&1 && command -v usermod >/dev/null 2>&1; then
     while IFS=: read -r account _ uid _; do
         [ "$uid" -ge 1000 ] && [ "$uid" -lt 60000 ] || continue
+        id -nG "$account" 2>/dev/null | grep -qw video && continue
         usermod -aG video "$account" >/dev/null 2>&1 || :
     done < /etc/passwd
 fi
@@ -254,27 +279,37 @@ fi
 if command -v alsactl >/dev/null 2>&1; then
     alsactl store >/dev/null 2>&1 || :
 fi
-if command -v plymouth-set-default-theme >/dev/null 2>&1; then
+if command -v plymouth-set-default-theme >/dev/null 2>&1 && \
+   [ "$(plymouth-set-default-theme 2>/dev/null)" != "gts9wifi" ]; then
     plymouth-set-default-theme gts9wifi >/dev/null 2>&1 || :
 fi
 # Older rootfs tarballs (and TWRP's tar) dropped security.capability; re-apply
-# what RPM recorded so newuidmap/newgidmap and rootless containers work
-# without reinstalling or reflashing the affected packages.
-if command -v rpm >/dev/null 2>&1 && command -v setcap >/dev/null 2>&1; then
-    rpm -qa --qf '[%%{FILENAMES} %%{FILECAPS}\n]' 2>/dev/null |
-    while read -r cap_path cap_value; do
-        case "$cap_value" in
-            cap_*) ;;
-            *) continue ;;
-        esac
-        [ -f "$cap_path" ] || continue
-        setcap "$cap_value" "$cap_path" >/dev/null 2>&1 || :
-    done
+# once per system so newuidmap/newgidmap work without rescanning the full RPM
+# database on every userspace upgrade.
+if [ ! -e /var/lib/gts9wifi/filecaps-repaired ]; then
+    if command -v getcap >/dev/null 2>&1 && [ -f /usr/bin/newuidmap ] && \
+       getcap /usr/bin/newuidmap 2>/dev/null | grep -q cap_setuid; then
+        touch /var/lib/gts9wifi/filecaps-repaired
+    elif command -v rpm >/dev/null 2>&1 && command -v setcap >/dev/null 2>&1; then
+        rpm -qa --qf '[%%{FILENAMES} %%{FILECAPS}\n]' 2>/dev/null |
+        while read -r cap_path cap_value; do
+            case "$cap_value" in
+                cap_*) ;;
+                *) continue ;;
+            esac
+            [ -f "$cap_path" ] || continue
+            setcap "$cap_value" "$cap_path" >/dev/null 2>&1 || :
+        done
+        touch /var/lib/gts9wifi/filecaps-repaired
+    fi
 fi
 
 %postun
 if [ "$1" = 0 ] && command -v semodule >/dev/null 2>&1; then
     semodule -r gts9wifi >/dev/null 2>&1 || :
+    rm -f /var/lib/gts9wifi/selinux-policy.sha256 \
+          /var/lib/gts9wifi/udev-rules.sha256 \
+          /var/lib/gts9wifi/tuned-profiles.sha256
 fi
 glib-compile-schemas %{_datadir}/glib-2.0/schemas >/dev/null 2>&1 || :
 if command -v dconf >/dev/null 2>&1; then
@@ -462,6 +497,14 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Tue Dec 29 2026 Lymeeee <mr_xunyu@163.com> - 0.18.37-1
+- gts9wifi-userspace.spec (%post): guard semodule -i, udevadm trigger, and
+  tuned-ppd restart with SHA256 stamps so unchanged policy/rules/profiles are
+  skipped on routine upgrades (eliminating the ~500 MB RAM spike and multi-second
+  SELinux load_policy stall during dnf upgrade); run legacy unit retirement and
+  TWRP filecaps repair once per system instead of scanning the entire RPM DB on
+  every upgrade.
+
 * Tue Dec 29 2026 Lymeeee <mr_xunyu@163.com> - 0.18.36-1
 - gts9wifi-wifi-hotspot & gts9wifi-settings: add one-click Linux Wi-Fi Hotspot
   (GTK4/libadwaita) aarch64 RPM installer/updater under 系统 -> 扩展应用安装,
