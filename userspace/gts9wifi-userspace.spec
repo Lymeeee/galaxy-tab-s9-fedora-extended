@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.33
+Version:        0.18.34
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -461,6 +461,14 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Tue Dec 29 2026 Lymeeee <mr_xunyu@163.com> - 0.18.34-1
+- gts9wifi-settings: streamline UI from 6 tabs into 5 GNOME HIG-aligned pages
+  (电源 / 显示 / S Pen / 外设与音频 / 系统). Group everyday hardware controls
+  (built-in speaker lockout, flashlight/vibrator, camera) in 外设与音频, fold
+  low-frequency speaker EQ/DSP1/debug rows into an Adw.ExpanderRow, and tuck
+  one-time app installers, system provisioning/mirrors, and firmware status
+  into native Libadwaita navigation subpages (push_subpage).
+
 * Tue Dec 29 2026 Lymeeee <mr_xunyu@163.com> - 0.18.33-1
 - gts9d / gts9wifi-settings / UCM2 / PipeWire: add passwordless built-in
   speaker lockout toggle ("禁用内置扬声器（防外放）") in Tab9 Settings

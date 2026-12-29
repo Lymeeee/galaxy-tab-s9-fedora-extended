@@ -88,6 +88,7 @@ MIRROR_HOSTS = {
     'ustc': 'mirrors.ustc.edu.cn',
     'tuna': 'mirrors.tuna.tsinghua.edu.cn',
 }
+MIRROR_BACKUP_LINK = '/var/lib/gts9wifi/mirror/latest'
 
 STATUS_ZH = {
     'Charging': '充电中',
@@ -172,11 +173,10 @@ class Settings(Adw.Application):
         window.connect('destroy', self._on_window_destroy)
         self.window = window
         window.add(self.power_page())
-        window.add(self.spen_page())
         window.add(self.display_page())
-        window.add(self.setup_page())
-        window.add(self.advanced_page())
-        window.add(self.status_page())
+        window.add(self.spen_page())
+        window.add(self.devices_page())
+        window.add(self.system_page())
         window.present()
 
     def _on_window_destroy(self, _window):
@@ -935,67 +935,50 @@ class Settings(Adw.Application):
         row.connect('notify::selected', on_combo_changed)
         custom.connect('apply', on_custom_apply)
 
-    def add_logging_group(self, page):
-        logs = Adw.PreferencesGroup(
-            title='日志',
-            description='开启后 journald 仅在内存中保留日志（Storage=volatile，上限 64M）并停止转发，'
-                        '同时停用 rsyslog/auditd/ABRT 与 coredump 落盘；'
-                        '本次启动仍可通过 journalctl 查看日志，但不会写入磁盘。')
-        logrow = Adw.SwitchRow(
-            title='日志不落盘',
-            active=os.path.exists(LOGGING_FLAG))
-        logguard = {'busy': False}
+    def devices_page(self):
+        page = Adw.PreferencesPage(title='外设与音频', icon_name='audio-speakers-symbolic')
+        self.add_speaker_group(page)
+        self.add_hardware_switches_group(page)
+        self.add_camera_group(page)
+        return page
 
-        def apply_logging(row, action):
-            logguard['busy'] = True
-            row.set_sensitive(False)
+    def add_speaker_group(self, page):
+        group = Adw.PreferencesGroup(title='扬声器')
 
-            def worker():
-                result = run(['pkexec', LOGGING, action], timeout=120)
-                GLib.idle_add(finish, result)
-
-            def finish(result):
-                logguard['busy'] = False
-                row.set_sensitive(True)
-                if result is None or result.returncode != 0:
-                    self.alert('无法切换日志',
-                               '需要 root 授权，日志服务可能正忙。')
-                logguard['busy'] = True
-                row.set_active(os.path.exists(LOGGING_FLAG))
-                logguard['busy'] = False
-                return False
-
-            threading.Thread(target=worker, daemon=True).start()
-
-        def log_changed(row, _pspec):
-            if logguard['busy']:
-                return
-            apply_logging(row, 'off' if row.get_active() else 'on')
-
-        logrow.connect('notify::active', log_changed)
-        logs.add(logrow)
-        page.add(logs)
-
-    def setup_page(self):
-        page = Adw.PreferencesPage(title='配置', icon_name='applications-system-symbolic')
-
-        applications = Adw.PreferencesGroup(title='应用与音效')
         spk_disabled = self.speaker_disabled()
         spk_off_row = Adw.SwitchRow(
             title='禁用内置扬声器（防外放）',
             subtitle='关闭四扬声器硬件功放并隐藏内置外放输出（不影响蓝牙/USB 耳机与内置麦克风）；切换时耳机音频会短暂中断 1~2 秒。',
             active=spk_disabled)
-        applications.add(spk_off_row)
-        self.action_row(applications, '扬声器内置调音',
-            'PipeWire 原生低音增强与 9 段均衡器（仅作用于内置扬声器，修改后点击重载生效）。',
-            '编辑配置', self.edit_speaker_eq)
-        reload_eq_row = self.action_row(applications, '重载扬声器调音',
-            '应用对内置调音配置的修改，或恢复默认调音。',
-            '重载', self.reload_speaker_eq)
+        group.add(spk_off_row)
+
         spk_prot_on = (read(SPEAKER_PROTECTION_CONF) or '1').strip().lower() not in ('0', 'false', 'off', 'no')
+        spk_more = Adw.ExpanderRow(title='扬声器调音与底层设置')
+
+        def sync_spk_more_subtitle(disabled, prot_on):
+            if disabled:
+                spk_more.set_subtitle('内置扬声器已禁用')
+            elif prot_on:
+                spk_more.set_subtitle('内置均衡器 · DSP1 硬件保护已开启')
+            else:
+                spk_more.set_subtitle('内置均衡器 · I2S 直通（保护已关闭）')
+
+        eq_row = Adw.ActionRow(
+            title='内置调音配置',
+            subtitle='PipeWire 原生低音增强与 9 段均衡器（仅作用于内置扬声器）。')
+        eq_btns = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER)
+        eq_edit_btn = Gtk.Button(label='编辑')
+        eq_edit_btn.connect('clicked', lambda _b: self.edit_speaker_eq())
+        eq_reload_btn = Gtk.Button(label='重载')
+        eq_reload_btn.connect('clicked', lambda _b: self.reload_speaker_eq())
+        eq_btns.append(eq_edit_btn)
+        eq_btns.append(eq_reload_btn)
+        eq_row.add_suffix(eq_btns)
+        spk_more.add_row(eq_row)
+
         spk_prot_row = Adw.SwitchRow(
             title='扬声器硬件保护（CS35L45 DSP1）',
-            subtitle='默认开启，加载功放 DSP1 保护固件与原厂校准限制振幅；关闭后切为 I2S 直通（休眠唤醒不再重载 DSP1，请避免长时间满音量）。',
+            subtitle='加载功放 DSP1 保护固件与原厂校准限制振幅；关闭后切为 I2S 直通，请避免长时间满音量。',
             active=spk_prot_on)
         spk_prot_guard = {'busy': False}
 
@@ -1012,31 +995,36 @@ class Settings(Adw.Application):
 
             def finish(result):
                 spk_prot_guard['busy'] = False
-                row.set_sensitive(not self.speaker_disabled())
+                disabled_now = self.speaker_disabled()
+                row.set_sensitive(not disabled_now)
+                cur = (read(SPEAKER_PROTECTION_CONF) or '1').strip().lower() not in ('0', 'false', 'off', 'no')
                 if result is None or result.returncode != 0:
                     spk_prot_guard['busy'] = True
-                    cur = (read(SPEAKER_PROTECTION_CONF) or '1').strip().lower() not in ('0', 'false', 'off', 'no')
                     row.set_active(cur)
                     spk_prot_guard['busy'] = False
                     self.alert('无法切换扬声器硬件保护', '需要 root 授权，或声卡正忙。')
+                sync_spk_more_subtitle(disabled_now, cur)
                 return False
 
             threading.Thread(target=worker, daemon=True).start()
 
         spk_prot_row.connect('notify::active', on_spk_prot_toggled)
-        applications.add(spk_prot_row)
+        spk_more.add_row(spk_prot_row)
+
         self.show_direct_row = Adw.SwitchRow(
             title='显示 CS35L45 Direct 调试输出',
             subtitle='默认隐藏底层直通声卡以防误切导致 100% 爆音；仅调试硬件时开启。',
             active=self.show_direct_speaker_enabled())
         self.show_direct_row.connect('notify::active', self.show_direct_speaker_toggled)
-        applications.add(self.show_direct_row)
+        spk_more.add_row(self.show_direct_row)
+        group.add(spk_more)
 
-        speaker_dep_rows = (reload_eq_row, spk_prot_row, self.show_direct_row)
+        speaker_dep_widgets = (eq_reload_btn, spk_prot_row, self.show_direct_row)
 
         def sync_speaker_dep_rows(disabled):
-            for dep in speaker_dep_rows:
-                dep.set_sensitive(not disabled)
+            for w in speaker_dep_widgets:
+                w.set_sensitive(not disabled)
+            sync_spk_more_subtitle(disabled, spk_prot_row.get_active())
 
         sync_speaker_dep_rows(spk_disabled)
         spk_off_guard = {'busy': False}
@@ -1089,44 +1077,17 @@ class Settings(Adw.Application):
             threading.Thread(target=worker, daemon=True).start()
 
         spk_off_row.connect('notify::active', on_spk_off_toggled)
-        self.action_row(applications, 'LibrePods NEXT（AirPods 伴侣）',
-            '从 Lymeeee/librepods_next 最新 Release 自动下载安装或更新 aarch64 RPM，'
-            '并配置 BlueZ Apple DeviceID（含后台服务、设置应用与顶栏电量圆环插件）。',
-            '安装/更新', self.install_librepods)
-        self.action_row(applications, 'osu!lazer',
-            '开一把',
-            '安装/更新', self.install_osu_lazer)
-        self.action_row(applications, 'Widevine DRM 修补',
-            '从 Google Chrome 官方 aarch64 RPM 提取原生 Widevine CDM，'
-            '供 Firefox / Chromium 播放 Apple Music 等受保护内容（约 140 MB）。',
-            '安装/更新', self.install_widevine)
-        page.add(applications)
+        page.add(group)
 
-        calibration = Adw.PreferencesGroup(
-            title='硬件校准',
-            description='从本机 Android 分区只读导入原厂指纹与相机校准数据。')
-        self.action_row(calibration, '指纹校准',
-            '只读导入本机 sec_efs 的 calib.dat。',
-            '导入', lambda: self.confirm_simple(
-                '导入指纹校准？',
-                '从本机 sec_efs 只读导入 calib.dat，需要已安装指纹栈。',
-                lambda: self.open_terminal(
-                    ['pkexec', UPDATE, 'calib', '--calib-from-device'])))
-        self.action_row(calibration, '导入相机校准',
-            '解析本机 vendor 里 HI1337 的 Chromatix 调校并写入 libcamera CCM。',
-            '导入', lambda: self.confirm_simple(
-                '导入相机校准？',
-                '只读解析本机 vendor 分区的相机调校文件，并覆盖后摄'
-                '（hi1337-gts9u-rear.yaml）和前摄'
-                '（hi1337-gts9u-front.yaml）的 tuning。'
-                '会先备份现有文件；重新打开相机后生效。',
-                lambda: self.open_terminal(['pkexec', CAMERA_CALIB])))
-        page.add(calibration)
+    def add_camera_group(self, page):
+        group = Adw.PreferencesGroup(
+            title='相机',
+            description='控制暗光自动补光及 libcamera 软件 ISP 白平衡偏移（保留原厂 CCM 与暗角校准；重开相机生效）。')
 
         auto_flash_on = (read(CAMERA_AUTO_FLASH_CONF) or '0').strip() in ('1', 'true', 'on')
         af_row = Adw.SwitchRow(
             title='后置相机暗光自动补光',
-            subtitle='默认关闭；开启且“后置闪光灯”总开关启用时，后摄极暗环境自动开启 40% 柔和补光，关闭相机自动熄灭。',
+            subtitle='开启且“后置闪光灯”启用时，极暗环境自动开启 40% 柔和补光，关闭相机自动熄灭。',
             active=auto_flash_on)
         af_guard = {'busy': False}
 
@@ -1154,40 +1115,208 @@ class Settings(Adw.Application):
             threading.Thread(target=worker, daemon=True).start()
 
         af_row.connect('notify::active', on_auto_flash_toggled)
-        calibration.add(af_row)
+        group.add(af_row)
+        self._add_camera_awb_rows(group)
+        page.add(group)
 
-        self.add_camera_awb_group(page)
+    def system_page(self):
+        page = Adw.PreferencesPage(title='系统', icon_name='applications-system-symbolic')
+        self.add_wifi_regdom_group(page)
 
-        repositories = Adw.PreferencesGroup(title='软件仓库')
-        self.action_row(repositories, 'RPM Fusion',
-            'free与nonfree', '启用',
-            self.enable_rpmfusion)
-        page.add(repositories)
+        behavior = Adw.PreferencesGroup(title='系统保护与日志')
+        self.protect_row = Adw.SwitchRow(
+            title='保护不可升级的包',
+            subtitle='固定系统版本、内核、固件及未入源的传感器栈，安心运行 dnf upgrade。',
+            active=self.protect_enabled())
+        protect_guard = {'busy': False}
 
-        locale = Adw.PreferencesGroup(title='语言')
-        self.action_row(locale, '简体中文',
-            '安装zh_CN语言包，设置系统语言和 GNOME 区域，并重装缺少中文'
-            '翻译的软件包（之后需要注销再登录）。', '设为简体中文', self.enable_chinese)
-        self.action_row(locale, '中文输入法（ibus-rime+万象拼音）',
-            '完整版 Base + 万象语法模型，关闭行内预编辑并设为默认输入源。',
-            '安装', self.install_rime)
-        page.add(locale)
+        def protect_toggled(row, _pspec, guard=protect_guard):
+            if guard['busy']:
+                return
+            action = 'on' if row.get_active() else 'off'
+            guard['busy'] = True
+            row.set_sensitive(False)
 
-        mirrors = Adw.PreferencesGroup(
-            title='镜像源',
-            description='建议使用USTC，rpmfusion更全'
-        )
-        self.mirror_row = Adw.ComboRow(
-            title='镜像',
-            model=Gtk.StringList.new(['USTC', 'TUNA']),
-            selected=0)
-        mirrors.add(self.mirror_row)
-        self.action_row(mirrors, '切换软件源镜像',
-            '应用所选镜像并清理缓存', '应用', self.apply_mirrors)
-        self.action_row(mirrors, '恢复原先镜像源',
-            '恢复首次切换前的仓库备份', '恢复', self.restore_mirrors)
-        page.add(mirrors)
+            def worker():
+                result = run(['pkexec', PROTECT, action], timeout=30)
+                GLib.idle_add(finish, result)
+
+            def finish(result):
+                row.set_sensitive(True)
+                if result is None or result.returncode != 0:
+                    row.set_active(self.protect_enabled())
+                guard['busy'] = False
+                return False
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        self.protect_row.connect('notify::active', protect_toggled)
+        behavior.add(self.protect_row)
+
+        logrow = Adw.SwitchRow(
+            title='日志不落盘',
+            subtitle='journald 仅在内存中保留日志（上限 64M），并停用 rsyslog/auditd/ABRT 与 coredump 落盘。',
+            active=os.path.exists(LOGGING_FLAG))
+        logguard = {'busy': False}
+
+        def apply_logging(row, action):
+            logguard['busy'] = True
+            row.set_sensitive(False)
+
+            def worker():
+                result = run(['pkexec', LOGGING, action], timeout=120)
+                GLib.idle_add(finish, result)
+
+            def finish(result):
+                logguard['busy'] = False
+                row.set_sensitive(True)
+                if result is None or result.returncode != 0:
+                    self.alert('无法切换日志', '需要 root 授权，日志服务可能正忙。')
+                logguard['busy'] = True
+                row.set_active(os.path.exists(LOGGING_FLAG))
+                logguard['busy'] = False
+                return False
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def log_changed(row, _pspec):
+            if logguard['busy']:
+                return
+            apply_logging(row, 'off' if row.get_active() else 'on')
+
+        logrow.connect('notify::active', log_changed)
+        behavior.add(logrow)
+        page.add(behavior)
+
+        setup = Adw.PreferencesGroup(
+            title='装机与扩展工具',
+            description='第三方应用安装与首次装机配置收纳在子页中，日常无需翻找。')
+        self.nav_row(
+            setup,
+            '扩展应用安装',
+            'LibrePods NEXT、osu!lazer、Widevine DRM 修补',
+            self.open_apps_subpage)
+        self.nav_row(
+            setup,
+            '系统初始化与软件源',
+            '原厂指纹/相机校准、简体中文与输入法、RPM Fusion 与镜像源',
+            self.open_provisioning_subpage)
+        page.add(setup)
+
+        maint = Adw.PreferencesGroup(title='维护与状态')
+        status_summary = f"内核 {os.uname().release} · 用户态 {rpm('gts9wifi-userspace')}"
+        self.nav_row(
+            maint,
+            '设备与固件状态',
+            status_summary,
+            self.open_status_subpage)
+        self.action_row(
+            maint,
+            '内核与启动回滚',
+            '内核随 sudo dnf upgrade --refresh 自动刷写；此处恢复最近一次系统分区及内核备份。',
+            '回滚',
+            self.rollback_boot,
+            destructive=True)
+        page.add(maint)
         return page
+
+    def open_apps_subpage(self):
+        def build(page):
+            apps = Adw.PreferencesGroup(title='扩展应用与组件')
+            self.action_row(apps, 'LibrePods NEXT（AirPods 伴侣）',
+                '从 Lymeeee/librepods_next 最新 Release 自动下载安装或更新 aarch64 RPM，'
+                '并配置 BlueZ Apple DeviceID（含后台服务、设置应用与顶栏电量圆环插件）。',
+                '安装/更新', self.install_librepods)
+            self.action_row(apps, 'osu!lazer',
+                '开一把',
+                '安装/更新', self.install_osu_lazer)
+            self.action_row(apps, 'Widevine DRM 修补',
+                '从 Google Chrome 官方 aarch64 RPM 提取原生 Widevine CDM，'
+                '供 Firefox / Chromium 播放 Apple Music 等受保护内容（约 140 MB）。',
+                '安装/更新', self.install_widevine)
+            page.add(apps)
+
+        self.open_subpage('扩展应用安装', build)
+
+    def open_provisioning_subpage(self):
+        def build(page):
+            calibration = Adw.PreferencesGroup(
+                title='硬件原厂校准',
+                description='从本机 Android 分区只读导入原厂指纹与相机校准数据。')
+            self.action_row(calibration, '指纹校准',
+                '只读导入本机 sec_efs 的 calib.dat。',
+                '导入', lambda: self.confirm_simple(
+                    '导入指纹校准？',
+                    '从本机 sec_efs 只读导入 calib.dat，需要已安装指纹栈。',
+                    lambda: self.open_terminal(
+                        ['pkexec', UPDATE, 'calib', '--calib-from-device'])))
+            self.action_row(calibration, '导入相机校准',
+                '解析本机 vendor 里 HI1337 的 Chromatix 调校并写入 libcamera CCM。',
+                '导入', lambda: self.confirm_simple(
+                    '导入相机校准？',
+                    '只读解析本机 vendor 分区的相机调校文件，并覆盖后摄'
+                    '（hi1337-gts9u-rear.yaml）和前摄'
+                    '（hi1337-gts9u-front.yaml）的 tuning。'
+                    '会先备份现有文件；重新打开相机后生效。',
+                    lambda: self.open_terminal(['pkexec', CAMERA_CALIB])))
+            page.add(calibration)
+
+            locale = Adw.PreferencesGroup(title='语言与输入法')
+            self.action_row(locale, '简体中文',
+                '安装 zh_CN 语言包，设置系统语言和 GNOME 区域，并重装缺少中文'
+                '翻译的软件包（之后需要注销再登录）。', '设为简体中文', self.enable_chinese)
+            self.action_row(locale, '中文输入法（ibus-rime + 万象拼音）',
+                '完整版 Base + 万象语法模型，关闭行内预编辑并设为默认输入源。',
+                '安装', self.install_rime)
+            page.add(locale)
+
+            repos = Adw.PreferencesGroup(
+                title='软件仓库与镜像源',
+                description='建议使用 USTC，RPM Fusion 更全。')
+            self.action_row(repos, 'RPM Fusion',
+                '启用 free 与 nonfree 仓库', '启用',
+                self.enable_rpmfusion)
+            self.mirror_row = Adw.ComboRow(
+                title='镜像源',
+                model=Gtk.StringList.new(['USTC', 'TUNA']),
+                selected=0)
+            repos.add(self.mirror_row)
+            self.action_row(repos, '切换软件源镜像',
+                '应用所选镜像并清理缓存', '应用', self.apply_mirrors)
+            restore_row = self.action_row(repos, '恢复原先镜像源',
+                '恢复首次切换前的仓库备份', '恢复', self.restore_mirrors)
+            restore_row.set_visible(os.path.exists(MIRROR_BACKUP_LINK))
+            page.add(repos)
+
+        self.open_subpage('系统初始化与软件源', build)
+
+    def open_status_subpage(self):
+        refresh = Gtk.Button.new_from_icon_name('view-refresh-symbolic')
+        refresh.set_tooltip_text('刷新')
+        refresh.connect('clicked', lambda _button: self.update_status())
+
+        def build(page):
+            group = Adw.PreferencesGroup(title='设备与固件版本')
+            self._status_rows = {}
+            for key, title in [
+                ('kernel', '内核版本'),
+                ('userspace', '用户态软件版本'),
+                ('libfprint', '指纹驱动'),
+                ('fingerprint', '指纹'),
+                ('esfp', '指纹设备'),
+                ('keyboard', '键盘控制器'),
+                ('keyboard_fw', '键盘固件'),
+                ('vaapi', 'VA-API 驱动'),
+                ('mutter', 'Mutter (HDR)'),
+                ('vendor', '/vendor 分区'),
+            ]:
+                row = Adw.ActionRow(title=title, subtitle='…')
+                group.add(row)
+                self._status_rows[key] = row
+            page.add(group)
+            self.update_status()
+
+        self.open_subpage('设备与固件状态', build, header_end=refresh)
 
     def read_camera_awb(self, yaml_path, defaults):
         r_def, b_def, mb_def = defaults
@@ -1215,11 +1344,7 @@ class Settings(Adw.Application):
                         mb_val = val
         return r_val, b_val, mb_val
 
-    def add_camera_awb_group(self, page):
-        group = Adw.PreferencesGroup(
-            title='相机白平衡',
-            description='微调 libcamera 软件 ISP 的红/蓝白平衡增益偏移（仅修改 Awb 参数，'
-                        '保留原厂 CCM 与镜头暗角校准；重新打开相机生效）。')
+    def _add_camera_awb_rows(self, group):
         for sensor, title, yaml_path, defaults in CAMERA_AWB_SPECS:
             r_cur, b_cur, mb_cur = self.read_camera_awb(yaml_path, defaults)
             exists = os.path.isfile(yaml_path)
@@ -1306,10 +1431,13 @@ class Settings(Adw.Application):
             exp.add_row(mb_row)
             exp.add_row(act)
             group.add(exp)
-        page.add(group)
 
     def mirror_host(self):
-        return MIRROR_HOSTS[MIRROR_IDS[self.mirror_row.get_selected()]]
+        row = getattr(self, 'mirror_row', None)
+        idx = row.get_selected() if row is not None else 0
+        if idx < 0 or idx >= len(MIRROR_IDS):
+            idx = 0
+        return MIRROR_HOSTS[MIRROR_IDS[idx]]
 
     def protect_enabled(self):
         try:
@@ -1549,57 +1677,28 @@ class Settings(Adw.Application):
             '恢复首次切换镜像前的仓库备份。',
             lambda: self.open_terminal(['pkexec', '/usr/libexec/gts9wifi-mirrors', '--restore']))
 
-    def advanced_page(self):
-        page = Adw.PreferencesPage(title='高级', icon_name='dialog-warning-symbolic')
+    def nav_row(self, group, title, subtitle, callback):
+        row = Adw.ActionRow(title=title, subtitle=subtitle, activatable=True)
+        row.add_suffix(Gtk.Image.new_from_icon_name('go-next-symbolic'))
+        row.connect('activated', lambda _row: callback())
+        group.add(row)
+        return row
 
-        kernel = Adw.PreferencesGroup(
-            title='内核与启动',
-            description='内核随 sudo dnf upgrade --refresh 自动检查并刷写；此处保留启动分区回滚入口。')
-        self.action_row(kernel, '回滚',
-            '恢复最近一次系统分区及内核备份。',
-            '回滚', self.rollback_boot, destructive=True)
-        page.add(kernel)
-
-        self.add_hardware_switches_group(page)
-        self.add_wifi_regdom_group(page)
-
-        protection = Adw.PreferencesGroup(title='保护')
-        self.protect_row = Adw.SwitchRow(
-            title='保护不可升级的包',
-            subtitle='固定系统版本、内核、固件及未入源的传感器栈，安心运行 dnf upgrade',
-            active=self.protect_enabled())
-        guard = {'busy': False}
-
-        def protect_toggled(row, _pspec, guard=guard):
-            if guard['busy']:
-                return
-            action = 'on' if row.get_active() else 'off'
-            guard['busy'] = True
-            row.set_sensitive(False)
-
-            def worker():
-                result = run(['pkexec', PROTECT, action], timeout=30)
-                GLib.idle_add(finish, result)
-
-            def finish(result):
-                row.set_sensitive(True)
-                if result is None or result.returncode != 0:
-                    row.set_active(self.protect_enabled())
-                guard['busy'] = False
-                return False
-
-            threading.Thread(target=worker, daemon=True).start()
-
-        self.protect_row.connect('notify::active', protect_toggled)
-        protection.add(self.protect_row)
-        page.add(protection)
-
-        self.add_logging_group(page)
-        return page
+    def open_subpage(self, title, builder, header_end=None):
+        pref_page = Adw.PreferencesPage()
+        builder(pref_page)
+        header = Adw.HeaderBar()
+        if header_end is not None:
+            header.pack_end(header_end)
+        toolbar = Adw.ToolbarView()
+        toolbar.add_top_bar(header)
+        toolbar.set_content(pref_page)
+        nav_page = Adw.NavigationPage(title=title, child=toolbar)
+        self.window.push_subpage(nav_page)
 
     def action_row(self, group, title, subtitle, button_label, callback, destructive=False):
         row = Adw.ActionRow(title=title, subtitle=subtitle)
-        button = Gtk.Button(label=button_label)
+        button = Gtk.Button(label=button_label, valign=Gtk.Align.CENTER)
         if destructive:
             button.add_css_class('destructive-action')
         button.connect('clicked', lambda _button: callback())
@@ -1660,34 +1759,6 @@ class Settings(Adw.Application):
                 subprocess.Popen([term, *args, 'bash', '-lc', script])
                 return
         self.alert('未找到终端', '请手动运行以下命令：\n' + command)
-
-    def status_page(self):
-        page = Adw.PreferencesPage(title='状态', icon_name='dialog-information-symbolic')
-        group = Adw.PreferencesGroup(title='系统')
-        refresh = Gtk.Button.new_from_icon_name('view-refresh-symbolic')
-        refresh.set_tooltip_text('刷新')
-        refresh.connect('clicked', lambda _button: self.update_status())
-        header = Adw.ActionRow(title='设备与固件状态')
-        header.add_suffix(refresh)
-        group.add(header)
-        for key, title in [
-            ('kernel', '内核版本'),
-            ('userspace', '用户态软件版本'),
-            ('libfprint', '指纹驱动'),
-            ('fingerprint', '指纹'),
-            ('esfp', '指纹设备'),
-            ('keyboard', '键盘控制器'),
-            ('keyboard_fw', '键盘固件'),
-            ('vaapi', 'VA-API 驱动'),
-            ('mutter', 'Mutter (HDR)'),
-            ('vendor', '/vendor分区'),
-        ]:
-            row = Adw.ActionRow(title=title, subtitle='…')
-            group.add(row)
-            self._status_rows[key] = row
-        page.add(group)
-        self.update_status()
-        return page
 
     def update_status(self):
         rows = self._status_rows
