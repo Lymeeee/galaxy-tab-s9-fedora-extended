@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.34
+Version:        0.18.35
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -461,6 +461,12 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Tue Dec 29 2026 Lymeeee <mr_xunyu@163.com> - 0.18.35-1
+- gts9wifi-settings: add StartupWMClass=io.github.lymeeee.Gts9wifiSettings to
+  gts9wifi-settings.desktop and set Gtk.Window default icon name so GNOME Shell
+  matches the running Wayland window to its app icon and Chinese name in the
+  dock and overview.
+
 * Tue Dec 29 2026 Lymeeee <mr_xunyu@163.com> - 0.18.34-1
 - gts9wifi-settings: streamline UI from 6 tabs into 5 GNOME HIG-aligned pages
   (电源 / 显示 / S Pen / 外设与音频 / 系统). Group everyday hardware controls

@@ -7,3 +7,4 @@ Terminal=false
 Type=Application
 Categories=Settings;System;
 StartupNotify=true
+StartupWMClass=io.github.lymeeee.Gts9wifiSettings

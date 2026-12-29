@@ -168,6 +168,7 @@ class Settings(Adw.Application):
 
     def activate(self, app):
         set_fast_poll(True)
+        Gtk.Window.set_default_icon_name('gts9wifi-settings')
         window = Adw.PreferencesWindow(application=app, title='平板杂项设置')
         window.set_default_size(540, 820)
         window.connect('destroy', self._on_window_destroy)
