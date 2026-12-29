@@ -28,6 +28,7 @@ CAMERA_CALIB = '/usr/libexec/gts9wifi-camera-calib'
 IME = '/usr/libexec/gts9wifi-ime'
 ZH_TRANSLATIONS = '/usr/libexec/gts9wifi-zh-translations'
 LIBREPODS = '/usr/libexec/gts9wifi-librepods'
+OSU_LAZER = '/usr/libexec/gts9wifi-osu-lazer'
 WIDEVINE = '/usr/libexec/gts9wifi-widevine'
 SPEN_BUTTON = '/usr/libexec/gts9wifi-spen-button'
 SPEN_BUTTON_CONF = '/etc/gts9wifi/spen-button'
@@ -1027,6 +1028,9 @@ class Settings(Adw.Application):
             '从 Lymeeee/librepods_next 最新 Release 自动下载安装或更新 aarch64 RPM，'
             '并配置 BlueZ Apple DeviceID（含后台服务、设置应用与顶栏电量圆环插件）。',
             '安装/更新', self.install_librepods)
+        self.action_row(applications, 'osu!lazer',
+            '开一把',
+            '安装/更新', self.install_osu_lazer)
         self.action_row(applications, 'Widevine DRM 修补',
             '从 Google Chrome 官方 aarch64 RPM 提取原生 Widevine CDM，'
             '供 Firefox / Chromium 播放 Apple Music 等受保护内容（约 140 MB）。',
@@ -1408,6 +1412,21 @@ class Settings(Adw.Application):
             '自动下载并安装/更新 aarch64 RPM，配置 BlueZ Apple DeviceID，'
             '并启用后台服务与 GNOME 顶栏插件。',
             lambda: self.open_terminal([LIBREPODS]))
+
+    def install_osu_lazer(self):
+        installed = rpm('osu-lazer')
+        if installed != '未安装':
+            heading = '更新 osu!lazer？'
+            status = f'当前已安装版本：{installed}。\n'
+        else:
+            heading = '安装 osu!lazer？'
+            status = ''
+        self.confirm_simple(
+            heading,
+            status +
+            '将从 https://github.com/Lymeeee/osu 最新 Release '
+            '自动下载并安装/更新 Fedora 45 aarch64 RPM。',
+            lambda: self.open_terminal([OSU_LAZER]))
 
     def install_widevine(self):
         self.confirm_simple(

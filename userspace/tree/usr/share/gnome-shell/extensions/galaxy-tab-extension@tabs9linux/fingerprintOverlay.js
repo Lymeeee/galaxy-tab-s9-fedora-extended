@@ -198,6 +198,9 @@ export class FingerprintOverlay {
         this._icon = null;
         this._target = null;
         this._monitor = null;
+        this._dsiOrigin = null;
+        this._dsiConnectorKnown = false;
+        this._dsiConnectorActive = true;
         this._rect = DEFAULT_FOD_RECT;
         this._transform = 0;
         this._active = false;
@@ -270,6 +273,23 @@ export class FingerprintOverlay {
         this._monitorsId = Main.layoutManager.connect('monitors-changed', () => {
             this._refreshGeometry();
             this._layout();
+            if (this._active && !this._dismissed && !this._exitingRelease) {
+                if (this._monitor) {
+                    if (!this._container.visible) {
+                        this._applySessionDim();
+                        this._container.show();
+                        this._scheduleUiReady(GLib.get_monotonic_time());
+                    } else {
+                        this._applySessionDim();
+                    }
+                    this._raise();
+                } else {
+                    this._uiReady = false;
+                    this._cancelUiReady();
+                    this._container?.hide();
+                    this._pulse(false);
+                }
+            }
             this._area.queue_repaint();
         });
         this._sessionModeId = Main.sessionMode.connect('updated', () => {
@@ -417,14 +437,37 @@ export class FingerprintOverlay {
                 try {
                     const reply = connection.call_finish(result);
                     const [, , logicalMonitors] = reply.deep_unpack();
+                    this._dsiConnectorKnown = true;
                     for (const monitor of logicalMonitors) {
                         const specs = monitor[5];
                         if (!specs.some(spec => spec[0] === 'DSI-1'))
                             continue;
+                        this._dsiConnectorActive = true;
+                        this._dsiOrigin = {
+                            x: Number(monitor[0]),
+                            y: Number(monitor[1]),
+                        };
                         this._transform = Number(monitor[3]) & 7;
                         this._layout();
+                        if (this._active && !this._dismissed && !this._exitingRelease) {
+                            if (this._monitor && !this._container?.visible) {
+                                this._applySessionDim();
+                                this._container?.show();
+                                this._scheduleUiReady(GLib.get_monotonic_time());
+                            }
+                            this._raise();
+                        }
                         this._area?.queue_repaint();
                         return;
+                    }
+                    this._dsiConnectorActive = false;
+                    this._dsiOrigin = null;
+                    this._layout();
+                    if (this._active && !this._monitor) {
+                        this._uiReady = false;
+                        this._cancelUiReady();
+                        this._container?.hide();
+                        this._pulse(false);
                     }
                 } catch {
                     // Keep the previous transform; geometry falls back to 0.
@@ -432,10 +475,38 @@ export class FingerprintOverlay {
             });
     }
 
+    _resolveInternalMonitor() {
+        const monitors = Main.layoutManager.monitors ?? [];
+        try {
+            const mm = global.backend?.get_monitor_manager?.();
+            const idx = mm?.get_monitor_for_connector?.('DSI-1');
+            if (Number.isInteger(idx)) {
+                if (idx >= 0 && idx < monitors.length)
+                    return monitors[idx];
+                if (idx < 0 && monitors.length > 0)
+                    return null;
+            }
+        } catch {
+            // Fall through to DisplayConfig origin match / primaryMonitor.
+        }
+        if (this._dsiOrigin) {
+            const match = monitors.find(
+                m => m.x === this._dsiOrigin.x && m.y === this._dsiOrigin.y);
+            if (match)
+                return match;
+        }
+        if (this._dsiConnectorKnown && !this._dsiConnectorActive)
+            return null;
+        return Main.layoutManager.primaryMonitor ?? monitors[0] ?? null;
+    }
+
     _layout() {
-        const monitor = Main.layoutManager.primaryMonitor;
-        if (!monitor || !this._container)
+        const monitor = this._resolveInternalMonitor();
+        if (!monitor || !this._container) {
+            this._monitor = null;
+            this._target = null;
             return;
+        }
         this._monitor = monitor;
         this._container.set_position(monitor.x, monitor.y);
         this._container.set_size(monitor.width, monitor.height);
@@ -533,7 +604,15 @@ export class FingerprintOverlay {
         this._cancelPending = false;
         this._clearSwallow();
         this._hdrActive = readInt(`${BACKLIGHT_DIR}/hbm_nits`, 0) > 0;
+        this._queryTransform();
         this._layout();
+        if (!this._monitor) {
+            this._pressed = false;
+            this._uiReady = false;
+            this._container.hide();
+            this._pulse(false);
+            return;
+        }
         this._applySessionDim();
         this._container.show();
         this._raise();

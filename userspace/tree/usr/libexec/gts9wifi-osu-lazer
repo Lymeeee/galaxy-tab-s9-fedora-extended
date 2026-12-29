@@ -1,0 +1,161 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Download and install or update the latest aarch64 osu!lazer RPM from
+# https://github.com/Lymeeee/osu Releases.
+set -eu
+
+[ "$(id -u)" -ne 0 ] || { echo "请以普通桌面用户身份运行，不要使用 root。" >&2; exit 1; }
+
+FORCE=${OSU_LAZER_FORCE:-0}
+if [ "${1:-}" = "--force" ] || [ "${1:-}" = "-f" ]; then
+    FORCE=1
+fi
+
+REPO=${OSU_LAZER_REPO:-Lymeeee/osu}
+TAG=${OSU_LAZER_TAG:-}
+if [ -n "$TAG" ]; then
+    API_URL="https://api.github.com/repos/${REPO}/releases/tags/${TAG}"
+else
+    API_URL="https://api.github.com/repos/${REPO}/releases/latest"
+fi
+
+dnf_cmd() {
+    if [ -f /etc/yum.repos.d/tailscale.repo ]; then
+        pkexec dnf --disablerepo=tailscale-stable "$@"
+    else
+        pkexec dnf "$@"
+    fi
+}
+
+echo "正在查询最新版本：${API_URL}"
+META=$(curl -fsSL \
+    -H "Accept: application/vnd.github+json" \
+    -H "User-Agent: gts9wifi-osu-lazer" \
+    "$API_URL")
+
+PARSED=$(printf '%s' "$META" | python3 -c '
+import json, sys
+
+data = json.load(sys.stdin)
+assets = data.get("assets", [])
+
+def is_arm64_rpm(name):
+    low = name.lower()
+    if not low.endswith(".rpm"):
+        return False
+    if "debuginfo" in low or "debugsource" in low or low.endswith(".src.rpm"):
+        return False
+    return low.endswith((".aarch64.rpm", ".arm64.rpm")) or "aarch64" in low or "arm64" in low
+
+arm64_rpms = [a for a in assets if is_arm64_rpm(a.get("name", ""))]
+rpm_asset = next((a for a in arm64_rpms if a.get("name", "").lower().startswith("osu-lazer-")), None)
+if rpm_asset is None and arm64_rpms:
+    rpm_asset = arm64_rpms[0]
+
+sums_asset = next(
+    (a for a in assets if a.get("name") in ("SHA256SUMS.txt", "SHA256SUMS")),
+    None,
+)
+
+tag = (data.get("tag_name") or "").replace("\n", " ")
+rpm_name = (rpm_asset.get("name") or "") if rpm_asset else ""
+rpm_url = (rpm_asset.get("browser_download_url") or "") if rpm_asset else ""
+digest = (rpm_asset.get("digest") or "") if rpm_asset else ""
+if digest.startswith("sha256:"):
+    digest = digest[len("sha256:"):]
+else:
+    digest = ""
+sums_url = (sums_asset.get("browser_download_url") or "") if sums_asset else ""
+
+for val in (tag, rpm_name, rpm_url, sums_url, digest):
+    print(val)
+')
+
+{
+    IFS= read -r RELEASE_TAG || true
+    IFS= read -r RPM_NAME || true
+    IFS= read -r RPM_URL || true
+    IFS= read -r SUMS_URL || true
+    IFS= read -r RPM_DIGEST || true
+} <<EOF
+$PARSED
+EOF
+
+if [ -z "$RPM_URL" ] || [ -z "$RPM_NAME" ]; then
+    echo "未在 ${REPO} Release (${RELEASE_TAG:-latest}) 中找到 aarch64 RPM。" >&2
+    exit 1
+fi
+
+INSTALLED_RPM=$(rpm -q --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm' osu-lazer 2>/dev/null || true)
+INSTALLED_EVR=$(rpm -q --qf '%{VERSION}-%{RELEASE}' osu-lazer 2>/dev/null || true)
+
+TMP_DIR=""
+cleanup() {
+    if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
+        rm -rf "$TMP_DIR"
+    fi
+}
+trap cleanup EXIT INT TERM
+
+UPDATED=0
+if [ "$FORCE" != "1" ] && [ -n "$INSTALLED_RPM" ] && [ "$INSTALLED_RPM" = "$RPM_NAME" ]; then
+    echo "osu!lazer 已是最新版本：${INSTALLED_EVR}（${RELEASE_TAG}）。"
+else
+    if [ -n "$INSTALLED_EVR" ]; then
+        echo "发现新版本（当前：${INSTALLED_EVR} -> 最新：${RELEASE_TAG} / ${RPM_NAME}）"
+    else
+        echo "即将安装 osu!lazer ${RELEASE_TAG}（${RPM_NAME}）"
+    fi
+
+    if [ -n "${OSU_LAZER_DIR:-}" ]; then
+        OUT_DIR=$OSU_LAZER_DIR
+        mkdir -p "$OUT_DIR"
+    else
+        TMP_DIR=$(mktemp -d /tmp/gts9wifi-osu-lazer.XXXXXX)
+        OUT_DIR=$TMP_DIR
+    fi
+    OUT="${OUT_DIR}/${RPM_NAME}"
+
+    echo "正在下载 ${RPM_URL}"
+    curl -fL --retry 3 -o "${OUT}.part" "$RPM_URL"
+    mv "${OUT}.part" "$OUT"
+
+    EXPECTED=""
+    if [ -n "$SUMS_URL" ]; then
+        EXPECTED=$(curl -fsSL "$SUMS_URL" | awk -v f="$RPM_NAME" '{
+            name = $2
+            sub(/^\*/, "", name)
+            if (name == f) { print $1; exit }
+        }' || true)
+    fi
+    if [ -z "$EXPECTED" ] && [ -n "$RPM_DIGEST" ]; then
+        EXPECTED=$RPM_DIGEST
+    fi
+
+    if [ -n "$EXPECTED" ]; then
+        echo "正在校验 SHA256..."
+        ACTUAL=$(sha256sum "$OUT" | awk '{print $1}')
+        if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "SHA256 校验失败：期望 ${EXPECTED}，实际 ${ACTUAL}" >&2
+            exit 1
+        fi
+        echo "SHA256 校验通过。"
+    fi
+
+    PKG_NEVRA=$(rpm -qp --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm' "$OUT" 2>/dev/null || true)
+    echo "正在安装 ${RPM_NAME}..."
+    if [ -n "$INSTALLED_RPM" ] && [ "$INSTALLED_RPM" = "$PKG_NEVRA" ]; then
+        dnf_cmd reinstall -y "$OUT"
+    else
+        dnf_cmd install -y "$OUT"
+    fi
+    UPDATED=1
+fi
+
+NEW_EVR=$(rpm -q --qf '%{VERSION}-%{RELEASE}' osu-lazer 2>/dev/null || true)
+echo
+if [ "$UPDATED" -eq 1 ]; then
+    echo "osu!lazer ${NEW_EVR:-${RELEASE_TAG}} 安装/更新完成！可在应用启动器中打开 osu!lazer，或运行 osu-lazer。"
+else
+    echo "osu!lazer ${NEW_EVR:-${RELEASE_TAG}} 已就绪。"
+fi

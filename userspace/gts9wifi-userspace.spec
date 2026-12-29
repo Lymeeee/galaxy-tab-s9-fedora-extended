@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.30
+Version:        0.18.31
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -339,6 +339,7 @@ fi
 %{_libexecdir}/gts9wifi-camera-calib
 %{_libexecdir}/gts9wifi-mem-sleep
 %{_libexecdir}/gts9wifi-librepods
+%{_libexecdir}/gts9wifi-osu-lazer
 %{_libexecdir}/gts9wifi-widevine
 %{_libexecdir}/gts9wifi-device-name
 %{_libexecdir}/gts9wifi-android-mounts
@@ -460,6 +461,13 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Tue Dec 29 2026 Lymeeee <mr_xunyu@163.com> - 0.18.31-1
+- gts9wifi-osu-lazer & gts9wifi-settings: add one-click osu!lazer Fedora 45
+  aarch64 RPM installer/updater ("开一把") backed by Lymeeee/osu Releases.
+- galaxy-tab-extension (fingerprintOverlay.js): bind the FOD overlay strictly
+  to internal connector DSI-1 instead of primaryMonitor and clear stale target
+  geometry when DSI-1 is unavailable or after external-display hotplug.
+
 * Tue Dec 29 2026 Lymeeee <mr_xunyu@163.com> - 0.18.30-1
 - gts9d / udev / systemd / gts9wifi-settings: resolve SM5714 (-0049), SM5440
   (-0063), SM5714-USBPD (-0033), and Wacom WEZ01 (-0056) sysfs paths and wake
