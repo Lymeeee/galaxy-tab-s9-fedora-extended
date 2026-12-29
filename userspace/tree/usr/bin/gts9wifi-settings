@@ -28,6 +28,7 @@ CAMERA_CALIB = '/usr/libexec/gts9wifi-camera-calib'
 IME = '/usr/libexec/gts9wifi-ime'
 ZH_TRANSLATIONS = '/usr/libexec/gts9wifi-zh-translations'
 LIBREPODS = '/usr/libexec/gts9wifi-librepods'
+WIFI_HOTSPOT = '/usr/libexec/gts9wifi-wifi-hotspot'
 OSU_LAZER = '/usr/libexec/gts9wifi-osu-lazer'
 WIDEVINE = '/usr/libexec/gts9wifi-widevine'
 SPEN_BUTTON = '/usr/libexec/gts9wifi-spen-button'
@@ -1195,7 +1196,7 @@ class Settings(Adw.Application):
         self.nav_row(
             setup,
             '扩展应用安装',
-            'LibrePods NEXT、osu!lazer、Widevine DRM 修补',
+            'LibrePods NEXT、Wi-Fi 热点、osu!lazer、Widevine DRM 修补',
             self.open_apps_subpage)
         self.nav_row(
             setup,
@@ -1228,6 +1229,10 @@ class Settings(Adw.Application):
                 '从 Lymeeee/librepods_next 最新 Release 自动下载安装或更新 aarch64 RPM，'
                 '并配置 BlueZ Apple DeviceID（含后台服务、设置应用与顶栏电量圆环插件）。',
                 '安装/更新', self.install_librepods)
+            self.action_row(apps, 'Linux Wi-Fi Hotspot（Wi-Fi 热点）',
+                '从 Lymeeee/linux-wifi-hotspot 最新 Release 自动下载安装或更新 GTK4/libadwaita aarch64 RPM，'
+                '支持图形化创建与共享 Wi-Fi 热点及二维码连接。',
+                '安装/更新', self.install_wifi_hotspot)
             self.action_row(apps, 'osu!lazer',
                 '开一把',
                 '安装/更新', self.install_osu_lazer)
@@ -1633,6 +1638,21 @@ class Settings(Adw.Application):
             '自动下载并安装/更新 aarch64 RPM，配置 BlueZ Apple DeviceID，'
             '并启用后台服务与 GNOME 顶栏插件。',
             lambda: self.open_terminal([LIBREPODS]))
+
+    def install_wifi_hotspot(self):
+        installed = rpm('linux-wifi-hotspot')
+        if installed != '未安装':
+            heading = '更新 Linux Wi-Fi Hotspot？'
+            status = f'当前已安装版本：{installed}。\n'
+        else:
+            heading = '安装 Linux Wi-Fi Hotspot？'
+            status = ''
+        self.confirm_simple(
+            heading,
+            status +
+            '将从 https://github.com/Lymeeee/linux-wifi-hotspot 最新 Release '
+            '自动下载并安装/更新 GTK4/libadwaita aarch64 RPM。',
+            lambda: self.open_terminal([WIFI_HOTSPOT]))
 
     def install_osu_lazer(self):
         installed = rpm('osu-lazer')

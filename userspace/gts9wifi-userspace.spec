@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.35
+Version:        0.18.36
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -339,6 +339,7 @@ fi
 %{_libexecdir}/gts9wifi-camera-calib
 %{_libexecdir}/gts9wifi-mem-sleep
 %{_libexecdir}/gts9wifi-librepods
+%attr(0755, root, root) %{_libexecdir}/gts9wifi-wifi-hotspot
 %{_libexecdir}/gts9wifi-osu-lazer
 %{_libexecdir}/gts9wifi-widevine
 %{_libexecdir}/gts9wifi-device-name
@@ -461,6 +462,12 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Tue Dec 29 2026 Lymeeee <mr_xunyu@163.com> - 0.18.36-1
+- gts9wifi-wifi-hotspot & gts9wifi-settings: add one-click Linux Wi-Fi Hotspot
+  (GTK4/libadwaita) aarch64 RPM installer/updater under 系统 -> 扩展应用安装,
+  pulling the matching Fedora aarch64 RPM from Lymeeee/linux-wifi-hotspot
+  Releases.
+
 * Tue Dec 29 2026 Lymeeee <mr_xunyu@163.com> - 0.18.35-1
 - gts9wifi-settings: add StartupWMClass=io.github.lymeeee.Gts9wifiSettings to
   gts9wifi-settings.desktop and set Gtk.Window default icon name so GNOME Shell
