@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.32
+Version:        0.18.33
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -461,6 +461,15 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Tue Dec 29 2026 Lymeeee <mr_xunyu@163.com> - 0.18.33-1
+- gts9d / gts9wifi-settings / UCM2 / PipeWire: add passwordless built-in
+  speaker lockout toggle ("禁用内置扬声器（防外放）") in Tab9 Settings
+  (配置 -> 应用与音效) via io.github.lymeeee.Gts9wifi D-Bus (GetSpeakerDisabled
+  / SetSpeakerDisabled). Disables all four CS35L45 AMP Enable Switches and
+  PRIMARY_MI2S_RX mixer, omits the UCM Speaker device, and suppresses
+  gts9wifi_speaker_eq + HiFi__Speaker__sink while keeping Bluetooth/USB-C
+  headphones and built-in digital microphones working normally.
+
 * Tue Dec 29 2026 Lymeeee <mr_xunyu@163.com> - 0.18.32-1
 - gts9d (sys/fs.rs): return None from find_i2c_attr() when the target sysfs
   attribute does not exist, preserving root.exists() semantics for callers.

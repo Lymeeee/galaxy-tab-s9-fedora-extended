@@ -3,6 +3,7 @@ use crate::system::controls::{
     fast_charge_node, fast_poll_node, list_controls, live_charge_limit, write_charge_limit_nodes,
 };
 use crate::system::power::{apply_cgroup_uclamp, apply_profile, get_saved_profile, PowerProfile};
+use crate::system::speaker_lock::{is_speaker_disabled, set_speaker_disabled};
 use crate::system::spen_button::{get_button_raw, set_button_raw};
 use crate::system::suspend_guard::charge_hold_node;
 use crate::system::wifi_regdom::{get_saved_regdom, live_phy0_country, set_regdom};
@@ -189,6 +190,26 @@ impl Gts9wifiService {
         Ok(canon)
     }
 
+    async fn get_speaker_disabled(&self) -> bool {
+        is_speaker_disabled(&self.root)
+    }
+
+    async fn set_speaker_disabled(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+        disabled: bool,
+    ) -> fdo::Result<bool> {
+        self.authorize(&hdr, ACTION_CONTROL).await?;
+        let root = self.root.clone();
+        let state = tokio::task::spawn_blocking(move || set_speaker_disabled(&root, disabled))
+            .await
+            .map_err(|e| fdo::Error::Failed(e.to_string()))?
+            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        let _ = Self::speaker_disabled_changed(&emitter, state).await;
+        Ok(state)
+    }
+
     async fn sync_cgroup_uclamp(&self) -> fdo::Result<()> {
         let p = PowerProfile::parse(&get_saved_profile(&self.root))
             .unwrap_or(PowerProfile::Balanced);
@@ -215,4 +236,7 @@ impl Gts9wifiService {
 
     #[zbus(signal)]
     async fn wifi_regdom_changed(emitter: &SignalEmitter<'_>, code: &str) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn speaker_disabled_changed(emitter: &SignalEmitter<'_>, disabled: bool) -> zbus::Result<()>;
 }

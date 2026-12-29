@@ -1,4 +1,8 @@
 use crate::sys::fs::SysRoot;
+use crate::system::speaker_lock::{
+    apply_hardware_state, is_speaker_disabled, parse_bool_flag, set_speaker_disabled,
+    write_speaker_disabled_state,
+};
 use crate::system::wifi_regdom::{
     apply_regdom_if_needed, get_saved_regdom, normalize_regdom, set_regdom,
 };
@@ -159,6 +163,12 @@ pub fn apply_saved_controls(root: &SysRoot) -> io::Result<()> {
 
     // Best-effort restore of persisted Wi-Fi regulatory domain (gts9d also guards late phy0/resume).
     let _ = apply_regdom_if_needed(root, false);
+
+    // Ensure PipeWire/WirePlumber drop-ins and hardware amp lockout stay in sync when disabled.
+    if is_speaker_disabled(root) {
+        let _ = write_speaker_disabled_state(root, true);
+        apply_hardware_state(root, true);
+    }
     Ok(())
 }
 
@@ -192,6 +202,9 @@ pub fn run_cli(root: &SysRoot, args: &[String]) -> i32 {
             } else if name == "wifi-regdom" {
                 println!("{}", get_saved_regdom(root));
                 0
+            } else if name == "speaker-disabled" {
+                println!("{}", if is_speaker_disabled(root) { "1" } else { "0" });
+                0
             } else {
                 eprintln!("unknown control: {name}");
                 2
@@ -211,6 +224,19 @@ pub fn run_cli(root: &SysRoot, args: &[String]) -> i32 {
                     Ok(_) => 0,
                     Err(e) => {
                         eprintln!("failed to set wifi-regdom: {e}");
+                        1
+                    }
+                };
+            }
+            if name == "speaker-disabled" {
+                let Some(disabled) = parse_bool_flag(val) else {
+                    eprintln!("invalid value for speaker-disabled: {val}");
+                    return 2;
+                };
+                return match set_speaker_disabled(root, disabled) {
+                    Ok(_) => 0,
+                    Err(e) => {
+                        eprintln!("failed to set speaker-disabled: {e}");
                         1
                     }
                 };

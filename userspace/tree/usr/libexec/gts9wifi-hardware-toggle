@@ -10,6 +10,7 @@
 #   camera-auto-flash <0|1>
 #   camera-awb <front|rear> <rGainScale> <bGainScale> <maxBlueGain>
 #   speaker-protection <0|1>
+#   speaker-disabled <0|1>
 
 set -eu
 
@@ -142,6 +143,60 @@ EOF
 		chmod 0664 /var/lib/gts9wifi/camera-auto-flash 2>/dev/null || true
 		;;
 
+	speaker-disabled)
+		val="${1:-}"
+		case "$val" in
+			0|1) ;;
+			*) echo "speaker-disabled: value must be 0 or 1" >&2; exit 2 ;;
+		esac
+		if [ -x /usr/libexec/gts9wifi-device-control ]; then
+			exec /usr/libexec/gts9wifi-device-control set speaker-disabled "$val"
+		fi
+		if [ "$val" = "1" ]; then
+			install -d -m 0755 /etc/gts9wifi /etc/pipewire/pipewire.conf.d /etc/wireplumber/wireplumber.conf.d
+			printf '1\n' > /etc/gts9wifi/speaker-disabled
+			chmod 0644 /etc/gts9wifi/speaker-disabled
+			cat > /etc/pipewire/pipewire.conf.d/95-gts9wifi-speaker-disabled.conf <<'EOF'
+# Managed by gts9wifi-hardware-toggle: disable built-in speaker EQ virtual sink
+context.properties = {
+    gts9wifi.speaker.disabled = true
+}
+EOF
+			chmod 0644 /etc/pipewire/pipewire.conf.d/95-gts9wifi-speaker-disabled.conf
+			cat > /etc/wireplumber/wireplumber.conf.d/95-gts9wifi-speaker-disabled.conf <<'EOF'
+# Managed by gts9wifi-hardware-toggle: disable built-in ALSA speaker sink node
+monitor.alsa.rules = [
+  {
+    matches = [
+      {
+        node.name = "alsa_output.platform-sound.HiFi__Speaker__sink"
+      }
+    ]
+    actions = {
+      update-props = {
+        node.disabled = true
+      }
+    }
+  }
+]
+EOF
+			chmod 0644 /etc/wireplumber/wireplumber.conf.d/95-gts9wifi-speaker-disabled.conf
+			if [ -x /usr/libexec/gts9wifi-speaker-routing ]; then
+				/usr/libexec/gts9wifi-speaker-routing >/dev/null 2>&1 || true
+			fi
+		else
+			rm -f /etc/gts9wifi/speaker-disabled \
+				/etc/pipewire/pipewire.conf.d/95-gts9wifi-speaker-disabled.conf \
+				/etc/wireplumber/wireplumber.conf.d/95-gts9wifi-speaker-disabled.conf
+			if [ -x /usr/libexec/gts9wifi-speaker-routing ]; then
+				/usr/libexec/gts9wifi-speaker-routing >/dev/null 2>&1 || true
+			fi
+			if [ -x /usr/libexec/gts9wifi-speaker-protection ]; then
+				/usr/libexec/gts9wifi-speaker-protection >/dev/null 2>&1 || true
+			fi
+		fi
+		;;
+
 	speaker-protection)
 		val="${1:-}"
 		case "$val" in
@@ -261,7 +316,7 @@ PY
 		;;
 
 	*)
-		echo "usage: gts9wifi-hardware-toggle <flashlight|vibrator|spen-palm|spen-parallax|display-vrr|display-acl|camera-auto-flash|camera-awb|speaker-protection> ..." >&2
+		echo "usage: gts9wifi-hardware-toggle <flashlight|vibrator|spen-palm|spen-parallax|display-vrr|display-acl|camera-auto-flash|camera-awb|speaker-protection|speaker-disabled> ..." >&2
 		exit 2
 		;;
 esac

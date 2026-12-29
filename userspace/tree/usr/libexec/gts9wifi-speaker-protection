@@ -27,8 +27,13 @@ case "${1:-}" in
 esac
 
 PROTECTION_CONF="/var/lib/gts9wifi/speaker-protection"
+SPEAKER_DISABLED_FLAG="/etc/gts9wifi/speaker-disabled"
 CAL_DIR="/var/lib/gts9wifi/speaker-cal"
 CAL_FILES="temp_cal rdc_cal rdc_cal_r rdc_cal_b rdc_cal_br vsc_cal vsc_cal_r vsc_cal_b vsc_cal_br isc_cal isc_cal_r isc_cal_b isc_cal_br"
+
+speaker_disabled() {
+	[ -e "$SPEAKER_DISABLED_FLAG" ]
+}
 
 protection_disabled() {
 	[ -r "$PROTECTION_CONF" ] || return 1
@@ -127,6 +132,15 @@ run_pass() {
 	done
 	if [ -z "$CARD" ]; then
 		echo "gts9wifi-speaker-protection: timed out waiting for CS35L45 controls" >&2
+		return 0
+	fi
+
+	if speaker_disabled; then
+		amixer -c "$CARD" cset name="PRIMARY_MI2S_RX Audio Mixer MultiMedia1" 0 >/dev/null 2>&1 || true
+		amixer -c "$CARD" cset name="Front Left AMP Enable Switch" 0 >/dev/null 2>&1 || true
+		amixer -c "$CARD" cset name="Front Right AMP Enable Switch" 0 >/dev/null 2>&1 || true
+		amixer -c "$CARD" cset name="Rear Left AMP Enable Switch" 0 >/dev/null 2>&1 || true
+		amixer -c "$CARD" cset name="Rear Right AMP Enable Switch" 0 >/dev/null 2>&1 || true
 		return 0
 	fi
 
@@ -241,7 +255,7 @@ if [ "$RESUME_MODE" -eq 1 ]; then
 		break
 	done
 else
-	if [ "$ACTION" != "disable" ] && ! protection_disabled; then
+	if ! speaker_disabled && [ "$ACTION" != "disable" ] && ! protection_disabled; then
 		cache_cal_from_secefs
 	fi
 	run_pass

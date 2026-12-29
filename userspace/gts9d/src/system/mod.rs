@@ -7,6 +7,7 @@ pub mod dbus_api;
 pub mod hbm_guard;
 pub mod power;
 pub mod rtc;
+pub mod speaker_lock;
 pub mod spen_button;
 pub mod spen_remote;
 pub mod suspend_guard;

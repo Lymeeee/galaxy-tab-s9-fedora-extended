@@ -47,6 +47,7 @@ PANEL_ACL_CONF = '/var/lib/gts9wifi/panel-acl-mode'
 ADAPTIVE_VRR_CONF = '/var/lib/gts9wifi/adaptive-vrr'
 CAMERA_AUTO_FLASH_CONF = '/var/lib/gts9wifi/camera-auto-flash'
 SPEAKER_PROTECTION_CONF = '/var/lib/gts9wifi/speaker-protection'
+SPEAKER_DISABLED_FLAG = '/etc/gts9wifi/speaker-disabled'
 WIFI_REGDOM_CONF = '/var/lib/gts9wifi/wifi-regdom'
 WIFI_REGDOM_PRESETS = [
     ('auto', '自动（跟随路由器 802.11d）'),
@@ -979,10 +980,16 @@ class Settings(Adw.Application):
         page = Adw.PreferencesPage(title='配置', icon_name='applications-system-symbolic')
 
         applications = Adw.PreferencesGroup(title='应用与音效')
+        spk_disabled = self.speaker_disabled()
+        spk_off_row = Adw.SwitchRow(
+            title='禁用内置扬声器（防外放）',
+            subtitle='关闭四扬声器硬件功放并隐藏内置外放输出（不影响蓝牙/USB 耳机与内置麦克风）；切换时耳机音频会短暂中断 1~2 秒。',
+            active=spk_disabled)
+        applications.add(spk_off_row)
         self.action_row(applications, '扬声器内置调音',
             'PipeWire 原生低音增强与 9 段均衡器（仅作用于内置扬声器，修改后点击重载生效）。',
             '编辑配置', self.edit_speaker_eq)
-        self.action_row(applications, '重载扬声器调音',
+        reload_eq_row = self.action_row(applications, '重载扬声器调音',
             '应用对内置调音配置的修改，或恢复默认调音。',
             '重载', self.reload_speaker_eq)
         spk_prot_on = (read(SPEAKER_PROTECTION_CONF) or '1').strip().lower() not in ('0', 'false', 'off', 'no')
@@ -1005,7 +1012,7 @@ class Settings(Adw.Application):
 
             def finish(result):
                 spk_prot_guard['busy'] = False
-                row.set_sensitive(True)
+                row.set_sensitive(not self.speaker_disabled())
                 if result is None or result.returncode != 0:
                     spk_prot_guard['busy'] = True
                     cur = (read(SPEAKER_PROTECTION_CONF) or '1').strip().lower() not in ('0', 'false', 'off', 'no')
@@ -1024,6 +1031,64 @@ class Settings(Adw.Application):
             active=self.show_direct_speaker_enabled())
         self.show_direct_row.connect('notify::active', self.show_direct_speaker_toggled)
         applications.add(self.show_direct_row)
+
+        speaker_dep_rows = (reload_eq_row, spk_prot_row, self.show_direct_row)
+
+        def sync_speaker_dep_rows(disabled):
+            for dep in speaker_dep_rows:
+                dep.set_sensitive(not disabled)
+
+        sync_speaker_dep_rows(spk_disabled)
+        spk_off_guard = {'busy': False}
+
+        def on_spk_off_toggled(row, _pspec):
+            if spk_off_guard['busy']:
+                return
+            want_disabled = row.get_active()
+            spk_off_guard['busy'] = True
+            row.set_sensitive(False)
+            sync_speaker_dep_rows(True)
+
+            def worker():
+                res = daemon_call(
+                    'SetSpeakerDisabled',
+                    GLib.Variant('(b)', (bool(want_disabled),)),
+                    30000)
+                ok = res is not None
+                if not ok:
+                    r = run(
+                        ['pkexec', HW_TOGGLE, 'speaker-disabled', '1' if want_disabled else '0'],
+                        timeout=60)
+                    ok = r is not None and r.returncode == 0
+                restart_ok = True
+                if ok:
+                    user_conf = os.path.expanduser(
+                        '~/.config/pipewire/pipewire.conf.d/90-gts9wifi-speaker-eq.conf')
+                    try:
+                        self._ensure_user_speaker_eq_override(user_conf)
+                    except OSError:
+                        pass
+                    pw = run(['systemctl', '--user', 'restart', 'pipewire', 'wireplumber'], timeout=15)
+                    restart_ok = pw is not None and pw.returncode == 0
+                GLib.idle_add(finish, ok, restart_ok)
+
+            def finish(ok, restart_ok):
+                actual = self.speaker_disabled()
+                spk_off_guard['busy'] = True
+                row.set_active(actual)
+                spk_off_guard['busy'] = False
+                row.set_sensitive(True)
+                sync_speaker_dep_rows(actual)
+                if not ok:
+                    self.alert('无法切换内置扬声器状态', '请确认 gts9d 服务正常运行，或授权后重试。')
+                elif not restart_ok:
+                    self.alert('状态已保存，但音频服务重载失败',
+                               '请尝试在终端运行 systemctl --user restart pipewire wireplumber。')
+                return False
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        spk_off_row.connect('notify::active', on_spk_off_toggled)
         self.action_row(applications, 'LibrePods NEXT（AirPods 伴侣）',
             '从 Lymeeee/librepods_next 最新 Release 自动下载安装或更新 aarch64 RPM，'
             '并配置 BlueZ Apple DeviceID（含后台服务、设置应用与顶栏电量圆环插件）。',
@@ -1254,16 +1319,43 @@ class Settings(Adw.Application):
             return False
         return '# BEGIN gts9wifi-protect' in conf and os.path.exists('/etc/dnf/vars/releasever')
 
+    def speaker_disabled(self):
+        res = daemon_call('GetSpeakerDisabled', None, 2000)
+        if res is not None and len(res) >= 1:
+            return bool(res[0])
+        return os.path.exists(SPEAKER_DISABLED_FLAG)
+
     def _ensure_user_speaker_eq_override(self, path):
         if not os.path.exists(path):
             return
         with open(path, 'r', encoding='utf-8') as f:
             text = f.read()
-        lines = [
-            line for line in text.splitlines(keepends=True)
-            if 'gts9wifi.speaker-eq.custom = !true' not in line
-        ]
+        lines = []
+        for line in text.splitlines(keepends=True):
+            if 'gts9wifi.speaker-eq.custom = !true' in line:
+                indent = line[:len(line) - len(line.lstrip(' \t'))]
+                lines.append(f'{indent}condition = [ {{ gts9wifi.speaker.disabled = !true }} ]\n')
+            else:
+                lines.append(line)
         cleaned = ''.join(lines)
+        has_disabled_cond = any(
+            not line.lstrip().startswith('#')
+            and 'gts9wifi.speaker.disabled' in line
+            for line in cleaned.splitlines()
+        )
+        if not has_disabled_cond:
+            patched = []
+            injected = False
+            for line in cleaned.splitlines(keepends=True):
+                patched.append(line)
+                if not injected and not line.lstrip().startswith('#') and (
+                        'flags = [ nofail ]' in line or 'libpipewire-module-filter-chain' in line):
+                    indent = line[:len(line) - len(line.lstrip(' \t'))]
+                    if 'libpipewire-module-filter-chain' in line:
+                        indent += '    '
+                    patched.append(f'{indent}condition = [ {{ gts9wifi.speaker.disabled = !true }} ]\n')
+                    injected = True
+            cleaned = ''.join(patched)
         has_active_override = any(
             not line.lstrip().startswith('#')
             and 'gts9wifi.speaker-eq.custom' in line
@@ -1358,7 +1450,7 @@ class Settings(Adw.Application):
             GLib.idle_add(finish, ok)
 
         def finish(ok):
-            row.set_sensitive(True)
+            row.set_sensitive(not self.speaker_disabled())
             if not ok:
                 row.set_active(self.show_direct_speaker_enabled())
                 self.alert('切换失败', '无法更新 WirePlumber 配置或重启音频服务。')

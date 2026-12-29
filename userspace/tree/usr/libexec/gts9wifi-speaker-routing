@@ -32,7 +32,7 @@ CARD=""
 for idf in /proc/asound/card*/id; do
     [ -r "$idf" ] || continue
     case "$(cat "$idf")" in
-        sound|Samsung-Galaxy-Tab-S9)
+        sound|Samsung-Galaxy-Tab-S9|SamsungGalaxyTa)
             CARD="${idf#/proc/asound/card}"
             CARD="${CARD%/id}"
             break
@@ -43,6 +43,19 @@ if [ -z "$CARD" ]; then
     CARD="$(aplay -l 2>/dev/null | sed -n 's/^card \([0-9][0-9]*\): .*\[Samsung-Galaxy-Tab-S9\].*/\1/p' | head -n 1)"
 fi
 [ -n "$CARD" ] || exit 0
+
+# Respect user-configured built-in speaker lockout: keep hardware amps and
+# MI2S mixer off without re-enabling speaker routing on boot/alsa-restore/rotation.
+if [ -e /etc/gts9wifi/speaker-disabled ]; then
+    if [ $# -eq 0 ]; then
+        amixer -c "$CARD" cset name='PRIMARY_MI2S_RX Audio Mixer MultiMedia1' 0 >/dev/null 2>&1 || true
+        amixer -c "$CARD" cset name='Front Left AMP Enable Switch' 0 >/dev/null 2>&1 || true
+        amixer -c "$CARD" cset name='Front Right AMP Enable Switch' 0 >/dev/null 2>&1 || true
+        amixer -c "$CARD" cset name='Rear Left AMP Enable Switch' 0 >/dev/null 2>&1 || true
+        amixer -c "$CARD" cset name='Rear Right AMP Enable Switch' 0 >/dev/null 2>&1 || true
+    fi
+    exit 0
+fi
 
 # Only rewrite volumes/mode on default full init (no orientation argument);
 # live rotation only updates channel routing to stay glitch-free.
