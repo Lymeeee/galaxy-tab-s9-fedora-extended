@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.31
+Version:        0.18.32
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -461,6 +461,14 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Tue Dec 29 2026 Lymeeee <mr_xunyu@163.com> - 0.18.32-1
+- gts9d (sys/fs.rs): return None from find_i2c_attr() when the target sysfs
+  attribute does not exist, preserving root.exists() semantics for callers.
+- galaxy-tab-extension (fingerprintOverlay.js): avoid repeated D-Bus polling
+  when DSI-1 is unavailable, guard async DisplayConfig callback after
+  disable(), and route DSI-1 recovery through _show() for full capture/icon
+  initialization.
+
 * Tue Dec 29 2026 Lymeeee <mr_xunyu@163.com> - 0.18.31-1
 - gts9wifi-osu-lazer & gts9wifi-settings: add one-click osu!lazer Fedora 45
   aarch64 RPM installer/updater ("开一把") backed by Lymeeee/osu Releases.

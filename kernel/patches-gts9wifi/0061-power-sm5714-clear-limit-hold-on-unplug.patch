@@ -8,9 +8,10 @@ re-plugging inside the hysteresis band (e.g. 87 %, between 85 % and
 90 %) kept limit_hold=true and refused to start charging until the pack
 dropped below start_threshold.
 
-- Clear sm->limit_hold when external power is offline (in
+- Clear sm->limit_hold strictly when external power is offline
+  (online == 0, never on negative I2C read errors) in
   sm5714_configure_charging(), sm5714_battery_set_pd_contract() on
-  detach, and sm5714_poll_work()), so every fresh plug-in inside
+  detach, and sm5714_poll_work(), so every fresh plug-in inside
   [start_threshold, end_threshold) charges normally up to end_threshold
   while keeping hysteresis intact as long as the cable stays attached.
 - Clear sm->limit_hold when end_threshold is raised above its previous
@@ -19,36 +20,50 @@ dropped below start_threshold.
 
 ---
 diff --git a/drivers/power/supply/sm5714_battery.c b/drivers/power/supply/sm5714_battery.c
-index f1349ed..a2d7c1e 100644
+index f1349ed..9c8b4d2 100644
 --- a/drivers/power/supply/sm5714_battery.c
 +++ b/drivers/power/supply/sm5714_battery.c
-@@ -430,6 +430,7 @@ static int sm5714_configure_charging(struct sm5714_battery *sm)
+@@ -419,6 +419,7 @@ static int sm5714_configure_charging(struct sm5714_battery *sm)
+ 	unsigned int input_ma, fast_ma;
+ 	unsigned int typec_mv, typec_ma;
+ 	enum sm5714_charge_thermal_state thermal_state;
++	int online;
+ 	int usb_type;
+ 	int temp;
+ 	int ret;
+@@ -429,7 +430,10 @@ static int sm5714_configure_charging(struct sm5714_battery *sm)
+ 		goto out_unlock;
  	}
  
- 	if (sm5714_get_online(sm) <= 0) {
-+		WRITE_ONCE(sm->limit_hold, false);
+-	if (sm5714_get_online(sm) <= 0) {
++	online = sm5714_get_online(sm);
++	if (online <= 0) {
++		if (online == 0)
++			WRITE_ONCE(sm->limit_hold, false);
  		ret = sm5714_chg_update_bits(sm, SM5714_CHG_REG_CNTL1,
  					     SM5714_CHG_CNTL1_ENQ4FET, 0);
  		goto out_unlock;
-@@ -651,6 +652,8 @@ int sm5714_battery_set_pd_contract(unsigned int mv, unsigned int ma)
+@@ -651,6 +655,8 @@ int sm5714_battery_set_pd_contract(unsigned int mv, unsigned int ma)
  	direct = READ_ONCE(sm->direct_charging);
  	WRITE_ONCE(sm->typec_mv, mv);
  	WRITE_ONCE(sm->typec_ma, ma);
-+	if (!now_present && sm5714_get_online(sm) <= 0)
++	if (!now_present && sm5714_get_online(sm) == 0)
 +		WRITE_ONCE(sm->limit_hold, false);
  	if (now_present && sm5714_get_online(sm) > 0 && !direct)
  		ret = sm5714_configure_charging(sm);
  
-@@ -1286,6 +1289,8 @@ static int sm5714_bat_set_property(struct power_supply *psy,
+@@ -1286,7 +1292,9 @@ static int sm5714_bat_set_property(struct power_supply *psy,
  	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
  		if (val->intval < 50 || val->intval > 100)
  			return -EINVAL;
-+		if (val->intval > sm->end_threshold)
+-		sm->end_threshold = val->intval;
++		if (val->intval > READ_ONCE(sm->end_threshold))
 +			WRITE_ONCE(sm->limit_hold, false);
- 		sm->end_threshold = val->intval;
++		WRITE_ONCE(sm->end_threshold, val->intval);
  		/* Keep a usable band whatever order the two are written in. */
  		if (sm->start_threshold >= sm->end_threshold)
-@@ -1400,7 +1405,9 @@ static void sm5714_poll_work(struct work_struct *work)
+ 			sm->start_threshold = sm->end_threshold - 5;
+@@ -1400,7 +1408,9 @@ static void sm5714_poll_work(struct work_struct *work)
  	    sm5714_get_capacity(sm, &capacity))
  		capacity = sm->last_capacity;
  
@@ -59,17 +74,23 @@ index f1349ed..a2d7c1e 100644
  		sm5714_configure_charging(sm);
  		status = sm5714_get_status(sm);
  	}
-@@ -1607,7 +1614,12 @@ static ssize_t charge_limit_store(struct device *dev,
+@@ -1601,13 +1611,17 @@ static ssize_t charge_limit_store(struct device *dev,
+ 				  const char *buf, size_t count)
+ {
+ 	struct sm5714_battery *sm = dev_get_drvdata(dev);
++	unsigned int new_end;
+ 	bool enabled;
+ 	int ret;
+ 
+ 	ret = kstrtobool(buf, &enabled);
  	if (ret)
  		return ret;
  
 -	sm->end_threshold = enabled ? SM5714_LIMIT_END_DEFAULT : 100;
-+	{
-+		unsigned int new_end = enabled ? SM5714_LIMIT_END_DEFAULT : 100;
-+		if (new_end > sm->end_threshold)
-+			WRITE_ONCE(sm->limit_hold, false);
-+		sm->end_threshold = new_end;
-+	}
++	new_end = enabled ? SM5714_LIMIT_END_DEFAULT : 100;
++	if (new_end > READ_ONCE(sm->end_threshold))
++		WRITE_ONCE(sm->limit_hold, false);
++	WRITE_ONCE(sm->end_threshold, new_end);
  	sm->start_threshold = SM5714_LIMIT_START_DEFAULT;
  	dev_info(dev, "charge limit %s\n", enabled ? "90 %" : "off");
  	sm5714_charge_control_changed(sm);

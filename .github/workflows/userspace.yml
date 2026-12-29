@@ -56,6 +56,8 @@ jobs:
               sh -n /work/userspace/tree/usr/libexec/gts9wifi-mem-sleep
               sh -n /work/userspace/tree/usr/lib/systemd/system-sleep/gts9wifi-camera-suspend
               sh -n /work/userspace/tree/usr/libexec/gts9wifi-camera-resume
+              sh -n /work/userspace/tree/usr/libexec/gts9wifi-librepods
+              sh -n /work/userspace/tree/usr/libexec/gts9wifi-osu-lazer
               for helper in /work/userspace/tree/usr/bin/* /work/userspace/tree/usr/libexec/* /work/userspace/tree/usr/lib/systemd/system-sleep/*; do
                 [ -f "$helper" ] || continue
                 [ -x "$helper" ] || { echo "not executable: $helper" >&2; exit 1; }

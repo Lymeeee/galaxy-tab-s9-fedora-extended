@@ -201,6 +201,7 @@ export class FingerprintOverlay {
         this._dsiOrigin = null;
         this._dsiConnectorKnown = false;
         this._dsiConnectorActive = true;
+        this._unavailable = false;
         this._rect = DEFAULT_FOD_RECT;
         this._transform = 0;
         this._active = false;
@@ -276,18 +277,13 @@ export class FingerprintOverlay {
             if (this._active && !this._dismissed && !this._exitingRelease) {
                 if (this._monitor) {
                     if (!this._container.visible) {
-                        this._applySessionDim();
-                        this._container.show();
-                        this._scheduleUiReady(GLib.get_monotonic_time());
+                        this._show(GLib.get_monotonic_time(), false);
                     } else {
                         this._applySessionDim();
+                        this._raise();
                     }
-                    this._raise();
-                } else {
-                    this._uiReady = false;
-                    this._cancelUiReady();
-                    this._container?.hide();
-                    this._pulse(false);
+                } else if (!this._unavailable || this._container.visible) {
+                    this._markUnavailable();
                 }
             }
             this._area.queue_repaint();
@@ -340,6 +336,8 @@ export class FingerprintOverlay {
         this._dimLayer?.remove_all_transitions();
         this._dimActive = false;
         this._exitingRelease = 0;
+        this._active = false;
+        this._unavailable = false;
         this._uiReady = false;
         this._cancelPending = false;
         this._clearSwallow();
@@ -434,6 +432,8 @@ export class FingerprintOverlay {
             'GetCurrentState',
             null, null, Gio.DBusCallFlags.NONE, 1000, null,
             (connection, result) => {
+                if (!this._container)
+                    return;
                 try {
                     const reply = connection.call_finish(result);
                     const [, , logicalMonitors] = reply.deep_unpack();
@@ -450,12 +450,12 @@ export class FingerprintOverlay {
                         this._transform = Number(monitor[3]) & 7;
                         this._layout();
                         if (this._active && !this._dismissed && !this._exitingRelease) {
-                            if (this._monitor && !this._container?.visible) {
-                                this._applySessionDim();
-                                this._container?.show();
-                                this._scheduleUiReady(GLib.get_monotonic_time());
+                            if (this._monitor) {
+                                if (!this._container.visible)
+                                    this._show(GLib.get_monotonic_time(), false);
+                                else
+                                    this._raise();
                             }
-                            this._raise();
                         }
                         this._area?.queue_repaint();
                         return;
@@ -463,12 +463,9 @@ export class FingerprintOverlay {
                     this._dsiConnectorActive = false;
                     this._dsiOrigin = null;
                     this._layout();
-                    if (this._active && !this._monitor) {
-                        this._uiReady = false;
-                        this._cancelUiReady();
-                        this._container?.hide();
-                        this._pulse(false);
-                    }
+                    if (this._active && !this._monitor &&
+                        (!this._unavailable || this._container.visible))
+                        this._markUnavailable();
                 } catch {
                     // Keep the previous transform; geometry falls back to 0.
                 }
@@ -573,9 +570,9 @@ export class FingerprintOverlay {
             return;
         }
         this._exitingRelease = 0;
-        if (!wasActive || !this._container.visible)
+        if (!wasActive || (!this._container.visible && !this._unavailable))
             this._show(now);
-        else
+        else if (this._container.visible)
             this._raise();
         if (this._uiReady && now >= this._nextPulse) {
             this._pulse(true);
@@ -597,22 +594,35 @@ export class FingerprintOverlay {
         }
     }
 
-    _show(now) {
+    _markUnavailable() {
+        this._unavailable = true;
+        this._pressed = false;
+        this._uiReady = false;
+        this._cancelUiReady();
+        this._cancelPresentation();
+        this._setCapture(false);
+        this._syncAperture();
+        this._syncIcon();
+        this._container?.hide();
+        this._setTickInterval(TICK_IDLE_MS);
+        this._pulse(false);
+    }
+
+    _show(now, queryTransform = true) {
         this._cancelDimOut();
         this._cancelUiReady();
         this._exitingRelease = 0;
         this._cancelPending = false;
         this._clearSwallow();
         this._hdrActive = readInt(`${BACKLIGHT_DIR}/hbm_nits`, 0) > 0;
-        this._queryTransform();
+        if (queryTransform)
+            this._queryTransform();
         this._layout();
         if (!this._monitor) {
-            this._pressed = false;
-            this._uiReady = false;
-            this._container.hide();
-            this._pulse(false);
+            this._markUnavailable();
             return;
         }
+        this._unavailable = false;
         this._applySessionDim();
         this._container.show();
         this._raise();
@@ -631,6 +641,7 @@ export class FingerprintOverlay {
         this._cancelUiReady();
         this._cancelPending = false;
         this._active = false;
+        this._unavailable = false;
         if (!this._swallowButton && !this._swallowTouchSeq)
             this._setCapture(false);
         this._hdrActive = false;

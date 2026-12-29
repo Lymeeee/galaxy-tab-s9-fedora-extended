@@ -203,7 +203,7 @@ impl SysRoot {
         if self.exists(&drv_attr) {
             return Some(drv_attr);
         }
-        Some(dev_attr)
+        None
     }
 }
 
