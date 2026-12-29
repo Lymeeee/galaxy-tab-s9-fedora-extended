@@ -358,6 +358,9 @@ static void fts1ba90a_report_touch(struct fts1ba90a *ts, const u8 *ev)
 	x = (ev[1] << 4) | (ev[3] >> 4);
 	y = (ev[2] << 4) | (ev[3] & 0xf);
 
+	if (action == FTS_ACTION_PRESS || action == FTS_ACTION_MOVE)
+		wacom_wez01_clear_cover_closed();
+
 	if (fts1ba90a_fod_contact(ts, slot, action, x, y))
 		return;
 

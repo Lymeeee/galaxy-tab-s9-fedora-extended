@@ -8,10 +8,15 @@
 
 #if IS_REACHABLE(CONFIG_TOUCHSCREEN_WACOM_WEZ01)
 bool wacom_wez01_should_suppress_touch(void);
+void wacom_wez01_clear_cover_closed(void);
 #else
 static inline bool wacom_wez01_should_suppress_touch(void)
 {
 	return false;
+}
+
+static inline void wacom_wez01_clear_cover_closed(void)
+{
 }
 #endif
 

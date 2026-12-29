@@ -1731,11 +1731,28 @@ static int ana38407_cover_connect(struct input_handler *handler,
 		return ret;
 	}
 
+	ret = input_open_device(handle);
+	if (ret) {
+		input_unregister_handle(handle);
+		kfree(handle);
+		return ret;
+	}
+
+	if (test_bit(SW_LID, dev->sw)) {
+		struct ana38407 *ctx = READ_ONCE(ana38407_cover_ctx);
+
+		if (ctx) {
+			WRITE_ONCE(ctx->cover_closed, true);
+			schedule_work(&ctx->cover_work);
+		}
+	}
+
 	return 0;
 }
 
 static void ana38407_cover_disconnect(struct input_handle *handle)
 {
+	input_close_device(handle);
 	input_unregister_handle(handle);
 	kfree(handle);
 }

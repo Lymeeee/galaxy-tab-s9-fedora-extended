@@ -28,6 +28,7 @@
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
 #include <linux/unaligned.h>
+#include <linux/wacom_wez01.h>
 #include <linux/workqueue.h>
 
 #define POGO_EVENT_MCU		1
@@ -913,8 +914,11 @@ static void samsung_pogo_report_touchpad(struct samsung_pogo *pogo,
 		     get_unaligned_le16(point + 2) >= pogo->touchpad_max_y))
 			goto malformed;
 	}
-	if (status & BIT(15))
+	if (status & BIT(15)) {
+		if (payload[3] & BIT(0))
+			wacom_wez01_clear_cover_closed();
 		input_report_key(input, BTN_LEFT, payload[3] & BIT(0));
+	}
 	for (slot = 0; slot < 3; slot++) {
 		const u8 *point = payload + 4 + 6 * slot;
 		bool active = (status & BIT(11)) && (point[5] & BIT(0));
@@ -923,6 +927,7 @@ static void samsung_pogo_report_touchpad(struct samsung_pogo *pogo,
 		input_mt_report_slot_state(input, MT_TOOL_FINGER, active);
 		if (!active)
 			continue;
+		wacom_wez01_clear_cover_closed();
 		input_report_abs(input, ABS_MT_POSITION_X, get_unaligned_le16(point));
 		input_report_abs(input, ABS_MT_POSITION_Y, get_unaligned_le16(point + 2));
 		input_report_abs(input, ABS_MT_TOUCH_MAJOR, point[4]);
@@ -1017,10 +1022,12 @@ static void samsung_pogo_report_keys(struct samsung_pogo *pogo,
 			continue;
 		}
 
-		if (pressed)
+		if (pressed) {
+			wacom_wez01_clear_cover_closed();
 			__set_bit(code, pogo->keys_down);
-		else
+		} else {
 			__clear_bit(code, pogo->keys_down);
+		}
 		input_report_key(pogo->input, code, pressed);
 	}
 	input_sync(pogo->input);

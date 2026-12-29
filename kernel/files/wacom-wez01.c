@@ -189,6 +189,9 @@ struct wacom_wez01 {
 };
 
 static atomic_t wez01_pen_proximity = ATOMIC_INIT(0);
+static atomic_t wez01_cover_closed = ATOMIC_INIT(0);
+static DEFINE_SPINLOCK(wez01_cover_lock);
+static struct wacom_wez01 *wez01_active;
 
 static bool touch_suppression = true;
 module_param(touch_suppression, bool, 0644);
@@ -462,6 +465,62 @@ static void wacom_wez01_set_docked(struct wacom_wez01 *w, bool docked)
 		 docked ? "docked" : "undocked");
 }
 
+static bool wacom_wez01_set_cover_closed(struct wacom_wez01 *w, bool closed)
+{
+	unsigned long flags;
+	bool changed = false;
+
+	spin_lock_irqsave(&wez01_cover_lock, flags);
+	if (closed != w->cover_closed) {
+		w->cover_closed = closed;
+		atomic_set(&wez01_cover_closed, closed);
+		/*
+		 * SW_MACHINE_COVER is what the hardware means; SW_LID is the
+		 * one logind and GNOME act on.  The gpio-keys hall keeps
+		 * reporting SW_LID for plain covers, and the two never
+		 * contradict each other because each answers a different lid.
+		 */
+		input_report_switch(w->input, SW_MACHINE_COVER, closed);
+		input_report_switch(w->input, SW_LID, closed);
+		input_sync(w->input);
+		changed = true;
+	}
+	spin_unlock_irqrestore(&wez01_cover_lock, flags);
+
+	return changed;
+}
+
+/*
+ * Fallback recovery: the WEZ01 protocol has no runtime command to query the
+ * current folio cover state, so if an edge-triggered 0x0d/0x0a cover-open
+ * notification is ever missed, SW_LID would remain latched closed and logind
+ * would re-suspend the tablet after every wake.  Clear a latched closed state
+ * whenever real user input that cannot occur under a closed folio arrives.
+ */
+void wacom_wez01_clear_cover_closed(void)
+{
+	unsigned long flags;
+	bool cleared = false;
+
+	if (!atomic_read(&wez01_cover_closed))
+		return;
+
+	spin_lock_irqsave(&wez01_cover_lock, flags);
+	if (wez01_active && wez01_active->cover_closed) {
+		wez01_active->cover_closed = false;
+		atomic_set(&wez01_cover_closed, 0);
+		input_report_switch(wez01_active->input, SW_MACHINE_COVER, 0);
+		input_report_switch(wez01_active->input, SW_LID, 0);
+		input_sync(wez01_active->input);
+		cleared = true;
+	}
+	spin_unlock_irqrestore(&wez01_cover_lock, flags);
+
+	if (cleared)
+		pr_info("wacom-wez01: book cover state cleared by user input\n");
+}
+EXPORT_SYMBOL_GPL(wacom_wez01_clear_cover_closed);
+
 static bool wacom_wez01_handle_cover(struct wacom_wez01 *w, const u8 *data)
 {
 	bool closed;
@@ -470,22 +529,10 @@ static bool wacom_wez01_handle_cover(struct wacom_wez01 *w, const u8 *data)
 	    data[1] != WEZ01_NOTI_COVER_DETECT)
 		return false;
 
-	closed = data[3] & WEZ01_COVER_CLOSED;
-	if (closed == READ_ONCE(w->cover_closed))
-		return true;
-
-	WRITE_ONCE(w->cover_closed, closed);
-	/*
-	 * SW_MACHINE_COVER is what the hardware means; SW_LID is the one
-	 * logind and GNOME act on.  The gpio-keys hall keeps reporting SW_LID
-	 * for plain covers, and the two never contradict each other because
-	 * each answers a different lid.
-	 */
-	input_report_switch(w->input, SW_MACHINE_COVER, closed);
-	input_report_switch(w->input, SW_LID, closed);
-	input_sync(w->input);
-	dev_info(&w->client->dev, "book cover %s\n",
-		 closed ? "closed" : "open");
+	closed = !!(data[3] & WEZ01_COVER_CLOSED);
+	if (wacom_wez01_set_cover_closed(w, closed))
+		dev_info(&w->client->dev, "book cover %s\n",
+			 closed ? "closed" : "open");
 
 	return true;
 }
@@ -687,6 +734,8 @@ static irqreturn_t wacom_wez01_irq_handler(int irq, void *dev_id)
 		return IRQ_HANDLED;
 	}
 
+	wacom_wez01_clear_cover_closed();
+
 	spin_lock_bh(&w->prox_lock);
 	input_report_key(w->input, BTN_TOOL_RUBBER, !!(data[0] & WEZ01_ERASER));
 	input_report_key(w->input, BTN_TOOL_PEN, !(data[0] & WEZ01_ERASER));
@@ -746,6 +795,19 @@ static void wacom_wez01_cancel_charge_work(void *data)
 	struct wacom_wez01 *w = data;
 
 	cancel_delayed_work_sync(&w->charge_work);
+}
+
+static void wacom_wez01_clear_active(void *data)
+{
+	struct wacom_wez01 *w = data;
+	unsigned long flags;
+
+	spin_lock_irqsave(&wez01_cover_lock, flags);
+	if (wez01_active == w) {
+		wez01_active = NULL;
+		atomic_set(&wez01_cover_closed, 0);
+	}
+	spin_unlock_irqrestore(&wez01_cover_lock, flags);
 }
 
 static void wacom_wez01_clear_wake_irq(void *data)
@@ -862,6 +924,18 @@ static int wacom_wez01_probe(struct i2c_client *client)
 	input_report_switch(input, SW_PEN_INSERTED, w->docked);
 	input_sync(input);
 
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&wez01_cover_lock, flags);
+		wez01_active = w;
+		atomic_set(&wez01_cover_closed, 0);
+		spin_unlock_irqrestore(&wez01_cover_lock, flags);
+	}
+	ret = devm_add_action_or_reset(dev, wacom_wez01_clear_active, w);
+	if (ret)
+		return ret;
+
 	supply_config.drv_data = w;
 	supply_config.fwnode = dev_fwnode(dev);
 	w->pen_supply = devm_power_supply_register(dev, &wacom_wez01_pen_supply,
@@ -965,6 +1039,16 @@ static int wacom_wez01_suspend(struct device *dev)
 	usleep_range(20000, 25000);
 	wacom_wez01_send(w, WEZ01_COM_SURVEY_SCAN);
 
+	/*
+	 * Re-enable the data IRQ before returning so dev_pm_arm_wake_irq()
+	 * and suspend_device_irqs() manage it across sleep, and so
+	 * resume_device_irqs() unmasks it before wacom_wez01_resume() sends
+	 * SURVEY_EXIT.  Leaving client->irq disabled across resume caused
+	 * SURVEY_EXIT / SAMPLERATE_START to discard pending cover-open frames
+	 * before the IRQ handler could read them, latching SW_LID=1.
+	 */
+	enable_irq(w->client->irq);
+
 	return 0;
 }
 
@@ -972,6 +1056,13 @@ static int wacom_wez01_resume(struct device *dev)
 {
 	struct wacom_wez01 *w = dev_get_drvdata(dev);
 	bool docked;
+
+	/*
+	 * Wait for any wake IRQ (e.g. a pending 0x0d/0x0a book-cover-open
+	 * notification) to finish draining the I2C buffer before SURVEY_EXIT
+	 * and charge commands reset the controller's notification state.
+	 */
+	synchronize_irq(w->client->irq);
 
 	wacom_wez01_send(w, WEZ01_COM_SURVEY_EXIT);
 	wacom_wez01_send(w, WEZ01_COM_SAMPLERATE_START);
@@ -981,7 +1072,6 @@ static int wacom_wez01_resume(struct device *dev)
 	else if (docked)
 		wacom_wez01_wake_pen(w);
 	enable_irq(w->pdct_irq);
-	enable_irq(w->client->irq);
 
 	return 0;
 }

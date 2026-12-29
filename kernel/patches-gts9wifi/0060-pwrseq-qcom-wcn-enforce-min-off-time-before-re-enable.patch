@@ -1,0 +1,109 @@
+Subject: [PATCH] power: sequencing: qcom-wcn: enforce minimum off-time before re-enable
+
+On SM8550/WCN6855, when deep suspend is aborted right after noirq device
+suspend ("Wakeup pending, Abort CPU freeze"), qcom_pcie_resume_noirq()
+invokes pci-pwrctrl-pwrseq to re-enable WCN6855 only a few milliseconds
+after qcom_pcie_suspend_noirq() drove WLAN_EN low and disabled the PMU
+regulators.
+
+Without a minimum power-off discharge window, WCN6855 fails to complete
+its internal PMU reset before rails and WLAN_EN are re-asserted, causing
+PCIe link training to time out ("qcom-pcie: Device not found") and
+ath11k_pci to stall for 20 seconds with BHI=0xffffffff (-ERANGE/-ETIMEDOUT).
+
+Record CLOCK_BOOTTIME timestamps when the WCN PMU regulators and WLAN_EN
+are disabled on cold_reset_wlan parts, and sleep the remainder of a 100 ms
+minimum off-time before re-enabling them.  Using ktime_get_boottime() adds
+zero delay on normal suspend/resume cycles while guaranteeing a clean cold
+reset across aborted suspends and rapid power cycles.
+
+---
+--- a/drivers/power/sequencing/pwrseq-qcom-wcn.c
++++ b/drivers/power/sequencing/pwrseq-qcom-wcn.c
+@@ -7,6 +7,7 @@
+ #include <linux/device.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/jiffies.h>
++#include <linux/ktime.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+@@ -17,6 +18,8 @@
+ #include <linux/string.h>
+ #include <linux/types.h>
+ 
++#define PWRSEQ_QCOM_WCN_MIN_OFF_MS	100
++
+ struct pwrseq_qcom_wcn_pdata {
+ 	const char *const *vregs;
+ 	size_t num_vregs;
+@@ -38,6 +41,8 @@ struct pwrseq_qcom_wcn_ctx {
+ 	struct gpio_desc *xo_clk_gpio;
+ 	struct clk *clk;
+ 	unsigned long last_gpio_enable_jf;
++	ktime_t last_vregs_off;
++	ktime_t last_wlan_off;
+ };
+ 
+ static void pwrseq_qcom_wcn_ensure_gpio_delay(struct pwrseq_qcom_wcn_ctx *ctx)
+@@ -54,6 +59,18 @@ static void pwrseq_qcom_wcn_ensure_gpio_delay(struct pwrseq_qcom_wcn_ctx *ctx)
+ 		msleep(ctx->pdata->gpio_enable_delay_ms - diff_msecs);
+ }
+ 
++static void pwrseq_qcom_wcn_ensure_off_delay(ktime_t last_off)
++{
++	s64 elapsed_ms;
++
++	if (!last_off)
++		return;
++
++	elapsed_ms = ktime_ms_delta(ktime_get_boottime(), last_off);
++	if (elapsed_ms >= 0 && elapsed_ms < PWRSEQ_QCOM_WCN_MIN_OFF_MS)
++		msleep(PWRSEQ_QCOM_WCN_MIN_OFF_MS - elapsed_ms);
++}
++
+ static int pwrseq_qcom_wcn_vddio_enable(struct pwrseq_device *pwrseq)
+ {
+ 	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
+@@ -78,14 +95,22 @@ static int pwrseq_qcom_wcn_vregs_enable(struct pwrseq_device *pwrseq)
+ {
+ 	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
+ 
++	if (ctx->pdata->cold_reset_wlan)
++		pwrseq_qcom_wcn_ensure_off_delay(ctx->last_vregs_off);
++
+ 	return regulator_bulk_enable(ctx->pdata->num_vregs, ctx->regs);
+ }
+ 
+ static int pwrseq_qcom_wcn_vregs_disable(struct pwrseq_device *pwrseq)
+ {
+ 	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
++	int ret;
+ 
+-	return regulator_bulk_disable(ctx->pdata->num_vregs, ctx->regs);
++	ret = regulator_bulk_disable(ctx->pdata->num_vregs, ctx->regs);
++	if (!ret && ctx->pdata->cold_reset_wlan)
++		ctx->last_vregs_off = ktime_get_boottime();
++
++	return ret;
+ }
+ 
+ static const struct pwrseq_unit_data pwrseq_qcom_wcn_vregs_unit_data = {
+@@ -224,6 +249,8 @@ static int pwrseq_qcom_wcn_wlan_enable(struct pwrseq_device *pwrseq)
+ {
+ 	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
+ 
++	if (ctx->pdata->cold_reset_wlan)
++		pwrseq_qcom_wcn_ensure_off_delay(ctx->last_wlan_off);
+ 	pwrseq_qcom_wcn_ensure_gpio_delay(ctx);
+ 	gpiod_set_value_cansleep(ctx->wlan_gpio, 1);
+ 	ctx->last_gpio_enable_jf = jiffies;
+@@ -236,6 +263,8 @@ static int pwrseq_qcom_wcn_wlan_disable(struct pwrseq_device *pwrseq)
+ 	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
+ 
+ 	gpiod_set_value_cansleep(ctx->wlan_gpio, 0);
++	if (ctx->pdata->cold_reset_wlan)
++		ctx->last_wlan_off = ktime_get_boottime();
+ 
+ 	return 0;
+ }
