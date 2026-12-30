@@ -32,6 +32,7 @@ patch11=/work/camera/gts9wifi-libcamera-oem-color.patch
 patch12=/work/camera/gts9wifi-libcamera-multipass-gpu-isp.patch
 patch13=/work/camera/gts9wifi-libcamera-awb-tnr.patch
 patch14=/work/camera/gts9wifi-libcamera-fix-croptex-lifetime.patch
+patch15=/work/camera/gts9wifi-libcamera-front-ldc.patch
 out=/work/out-camera
 
 dnf -y install rpm-build dnf5-plugins curl bzip2 tar findutils
@@ -40,7 +41,7 @@ curl -fsSL -o /tmp/libcamera.src.rpm "$srpm_url"
 rpm -i --nosignature /tmp/libcamera.src.rpm
 dnf -y builddep /root/rpmbuild/SPECS/libcamera.spec
 
-cp "$patch" "$patch2" "$patch3" "$patch4" "$patch5" "$patch6" "$patch7" "$patch8" "$patch9" "$patch10" "$patch11" "$patch12" "$patch13" "$patch14" /root/rpmbuild/SOURCES/
+cp "$patch" "$patch2" "$patch3" "$patch4" "$patch5" "$patch6" "$patch7" "$patch8" "$patch9" "$patch10" "$patch11" "$patch12" "$patch13" "$patch14" "$patch15" /root/rpmbuild/SOURCES/
 spec=/root/rpmbuild/SPECS/libcamera.spec
 sed -i '/^Patch02:/a Patch03: gts9wifi-libcamera-0.7.2.patch' "$spec"
 sed -i '/^Patch03:/a Patch04: gts9wifi-libcamera-camss-concurrent.patch' "$spec"
@@ -56,7 +57,8 @@ sed -i '/^Patch12:/a Patch13: gts9wifi-libcamera-oem-color.patch' "$spec"
 sed -i '/^Patch13:/a Patch14: gts9wifi-libcamera-multipass-gpu-isp.patch' "$spec"
 sed -i '/^Patch14:/a Patch15: gts9wifi-libcamera-awb-tnr.patch' "$spec"
 sed -i '/^Patch15:/a Patch16: gts9wifi-libcamera-fix-croptex-lifetime.patch' "$spec"
-sed -i 's/^Release:.*/Release: 7%{?dist}.gts9wifi21/' "$spec"
+sed -i '/^Patch16:/a Patch17: gts9wifi-libcamera-front-ldc.patch' "$spec"
+sed -i 's/^Release:.*/Release: 7%{?dist}.gts9wifi22/' "$spec"
 
 rpmbuild -bb "$spec"
 

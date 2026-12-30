@@ -38,6 +38,10 @@ def node_row(node_id, name, relative, size, reference):
 
 
 def descriptor():
+    ldc = bytearray(56 * 4)
+    struct.pack_into("<3I", ldc, 9 * 4, 1, 1, 1)
+    struct.pack_into("<8f", ldc, 18 * 4, 4.04872, 2.28737, 0.0, 0.0, 0.06767, 4.40449, 3.18161, 0.417194)
+    struct.pack_into("<4f", ldc, 50 * 4, 1729.0, 1729.0, 2000.0, 1500.0)
     payloads = [
         struct.pack("<2f4I", 1.0, 16.0, 1, 2, 0, 3),
         struct.pack("<2f4I", 2000.0, 3000.0, 0, 4, 1, 5) +
@@ -45,6 +49,7 @@ def descriptor():
         b"",
         struct.pack("<9f", *MATRIX_A),
         struct.pack("<9f", *MATRIX_B),
+        bytes(ldc),
     ]
     rows = [
         node_row(1, "mod_cc14_trigger_data", 0, len(payloads[0]), 1),
@@ -55,6 +60,9 @@ def descriptor():
         node_row(6, "region",
                  len(payloads[0]) + len(payloads[1]) + len(payloads[3]),
                  len(payloads[4]), 6),
+        node_row(7, "ldc11_sw_v2",
+                 sum(len(p) for p in payloads[:5]),
+                 len(payloads[5]), 7),
     ]
     schema = b"".join(rows)
     data = b"".join(payloads)
@@ -88,6 +96,13 @@ def main():
         text = camera_calib.render_yaml(path, digest, points)
         assert "ct: 2500" in text and "ct: 5000" in text
         assert "2.198100" not in text
+
+        _d, _ccms, _rp, _lsc, ldc_params = camera_calib.extract_all(path, sensor="front")
+        assert ldc_params is not None and ldc_params["ldcEnabled"] == "1"
+        assert ldc_params["ldcFx"] == "1729.0000"
+        front_yaml = camera_calib.render_yaml(
+            path, digest, points, sensor="front", ldc_params=ldc_params)
+        assert "ldcEnabled: 1" in front_yaml and "ldcK6: 0.417194" in front_yaml
 
         broken = bytearray(blob)
         broken[-1] ^= 0xff

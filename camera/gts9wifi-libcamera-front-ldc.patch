@@ -1,0 +1,480 @@
+From: Lymeeee <mr_xunyu@163.com>
+Subject: [PATCH] libcamera: software_isp: GPU rational-model LDC dewarp for front camera
+
+The Galaxy Tab S9 front HI1337 uses an ultra-wide lens (fx=fy=1729 px on
+the native 4000x3000 grid) with heavy barrel distortion (-23.2% corner
+compression on the 3408x2556 crop, ~15% straight-line bowing at the top
+edge), while the rear module has negligible distortion (<0.8%).  Without
+lens distortion correction (LDC), the front preview shows severe fisheye
+bowing.
+
+Implement zero-extra-pass analytic OpenCV rational radial LDC in the
+existing multi-pass GPU ISP using the factory Samsung Chromatix
+ldc11_sw_v2 calibration parameters:
+
+1. debayer_params.h / awb.{h,cpp} / hi1337-gts9u-front.yaml:
+   - Parse optional ldcEnabled (0/1), ldcFx, ldcFy, ldcK1..ldcK6 scalars
+     from the tuning file and pass them to DebayerEGL.
+   - Populate the front tuning file with the OEM HI1337 front LDC
+     parameters extracted from com.samsung.tuned.hynix_hi1337_front.bin.
+   - Keep rear cameras unchanged (ldcEnabled defaults to 0).
+
+2. debayer_egl.{h,cpp} (Option B: expanded Pass-1 UV bounding box):
+   - On the CPU (cached until LDC params or frame dimensions change),
+     solve for the largest border-free rectilinear rectangle matching
+     outputSize_'s aspect ratio while staying within the sensor bounds
+     and the rational model's strictly monotonic radial domain.
+   - Set Pass-1 cropTex_ to the distorted source bounding box needed by
+     that rectilinear output so 16:9 streams retain vertical margin from
+     the 4:3 sensor (3408x2261 instead of pre-cropping to 3408x1917,
+     gaining +11.1 deg HFOV with zero black borders and zero extra FBOs).
+   - Reset 1-frame TNR history whenever the LDC geometry changes.
+
+3. isp_post.frag:
+   - Map textureOut through the OpenCV rational radial model back to the
+     Pass-1 texture UV (srcUv) after demosaicing, keeping RAW Bayer phase
+     intact and leaving both TNR frames aligned in the same distorted
+     coordinate space.
+   - Sample tex_in, tex_prev, tex_ltm, and the 8-tap bilateral neighbors
+     around srcUv; keep screen-space triangular dither at gl_FragCoord.
+
+---
+diff --git a/include/libcamera/internal/software_isp/debayer_params.h b/include/libcamera/internal/software_isp/debayer_params.h
+index 29deb66..52f71c0 100644
+--- a/include/libcamera/internal/software_isp/debayer_params.h
++++ b/include/libcamera/internal/software_isp/debayer_params.h
+@@ -39,6 +39,10 @@ struct DebayerParams {
+ 	float lscMeshMin = 1.0;
+ 	float lscMeshScale = 0.0;
+ 	std::array<uint8_t, kLscSize * 3> lscMesh{};
++	bool ldcEnabled = false;
++	float ldcFx = 0.0;
++	float ldcFy = 0.0;
++	std::array<float, 6> ldcK{};
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/src/ipa/simple/algorithms/awb.cpp b/src/ipa/simple/algorithms/awb.cpp
+index bdad7ba..8f2d41c 100644
+--- a/src/ipa/simple/algorithms/awb.cpp
++++ b/src/ipa/simple/algorithms/awb.cpp
+@@ -51,6 +51,19 @@ int Awb::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
+ 		tuningData["awbDeadband"].get<double>().value_or(0.012)), 0.0f, 0.05f);
+ 	maxStep_ = std::clamp(static_cast<float>(
+ 		tuningData["awbMaxStep"].get<double>().value_or(0.04)), 0.005f, 0.25f);
++	ldcEnabled_ = tuningData["ldcEnabled"].get<uint32_t>().value_or(0) != 0;
++	ldcFx_ = static_cast<float>(
++		tuningData["ldcFx"].get<double>().value_or(0.0));
++	ldcFy_ = static_cast<float>(
++		tuningData["ldcFy"].get<double>().value_or(0.0));
++	ldcK_ = {
++		static_cast<float>(tuningData["ldcK1"].get<double>().value_or(0.0)),
++		static_cast<float>(tuningData["ldcK2"].get<double>().value_or(0.0)),
++		static_cast<float>(tuningData["ldcK3"].get<double>().value_or(0.0)),
++		static_cast<float>(tuningData["ldcK4"].get<double>().value_or(0.0)),
++		static_cast<float>(tuningData["ldcK5"].get<double>().value_or(0.0)),
++		static_cast<float>(tuningData["ldcK6"].get<double>().value_or(0.0)),
++	};
+ 
+ 	refPoints_.clear();
+ 	const ValueNode &refNode = tuningData["refPoints"];
+@@ -280,6 +293,10 @@ void Awb::prepare(IPAContext &context,
+ 		params->lscMeshValid = false;
+ 		params->lscMeshScale = 0.0f;
+ 	}
++	params->ldcEnabled = ldcEnabled_;
++	params->ldcFx = ldcFx_;
++	params->ldcFy = ldcFy_;
++	params->ldcK = ldcK_;
+ }
+ 
+ void Awb::process(IPAContext &context,
+diff --git a/src/ipa/simple/algorithms/awb.h b/src/ipa/simple/algorithms/awb.h
+index 41d7131..c48e61e 100644
+--- a/src/ipa/simple/algorithms/awb.h
++++ b/src/ipa/simple/algorithms/awb.h
+@@ -68,6 +68,10 @@ private:
+ 	float maxStep_ = 0.04f;
+ 	float lastRawRg_ = 0.55f;
+ 	float lastRawBg_ = 0.55f;
++	bool ldcEnabled_ = false;
++	float ldcFx_ = 0.0f;
++	float ldcFy_ = 0.0f;
++	std::array<float, 6> ldcK_{};
+ 
+ 	std::vector<RefPoint> refPoints_;
+ 	std::vector<LscMeshEntry> lscMeshes_;
+diff --git a/src/ipa/simple/data/hi1337-gts9u-front.yaml b/src/ipa/simple/data/hi1337-gts9u-front.yaml
+index 2e0573a..0e7f33a 100644
+--- a/src/ipa/simple/data/hi1337-gts9u-front.yaml
++++ b/src/ipa/simple/data/hi1337-gts9u-front.yaml
+@@ -16,6 +16,16 @@ algorithms:
+       lscK2: 0.60
+       lscMaxGain: 1.38
+       lscMaxLumaGain: 1.65
++      # OEM HI1337 front LDC (ldc11_sw_v2) OpenCV rational radial model from com.samsung.tuned.hynix_hi1337_front.bin.
++      ldcEnabled: 1
++      ldcFx: 1729.0
++      ldcFy: 1729.0
++      ldcK1: 4.048720
++      ldcK2: 2.287370
++      ldcK3: 0.067670
++      ldcK4: 4.404490
++      ldcK5: 3.181610
++      ldcK6: 0.417194
+       # OEM HI1337 Planckian locus reference points [R/G, B/G, CCT] from com.samsung.tuned.hynix_hi1337_front.bin.
+       refPoints:
+         - [ 1.2617, 0.2160, 2000 ]
+diff --git a/src/libcamera/shaders/isp_post.frag b/src/libcamera/shaders/isp_post.frag
+index 0064737..3bc472a 100644
+--- a/src/libcamera/shaders/isp_post.frag
++++ b/src/libcamera/shaders/isp_post.frag
+@@ -22,6 +22,11 @@ uniform vec2 out_step;
+ uniform float again;
+ uniform float lut_valid;
+ uniform float tnr_valid;
++uniform float ldc_enabled;
++uniform vec2 ldc_out_span;
++uniform vec2 ldc_src_scale;
++uniform vec3 ldc_k0;
++uniform vec3 ldc_k1;
+ 
+ vec3 rgb_to_ycbcr(vec3 c)
+ {
+@@ -103,11 +108,26 @@ void accumulate_tap(vec2 uv, float spatialW, float yCenter,
+ 	cWsum += wc;
+ }
+ 
++/* Map undistorted output UV through OpenCV rational radial LDC into Pass-1 UV. */
++vec2 map_ldc_uv(vec2 uv)
++{
++	vec2 p = (uv - vec2(0.5)) * ldc_out_span;
++	float r2 = dot(p, p);
++	float r4 = r2 * r2;
++	float r6 = r4 * r2;
++	float num = 1.0 + ldc_k0.x * r2 + ldc_k0.y * r4 + ldc_k0.z * r6;
++	float den = 1.0 + ldc_k1.x * r2 + ldc_k1.y * r4 + ldc_k1.z * r6;
++	float rd = num / max(den, 1e-4);
++	return clamp(vec2(0.5) + p * (rd * ldc_src_scale), vec2(0.0), vec2(1.0));
++}
++
+ void main(void)
+ {
+ 	float gainT = clamp(log2(max(again, 1.0)) / log2(12.0), 0.0, 1.0);
+ 
+-	vec4 c0 = texture2D(tex_in, textureOut);
++	vec2 srcUv = (ldc_enabled > 0.5) ? map_ldc_uv(textureOut) : textureOut;
++
++	vec4 c0 = texture2D(tex_in, srcUv);
+ 	vec3 baseRgb = c0.rgb;
+ 
+ 	/*
+@@ -118,19 +138,19 @@ void main(void)
+ 	 * immediately fall back to the current frame (zero ghost trails).
+ 	 */
+ 	if (tnr_valid > 0.5) {
+-		vec3 p0 = texture2D(tex_prev, textureOut).rgb;
++		vec3 p0 = texture2D(tex_prev, srcUv).rgb;
+ 		vec3 dc = abs(baseRgb - p0);
+ 		float dPix = max(dc.r, max(dc.g, dc.b));
+ 
+ 		vec2 o = out_step * 2.0;
+-		float dN = abs(texture2D(tex_in, clamp(textureOut + vec2( o.x, 0.0), vec2(0.0), vec2(1.0))).a -
+-			       texture2D(tex_prev, clamp(textureOut + vec2( o.x, 0.0), vec2(0.0), vec2(1.0))).a);
+-		float dS = abs(texture2D(tex_in, clamp(textureOut + vec2(-o.x, 0.0), vec2(0.0), vec2(1.0))).a -
+-			       texture2D(tex_prev, clamp(textureOut + vec2(-o.x, 0.0), vec2(0.0), vec2(1.0))).a);
+-		float dE = abs(texture2D(tex_in, clamp(textureOut + vec2(0.0,  o.y), vec2(0.0), vec2(1.0))).a -
+-			       texture2D(tex_prev, clamp(textureOut + vec2(0.0,  o.y), vec2(0.0), vec2(1.0))).a);
+-		float dW = abs(texture2D(tex_in, clamp(textureOut + vec2(0.0, -o.y), vec2(0.0), vec2(1.0))).a -
+-			       texture2D(tex_prev, clamp(textureOut + vec2(0.0, -o.y), vec2(0.0), vec2(1.0))).a);
++		float dN = abs(texture2D(tex_in, clamp(srcUv + vec2( o.x, 0.0), vec2(0.0), vec2(1.0))).a -
++			       texture2D(tex_prev, clamp(srcUv + vec2( o.x, 0.0), vec2(0.0), vec2(1.0))).a);
++		float dS = abs(texture2D(tex_in, clamp(srcUv + vec2(-o.x, 0.0), vec2(0.0), vec2(1.0))).a -
++			       texture2D(tex_prev, clamp(srcUv + vec2(-o.x, 0.0), vec2(0.0), vec2(1.0))).a);
++		float dE = abs(texture2D(tex_in, clamp(srcUv + vec2(0.0,  o.y), vec2(0.0), vec2(1.0))).a -
++			       texture2D(tex_prev, clamp(srcUv + vec2(0.0,  o.y), vec2(0.0), vec2(1.0))).a);
++		float dW = abs(texture2D(tex_in, clamp(srcUv + vec2(0.0, -o.y), vec2(0.0), vec2(1.0))).a -
++			       texture2D(tex_prev, clamp(srcUv + vec2(0.0, -o.y), vec2(0.0), vec2(1.0))).a);
+ 		float dAvg = 0.25 * (dN + dS + dE + dW);
+ 		float motion = max(dPix * 0.65, dAvg);
+ 
+@@ -169,16 +189,16 @@ void main(void)
+ 	float cWsum = 1.0;
+ 
+ 	/* Inner cardinal ring */
+-	accumulate_tap(textureOut + vec2( r1, 0.0) * out_step, 0.85, yCenter, invY2, invC2, invSharpY2, ySum, yWsum, ySharpSum, ySharpWsum, cSum, cWsum);
+-	accumulate_tap(textureOut + vec2(-r1, 0.0) * out_step, 0.85, yCenter, invY2, invC2, invSharpY2, ySum, yWsum, ySharpSum, ySharpWsum, cSum, cWsum);
+-	accumulate_tap(textureOut + vec2(0.0,  r1) * out_step, 0.85, yCenter, invY2, invC2, invSharpY2, ySum, yWsum, ySharpSum, ySharpWsum, cSum, cWsum);
+-	accumulate_tap(textureOut + vec2(0.0, -r1) * out_step, 0.85, yCenter, invY2, invC2, invSharpY2, ySum, yWsum, ySharpSum, ySharpWsum, cSum, cWsum);
++	accumulate_tap(srcUv + vec2( r1, 0.0) * out_step, 0.85, yCenter, invY2, invC2, invSharpY2, ySum, yWsum, ySharpSum, ySharpWsum, cSum, cWsum);
++	accumulate_tap(srcUv + vec2(-r1, 0.0) * out_step, 0.85, yCenter, invY2, invC2, invSharpY2, ySum, yWsum, ySharpSum, ySharpWsum, cSum, cWsum);
++	accumulate_tap(srcUv + vec2(0.0,  r1) * out_step, 0.85, yCenter, invY2, invC2, invSharpY2, ySum, yWsum, ySharpSum, ySharpWsum, cSum, cWsum);
++	accumulate_tap(srcUv + vec2(0.0, -r1) * out_step, 0.85, yCenter, invY2, invC2, invSharpY2, ySum, yWsum, ySharpSum, ySharpWsum, cSum, cWsum);
+ 
+ 	/* Outer diagonal ring */
+-	accumulate_tap(textureOut + vec2( d2,  d2) * out_step, 0.60, yCenter, invY2, invC2, invSharpY2, ySum, yWsum, ySharpSum, ySharpWsum, cSum, cWsum);
+-	accumulate_tap(textureOut + vec2(-d2,  d2) * out_step, 0.60, yCenter, invY2, invC2, invSharpY2, ySum, yWsum, ySharpSum, ySharpWsum, cSum, cWsum);
+-	accumulate_tap(textureOut + vec2( d2, -d2) * out_step, 0.60, yCenter, invY2, invC2, invSharpY2, ySum, yWsum, ySharpSum, ySharpWsum, cSum, cWsum);
+-	accumulate_tap(textureOut + vec2(-d2, -d2) * out_step, 0.60, yCenter, invY2, invC2, invSharpY2, ySum, yWsum, ySharpSum, ySharpWsum, cSum, cWsum);
++	accumulate_tap(srcUv + vec2( d2,  d2) * out_step, 0.60, yCenter, invY2, invC2, invSharpY2, ySum, yWsum, ySharpSum, ySharpWsum, cSum, cWsum);
++	accumulate_tap(srcUv + vec2(-d2,  d2) * out_step, 0.60, yCenter, invY2, invC2, invSharpY2, ySum, yWsum, ySharpSum, ySharpWsum, cSum, cWsum);
++	accumulate_tap(srcUv + vec2( d2, -d2) * out_step, 0.60, yCenter, invY2, invC2, invSharpY2, ySum, yWsum, ySharpSum, ySharpWsum, cSum, cWsum);
++	accumulate_tap(srcUv + vec2(-d2, -d2) * out_step, 0.60, yCenter, invY2, invC2, invSharpY2, ySum, yWsum, ySharpSum, ySharpWsum, cSum, cWsum);
+ 
+ 	float yDenoised = ySum / yWsum;
+ 	float yBase = ySharpSum / ySharpWsum;
+@@ -196,7 +216,7 @@ void main(void)
+ 	 *   - Shadow lift in dark regions (attenuated at high ISO to avoid noise boost)
+ 	 *   - Gentle highlight compression in bright windows/skies to preserve texture
+ 	 */
+-	float lumaEnv = texture2D(tex_ltm, textureOut).r;
++	float lumaEnv = texture2D(tex_ltm, srcUv).r;
+ 	float shadowFactor = clamp((0.40 - lumaEnv) * 2.5, 0.0, 1.0);
+ 	shadowFactor *= shadowFactor * (1.0 - 0.55 * gainT);
+ 	float hlFactor = clamp((lumaEnv - 0.62) * 2.63, 0.0, 1.0);
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index 9f7f294..7e41d23 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -513,6 +513,13 @@ int DebayerEGL::initMultiPass(PixelFormat inputFormat, PixelFormat outputFormat)
+ 	postUniAgain_ = glGetUniformLocation(postProg_, "again");
+ 	postUniLutValid_ = glGetUniformLocation(postProg_, "lut_valid");
+ 	postUniTnrValid_ = glGetUniformLocation(postProg_, "tnr_valid");
++	postUniLdcEnabled_ = glGetUniformLocation(postProg_, "ldc_enabled");
++	postUniLdcOutSpan_ = glGetUniformLocation(postProg_, "ldc_out_span");
++	postUniLdcSrcScale_ = glGetUniformLocation(postProg_, "ldc_src_scale");
++	postUniLdcK0_ = glGetUniformLocation(postProg_, "ldc_k0");
++	postUniLdcK1_ = glGetUniformLocation(postProg_, "ldc_k1");
++	ldcCachedValid_ = false;
++	ldcActive_ = false;
+ 
+ 	if (initColorLut() != 0)
+ 		LOG(Debayer, Warning) << "3D color LUT upload failed, using analytic tone fallback";
+@@ -577,6 +584,137 @@ void DebayerEGL::destroyMultiPass()
+ 		postVertShader_ = 0;
+ 	}
+ 	useMultiPass_ = false;
++	ldcCachedValid_ = false;
++	ldcActive_ = false;
++}
++
++void DebayerEGL::updateLdcGeometry(const DebayerParams &params)
++{
++	const bool keyMatch = ldcCachedValid_ &&
++			      ldcCachedEnabled_ == params.ldcEnabled &&
++			      ldcCachedFx_ == params.ldcFx &&
++			      ldcCachedFy_ == params.ldcFy &&
++			      ldcCachedK_ == params.ldcK &&
++			      ldcCachedInW_ == width_ &&
++			      ldcCachedInH_ == height_ &&
++			      ldcCachedOutW_ == outputSize_.width &&
++			      ldcCachedOutH_ == outputSize_.height;
++	if (keyMatch)
++		return;
++
++	ldcCachedValid_ = true;
++	ldcCachedEnabled_ = params.ldcEnabled;
++	ldcCachedFx_ = params.ldcFx;
++	ldcCachedFy_ = params.ldcFy;
++	ldcCachedK_ = params.ldcK;
++	ldcCachedInW_ = width_;
++	ldcCachedInH_ = height_;
++	ldcCachedOutW_ = outputSize_.width;
++	ldcCachedOutH_ = outputSize_.height;
++	ldcActive_ = false;
++	prevValid_ = false;
++
++	bool hasCoeff = false;
++	for (float c : params.ldcK)
++		if (std::fabs(c) > 1e-6f)
++			hasCoeff = true;
++
++	if (!params.ldcEnabled || !hasCoeff ||
++	    !std::isfinite(params.ldcFx) || !std::isfinite(params.ldcFy) ||
++	    params.ldcFx <= 10.0f || params.ldcFy <= 10.0f ||
++	    width_ == 0 || height_ == 0 ||
++	    outputSize_.width == 0 || outputSize_.height == 0)
++		return;
++
++	const double fx = static_cast<double>(params.ldcFx);
++	const double fy = static_cast<double>(params.ldcFy);
++	const auto &k = params.ldcK;
++	const double inW = static_cast<double>(width_);
++	const double inH = static_cast<double>(height_);
++	const double margin = 2.0;
++	const double halfW = std::max(inW * 0.5 - margin, 1.0);
++	const double halfH = std::max(inH * 0.5 - margin, 1.0);
++	const double aspect = static_cast<double>(outputSize_.width) /
++			      static_cast<double>(outputSize_.height);
++
++	auto distFactor = [&](double r2) -> double {
++		double r4 = r2 * r2;
++		double r6 = r4 * r2;
++		double num = 1.0 + k[0] * r2 + k[1] * r4 + k[2] * r6;
++		double den = 1.0 + k[3] * r2 + k[4] * r4 + k[5] * r6;
++		if (den <= 1e-4 || num <= 0.0)
++			return -1.0;
++		return num / den;
++	};
++
++	double rMax = 0.0;
++	double prevRd = -1.0;
++	for (int i = 1; i < 250; i++) {
++		double r = i * 0.01;
++		double d = distFactor(r * r);
++		if (d <= 0.0 || r * d <= prevRd)
++			break;
++		prevRd = r * d;
++		rMax = r;
++	}
++	if (rMax < 0.25)
++		return;
++
++	auto distXY = [&](double xu, double yu, double &xd, double &yd) -> bool {
++		double x = xu / fx;
++		double y = yu / fy;
++		double d = distFactor(x * x + y * y);
++		if (d <= 0.0)
++			return false;
++		xd = x * d * fx;
++		yd = y * d * fy;
++		return std::isfinite(xd) && std::isfinite(yd);
++	};
++
++	double lo = 1.0;
++	double hi = std::max(inW, inH) * 2.5;
++	for (int iter = 0; iter < 48; iter++) {
++		double mid = 0.5 * (lo + hi);
++		double h = mid / aspect;
++		double rCorner = std::hypot(mid / fx, h / fy);
++		double xm = 0.0, ym = 0.0, xt = 0.0, yt = 0.0, xc = 0.0, yc = 0.0;
++		if (rCorner <= rMax &&
++		    distXY(mid, 0.0, xm, ym) &&
++		    distXY(0.0, h, xt, yt) &&
++		    distXY(mid, h, xc, yc) &&
++		    std::fabs(xm) <= halfW && std::fabs(yt) <= halfH &&
++		    std::fabs(xc) <= halfW && std::fabs(yc) <= halfH)
++			lo = mid;
++		else
++			hi = mid;
++	}
++
++	const double wu = lo;
++	const double hu = wu / aspect;
++	double xm = 0.0, ym = 0.0, xt = 0.0, yt = 0.0, xc = 0.0, yc = 0.0;
++	if (!distXY(wu, 0.0, xm, ym) ||
++	    !distXY(0.0, hu, xt, yt) ||
++	    !distXY(wu, hu, xc, yc))
++		return;
++
++	const double xMax = std::min(std::max(std::fabs(xm), std::fabs(xc)) + margin, inW * 0.5);
++	const double yMax = std::min(std::max(std::fabs(yt), std::fabs(yc)) + margin, inH * 0.5);
++	if (xMax <= 1.0 || yMax <= 1.0)
++		return;
++
++	ldcUScale_ = std::min(static_cast<float>((2.0 * xMax) / inW), 1.0f);
++	ldcVScale_ = std::min(static_cast<float>((2.0 * yMax) / inH), 1.0f);
++	ldcUOff_ = (1.0f - ldcUScale_) * 0.5f;
++	ldcVOff_ = (1.0f - ldcVScale_) * 0.5f;
++	ldcOutSpanX_ = static_cast<float>((2.0 * wu) / fx);
++	ldcOutSpanY_ = static_cast<float>((2.0 * hu) / fy);
++	ldcSrcScaleX_ = static_cast<float>(fx / (2.0 * xMax));
++	ldcSrcScaleY_ = static_cast<float>(fy / (2.0 * yMax));
++	ldcActive_ = true;
++
++	LOG(Debayer, Info) << "GPU LDC enabled: in " << width_ << "x" << height_
++			   << " -> out " << outputSize_.width << "x" << outputSize_.height
++			   << " (src box " << ldcUScale_ << "x" << ldcVScale_ << ")";
+ }
+ 
+ void DebayerEGL::drawQuad(GLint attrVert, GLint attrTex, const GLfloat *tcoords)
+@@ -681,6 +819,13 @@ void DebayerEGL::runPostPasses(eGLImage &eglImageOut, const DebayerParams &param
+ 	glUniform2f(postUniOutStep_, 1.0f / outputSize_.width, 1.0f / outputSize_.height);
+ 	glUniform1f(postUniAgain_, again);
+ 	glUniform1f(postUniLutValid_, lutValid_ ? 1.0f : 0.0f);
++	if (postUniLdcEnabled_ >= 0) {
++		glUniform1f(postUniLdcEnabled_, ldcActive_ ? 1.0f : 0.0f);
++		glUniform2f(postUniLdcOutSpan_, ldcOutSpanX_, ldcOutSpanY_);
++		glUniform2f(postUniLdcSrcScale_, ldcSrcScaleX_, ldcSrcScaleY_);
++		glUniform3f(postUniLdcK0_, params.ldcK[0], params.ldcK[1], params.ldcK[2]);
++		glUniform3f(postUniLdcK1_, params.ldcK[3], params.ldcK[4], params.ldcK[5]);
++	}
+ 	drawQuad(postAttrVert_, postAttrTex_, &fullTex[0][0]);
+ 	glActiveTexture(GL_TEXTURE0);
+ 
+@@ -847,16 +992,24 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 	const GLfloat *activeProj = projMatrix;
+ 
+ 	if (useMultiPass_) {
+-		float inAspect = static_cast<float>(width_) / static_cast<float>(height_);
+-		float outAspect = static_cast<float>(outputSize_.width) / static_cast<float>(outputSize_.height);
++		updateLdcGeometry(params);
+ 		float uScale = 1.0f, vScale = 1.0f, uOff = 0.0f, vOff = 0.0f;
+ 
+-		if (outAspect > inAspect) {
+-			vScale = inAspect / outAspect;
+-			vOff = (1.0f - vScale) * 0.5f;
+-		} else if (outAspect < inAspect) {
+-			uScale = outAspect / inAspect;
+-			uOff = (1.0f - uScale) * 0.5f;
++		if (ldcActive_) {
++			uOff = ldcUOff_;
++			vOff = ldcVOff_;
++			uScale = ldcUScale_;
++			vScale = ldcVScale_;
++		} else {
++			float inAspect = static_cast<float>(width_) / static_cast<float>(height_);
++			float outAspect = static_cast<float>(outputSize_.width) / static_cast<float>(outputSize_.height);
++			if (outAspect > inAspect) {
++				vScale = inAspect / outAspect;
++				vOff = (1.0f - vScale) * 0.5f;
++			} else if (outAspect < inAspect) {
++				uScale = outAspect / inAspect;
++				uOff = (1.0f - uScale) * 0.5f;
++			}
+ 		}
+ 		/* Store in member buffer: glVertexAttribPointer keeps this pointer until glDrawArrays(). */
+ 		cropTex_[0][0] = uOff;          cropTex_[0][1] = vOff;
+diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+index 73d4b4b..a92c1b0 100644
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -72,6 +72,7 @@ private:
+ 	int getShaderVariableLocations();
+ 	void setShaderVariableValues(eGLImage &eGLImageIn, const DebayerParams &params);
+ 	int debayerGPU(FrameBuffer *input, FrameBuffer *output, const DebayerParams &params, std::optional<MappedFrameBuffer> *mappedInputBuffer, std::optional<DmaSyncer> *inputBufferDmaSyncer);
++	void updateLdcGeometry(const DebayerParams &params);
+ 	void runPostPasses(eGLImage &eglImageOut, const DebayerParams &params);
+ 	void drawQuad(GLint attrVert, GLint attrTex, const GLfloat *tcoords);
+ 
+@@ -176,6 +177,30 @@ private:
+ 	GLint postUniAgain_ = -1;
+ 	GLint postUniLutValid_ = -1;
+ 	GLint postUniTnrValid_ = -1;
++	GLint postUniLdcEnabled_ = -1;
++	GLint postUniLdcOutSpan_ = -1;
++	GLint postUniLdcSrcScale_ = -1;
++	GLint postUniLdcK0_ = -1;
++	GLint postUniLdcK1_ = -1;
++
++	bool ldcCachedValid_ = false;
++	bool ldcActive_ = false;
++	bool ldcCachedEnabled_ = false;
++	float ldcCachedFx_ = 0.0f;
++	float ldcCachedFy_ = 0.0f;
++	std::array<float, 6> ldcCachedK_{};
++	unsigned int ldcCachedInW_ = 0;
++	unsigned int ldcCachedInH_ = 0;
++	unsigned int ldcCachedOutW_ = 0;
++	unsigned int ldcCachedOutH_ = 0;
++	float ldcUOff_ = 0.0f;
++	float ldcVOff_ = 0.0f;
++	float ldcUScale_ = 1.0f;
++	float ldcVScale_ = 1.0f;
++	float ldcOutSpanX_ = 1.0f;
++	float ldcOutSpanY_ = 1.0f;
++	float ldcSrcScaleX_ = 1.0f;
++	float ldcSrcScaleY_ = 1.0f;
+ 
+ 	Size nativeOutputSize_;
+ 	Rectangle window_;

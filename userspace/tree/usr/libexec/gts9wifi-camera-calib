@@ -87,6 +87,15 @@ DEFAULT_AWB_PARAMS = {
         ("lscK2", "0.60"),
         ("lscMaxGain", "1.38"),
         ("lscMaxLumaGain", "1.65"),
+        ("ldcEnabled", "1"),
+        ("ldcFx", "1729.0"),
+        ("ldcFy", "1729.0"),
+        ("ldcK1", "4.048720"),
+        ("ldcK2", "2.287370"),
+        ("ldcK3", "0.067670"),
+        ("ldcK4", "4.404490"),
+        ("ldcK5", "3.181610"),
+        ("ldcK6", "0.417194"),
     ),
 }
 
@@ -417,8 +426,38 @@ def extract(path):
     return digest, unique
 
 
+def extract_ldc_params(nodes):
+    """Extract optional OpenCV rational radial LDC parameters from ldc11_sw_v2."""
+    for _nid, (name, payload) in sorted(nodes.items()):
+        if name != "ldc11_sw_v2" or len(payload) < 54 * 4:
+            continue
+        ints = struct.unpack_from("<54I", payload, 0)
+        flts = struct.unpack_from("<54f", payload, 0)
+        if ints[9:12] != (1, 1, 1):
+            continue
+        k1, k2, _p1, _p2, k3, k4, k5, k6 = flts[18:26]
+        fx, fy = flts[50], flts[51]
+        coeffs = (k1, k2, k3, k4, k5, k6)
+        if (not all(math.isfinite(v) for v in (fx, fy) + coeffs) or
+                fx <= 10.0 or fy <= 10.0 or
+                max(abs(v) for v in coeffs) < 1e-4):
+            continue
+        return {
+            "ldcEnabled": "1",
+            "ldcFx": "%.4f" % fx,
+            "ldcFy": "%.4f" % fy,
+            "ldcK1": "%.6f" % k1,
+            "ldcK2": "%.6f" % k2,
+            "ldcK3": "%.6f" % k3,
+            "ldcK4": "%.6f" % k4,
+            "ldcK5": "%.6f" % k5,
+            "ldcK6": "%.6f" % k6,
+        }
+    return None
+
+
 def extract_all(path, sensor="rear"):
-    """Return (sha256, ccms, ref_points, lsc_meshes) from a Chromatix descriptor."""
+    """Return (sha256, ccms, ref_points, lsc_meshes, ldc_params) from a Chromatix descriptor."""
     with open(path, "rb") as stream:
         blob = stream.read()
     digest = hashlib.sha256(blob).hexdigest()
@@ -426,7 +465,8 @@ def extract_all(path, sensor="rear"):
     _digest, ccms = extract(path)
     ref_points = extract_ref_points(nodes)
     lsc_meshes = extract_lsc_meshes(nodes, sensor=sensor)
-    return digest, ccms, ref_points, lsc_meshes
+    ldc_params = extract_ldc_params(nodes)
+    return digest, ccms, ref_points, lsc_meshes, ldc_params
 
 
 def parse_existing_scalars(yaml_text):
@@ -466,7 +506,7 @@ def _format_plane(indent, label, values):
 
 
 def render_yaml(path, digest, points, sensor=None, ref_points=None,
-                lsc_meshes=None, existing_yaml=None):
+                lsc_meshes=None, ldc_params=None, existing_yaml=None):
     profile = "front" if sensor in ("front", "front-full") else "rear"
     awb_defaults = DEFAULT_AWB_PARAMS[profile]
     agc_defaults = DEFAULT_AGC_PARAMS[profile]
@@ -488,12 +528,22 @@ def render_yaml(path, digest, points, sensor=None, ref_points=None,
         "      algorithm: grey",
     ]
 
-    # Preserve existing AWB/LSC scalars (e.g. user tuning) or emit sensor defaults.
+    # Preserve existing AWB/LSC/LDC scalars (e.g. user tuning) or emit extracted/default values.
     emitted_awb = set()
     for key, default_val in awb_defaults:
-        val = saved_awb.get(key, default_val)
+        if key in saved_awb:
+            val = saved_awb[key]
+        elif ldc_params and key in ldc_params:
+            val = ldc_params[key]
+        else:
+            val = default_val
         lines.append("      %s: %s" % (key, val))
         emitted_awb.add(key)
+    if ldc_params:
+        for key, val in ldc_params.items():
+            if key not in emitted_awb:
+                lines.append("      %s: %s" % (key, saved_awb.get(key, val)))
+                emitted_awb.add(key)
     for key, val in saved_awb.items():
         if key not in emitted_awb:
             lines.append("      %s: %s" % (key, val))
@@ -613,7 +663,7 @@ def main():
         for sensor in sensors:
             try:
                 path = args.input or find_descriptor(sensor)
-                digest, points, ref_points, lsc_meshes = extract_all(
+                digest, points, ref_points, lsc_meshes, ldc_params = extract_all(
                     path, sensor=sensor)
                 existing_yaml = None
                 primary_target = TARGETS[sensor][0]
@@ -626,23 +676,23 @@ def main():
                 yaml_text = render_yaml(
                     path, digest, points, sensor=sensor,
                     ref_points=ref_points, lsc_meshes=lsc_meshes,
-                    existing_yaml=existing_yaml)
+                    ldc_params=ldc_params, existing_yaml=existing_yaml)
             except CalibrationError as error:
                 if len(sensors) == 1 or args.input:
                     raise
                 print("跳过 %s 相机：%s" % (sensor, error), file=sys.stderr)
                 continue
-            results.append((sensor, path, points, ref_points, lsc_meshes, yaml_text))
+            results.append((sensor, path, points, ref_points, lsc_meshes, ldc_params, yaml_text))
 
         if not results:
             raise CalibrationError("没有可导入的相机调校")
         if args.output:
             with open(args.output, "w", encoding="utf-8") as stream:
-                stream.write(results[0][5])
+                stream.write(results[0][6])
             print("已写入 %s" % args.output)
             return 0
         if args.dry_run:
-            for sensor, path, _points, _rp, _lsc, yaml_text in results:
+            for sensor, path, _points, _rp, _lsc, _ldc, yaml_text in results:
                 sys.stdout.write("# %s: %s\n" % (sensor, path))
                 sys.stdout.write(yaml_text)
             return 0
@@ -650,11 +700,12 @@ def main():
             print("需要 root 权限；请通过 pkexec 或 sudo 运行。", file=sys.stderr)
             return 1
 
-        for sensor, path, points, ref_points, lsc_meshes, yaml_text in results:
+        for sensor, path, points, ref_points, lsc_meshes, ldc_params, yaml_text in results:
             print("已从 %s" % path)
-            print("提取 %d 组 CCM（色温 %s），%d 个 Planckian 参考点，%d 组 2D LSC 网格" %
+            print("提取 %d 组 CCM（色温 %s），%d 个 Planckian 参考点，%d 组 2D LSC 网格，LDC=%s" %
                   (len(points), ", ".join(str(ct) for ct, _ in points),
-                   len(ref_points), len(lsc_meshes)))
+                   len(ref_points), len(lsc_meshes),
+                   "启用" if ldc_params else "无"))
             for target in TARGETS[sensor]:
                 existing_yaml = None
                 if os.path.isfile(target):
@@ -666,7 +717,7 @@ def main():
                 target_yaml = render_yaml(
                     path, digest, points, sensor=sensor,
                     ref_points=ref_points, lsc_meshes=lsc_meshes,
-                    existing_yaml=existing_yaml)
+                    ldc_params=ldc_params, existing_yaml=existing_yaml)
                 backup, generated = install(target_yaml, target)
                 print("写入 %s" % target)
                 if backup:
