@@ -1,0 +1,385 @@
+From: Lymeeee <mr_xunyu@163.com>
+Subject: [PATCH] libcamera: soft_simple: steadier Planckian AWB and 1-frame GPU TNR
+
+1. Auto white balance (src/ipa/simple/algorithms/awb.{h,cpp}):
+   - Tighten Planckian locus weighting (sigma 0.11 -> 0.085) and down-weight
+     near-clipped bright cells (gMean > 185) so walls/highlights stay clean.
+   - Add a soft temporal illuminant prior so a single strongly coloured object
+     entering the frame cannot abruptly yank colour temperature.
+   - Add a relative hysteresis deadband (default 1.2%, tunable via
+     awbDeadband) and per-frame relative slew cap (default 4%, tunable via
+     awbMaxStep) to eliminate subtle AWB breathing/flicker while staying
+     responsive to real lighting changes.
+
+2. Motion-adaptive 1-frame GPU temporal noise reduction
+   (debayer_egl.{h,cpp}, isp_post.frag):
+   - Ping-pong two Pass-1 sRGB+luma textures (pass1Tex_[0..1]) — one extra
+     outputSize_-sized RGBA8 texture (~8 MB at 1080p) with zero extra render
+     pass and zero extra VFE/DMA-BUF pressure.
+   - Blend with the previous Pass-1 frame inside isp_post.frag using a
+     1-frame FIR average (never recursive IIR, so zero infinite ghost trails)
+     gated by both pixel RGB delta and a 4-tap neighborhood luma delta so
+     high-ISO shot noise does not break static accumulation while moving
+     edges fall back immediately to the current frame.
+   - Automatically disable history for one frame whenever analogue gain jumps
+     >20% or AWB R/B gains shift >0.08 so AE/AWB convergence never trails.
+
+---
+diff --git a/src/ipa/simple/algorithms/awb.cpp b/src/ipa/simple/algorithms/awb.cpp
+index f89f350..bdad7ba 100644
+--- a/src/ipa/simple/algorithms/awb.cpp
++++ b/src/ipa/simple/algorithms/awb.cpp
+@@ -47,6 +47,10 @@ int Awb::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
+ 		tuningData["minRbProduct"].get<double>().value_or(2.75));
+ 	minRedGain_ = static_cast<float>(
+ 		tuningData["minRedGain"].get<double>().value_or(1.15));
++	deadband_ = std::clamp(static_cast<float>(
++		tuningData["awbDeadband"].get<double>().value_or(0.012)), 0.0f, 0.05f);
++	maxStep_ = std::clamp(static_cast<float>(
++		tuningData["awbMaxStep"].get<double>().value_or(0.04)), 0.005f, 0.25f);
+ 
+ 	refPoints_.clear();
+ 	const ValueNode &refNode = tuningData["refPoints"];
+@@ -243,6 +247,8 @@ int Awb::configure(IPAContext &context,
+ 	gains = { { 1.0, 1.0, 1.0 } };
+ 	initialized_ = false;
+ 	lscCacheValid_ = false;
++	lastRawRg_ = 0.55f;
++	lastRawBg_ = 0.55f;
+ 
+ 	return 0;
+ }
+@@ -320,8 +326,10 @@ void Awb::process(IPAContext &context,
+ 	 * foliage, skin) are smoothly suppressed.
+ 	 */
+ 	if (refPoints_.size() >= 2) {
+-		constexpr float kSigma = 0.11f;
++		constexpr float kSigma = 0.085f;
+ 		constexpr float kInvTwoSigma2 = 1.0f / (2.0f * kSigma * kSigma);
++		constexpr float kTempSigma = 0.22f;
++		constexpr float kInvTwoTempSigma2 = 1.0f / (2.0f * kTempSigma * kTempSigma);
+ 		double wSum = 0.0;
+ 		double wRg = 0.0;
+ 		double wBg = 0.0;
+@@ -333,7 +341,7 @@ void Awb::process(IPAContext &context,
+ 			double rMean = static_cast<double>(cell.sumR) / n - blackLevel;
+ 			double gMean = static_cast<double>(cell.sumG) / n - blackLevel;
+ 			double bMean = static_cast<double>(cell.sumB) / n - blackLevel;
+-			if (gMean < 8.0 || rMean < 2.0 || bMean < 2.0)
++			if (gMean < 10.0 || rMean < 2.0 || bMean < 2.0)
+ 				continue;
+ 
+ 			float rg = static_cast<float>(rMean / gMean);
+@@ -343,9 +351,20 @@ void Awb::process(IPAContext &context,
+ 			if (wDist < 0.02f)
+ 				continue;
+ 
+-			/* Mild mid-tone brightness preference avoids noisy dark cells. */
+-			double lumaW = std::clamp(gMean / 96.0, 0.25, 1.0);
+-			double w = static_cast<double>(wDist) * lumaW * std::sqrt(n);
++			/* Reject abrupt single-object colour outliers far from the current illuminant. */
++			float wTemp = 1.0f;
++			if (initialized_) {
++				float dr = rg - lastRawRg_;
++				float db = bg - lastRawBg_;
++				float td2 = dr * dr + db * db;
++				wTemp = 0.25f + 0.75f * std::exp(-td2 * kInvTwoTempSigma2);
++			}
++
++			/* Prefer clean mid-tones; down-weight noisy darks and near-clipped brights. */
++			double lumaW = std::clamp(gMean / 96.0, 0.20, 1.0);
++			if (gMean > 185.0)
++				lumaW *= std::clamp((245.0 - gMean) / 60.0, 0.15, 1.0);
++			double w = static_cast<double>(wDist * wTemp) * lumaW * std::sqrt(n);
+ 			wSum += w;
+ 			wRg += w * rg;
+ 			wBg += w * bg;
+@@ -354,9 +373,11 @@ void Awb::process(IPAContext &context,
+ 		if (wSum > 1.0) {
+ 			float pRg = static_cast<float>(wRg / wSum);
+ 			float pBg = static_cast<float>(wBg / wSum);
++			lastRawRg_ = initialized_ ? (lastRawRg_ * 0.8f + pRg * 0.2f) : pRg;
++			lastRawBg_ = initialized_ ? (lastRawBg_ * 0.8f + pBg * 0.2f) : pBg;
+ 			float planckR = std::clamp(1.0f / std::max(pRg, 0.15f), 0.6f, 4.0f);
+ 			float planckB = std::clamp(1.0f / std::max(pBg, 0.15f), 0.6f, 4.0f);
+-			float conf = std::clamp(static_cast<float>(wSum / (wSum + 45.0)), 0.0f, 0.88f);
++			float conf = std::clamp(static_cast<float>(wSum / (wSum + 40.0)), 0.0f, 0.90f);
+ 			rawR = gwR * (1.0f - conf) + planckR * conf;
+ 			rawB = gwB * (1.0f - conf) + planckB * conf;
+ 		}
+@@ -377,12 +398,22 @@ void Awb::process(IPAContext &context,
+ 		gains = { { targetR, 1.0f, targetB } };
+ 		initialized_ = true;
+ 	} else {
+-		const float k = 1.0f - emaAlpha_;
+-		gains = { {
+-			gains.r() * k + targetR * emaAlpha_,
+-			1.0f,
+-			gains.b() * k + targetB * emaAlpha_,
+-		} };
++		float curR = gains.r();
++		float curB = gains.b();
++		float relR = std::abs(targetR - curR) / std::max(curR, 0.1f);
++		float relB = std::abs(targetB - curB) / std::max(curB, 0.1f);
++
++		/* Hysteresis deadband kills subtle breathing/flicker in steady lighting. */
++		if (relR > deadband_ || relB > deadband_) {
++			float nextR = curR + (targetR - curR) * emaAlpha_;
++			float nextB = curB + (targetB - curB) * emaAlpha_;
++			/* Per-frame relative slew cap prevents sudden colour flashes. */
++			float maxDR = curR * maxStep_;
++			float maxDB = curB * maxStep_;
++			nextR = std::clamp(nextR, curR - maxDR, curR + maxDR);
++			nextB = std::clamp(nextB, curB - maxDB, curB + maxDB);
++			gains = { { nextR, 1.0f, nextB } };
++		}
+ 	}
+ 
+ 	if (refPoints_.size() >= 2) {
+diff --git a/src/ipa/simple/algorithms/awb.h b/src/ipa/simple/algorithms/awb.h
+index d162fbc..41d7131 100644
+--- a/src/ipa/simple/algorithms/awb.h
++++ b/src/ipa/simple/algorithms/awb.h
+@@ -64,6 +64,10 @@ private:
+ 	float lscMaxLumaGain_ = 1.85f;
+ 	float minRbProduct_ = 2.75f;
+ 	float minRedGain_ = 1.15f;
++	float deadband_ = 0.012f;
++	float maxStep_ = 0.04f;
++	float lastRawRg_ = 0.55f;
++	float lastRawBg_ = 0.55f;
+ 
+ 	std::vector<RefPoint> refPoints_;
+ 	std::vector<LscMeshEntry> lscMeshes_;
+diff --git a/src/libcamera/shaders/isp_post.frag b/src/libcamera/shaders/isp_post.frag
+index 5739b38..0064737 100644
+--- a/src/libcamera/shaders/isp_post.frag
++++ b/src/libcamera/shaders/isp_post.frag
+@@ -17,9 +17,11 @@ varying vec2 textureOut;
+ uniform sampler2D tex_in;
+ uniform sampler2D tex_ltm;
+ uniform sampler2D tex_lut;
++uniform sampler2D tex_prev;
+ uniform vec2 out_step;
+ uniform float again;
+ uniform float lut_valid;
++uniform float tnr_valid;
+ 
+ vec3 rgb_to_ycbcr(vec3 c)
+ {
+@@ -106,7 +108,40 @@ void main(void)
+ 	float gainT = clamp(log2(max(again, 1.0)) / log2(12.0), 0.0, 1.0);
+ 
+ 	vec4 c0 = texture2D(tex_in, textureOut);
+-	vec3 ycc0 = rgb_to_ycbcr(c0.rgb);
++	vec3 baseRgb = c0.rgb;
++
++	/*
++	 * Motion-adaptive 1-frame FIR temporal noise reduction (TNR):
++	 * blends with the previous Pass-1 frame only where local luminance and
++	 * chroma match closely, using a 4-tap neighborhood difference so dark
++	 * shot noise does not falsely break accumulation while moving edges
++	 * immediately fall back to the current frame (zero ghost trails).
++	 */
++	if (tnr_valid > 0.5) {
++		vec3 p0 = texture2D(tex_prev, textureOut).rgb;
++		vec3 dc = abs(baseRgb - p0);
++		float dPix = max(dc.r, max(dc.g, dc.b));
++
++		vec2 o = out_step * 2.0;
++		float dN = abs(texture2D(tex_in, clamp(textureOut + vec2( o.x, 0.0), vec2(0.0), vec2(1.0))).a -
++			       texture2D(tex_prev, clamp(textureOut + vec2( o.x, 0.0), vec2(0.0), vec2(1.0))).a);
++		float dS = abs(texture2D(tex_in, clamp(textureOut + vec2(-o.x, 0.0), vec2(0.0), vec2(1.0))).a -
++			       texture2D(tex_prev, clamp(textureOut + vec2(-o.x, 0.0), vec2(0.0), vec2(1.0))).a);
++		float dE = abs(texture2D(tex_in, clamp(textureOut + vec2(0.0,  o.y), vec2(0.0), vec2(1.0))).a -
++			       texture2D(tex_prev, clamp(textureOut + vec2(0.0,  o.y), vec2(0.0), vec2(1.0))).a);
++		float dW = abs(texture2D(tex_in, clamp(textureOut + vec2(0.0, -o.y), vec2(0.0), vec2(1.0))).a -
++			       texture2D(tex_prev, clamp(textureOut + vec2(0.0, -o.y), vec2(0.0), vec2(1.0))).a);
++		float dAvg = 0.25 * (dN + dS + dE + dW);
++		float motion = max(dPix * 0.65, dAvg);
++
++		float motLo = mix(0.012, 0.030, gainT);
++		float motHi = mix(0.045, 0.095, gainT);
++		float staticMask = 1.0 - smoothstep(motLo, motHi, motion);
++		float maxW = mix(0.18, 0.45, gainT);
++		baseRgb = mix(baseRgb, p0, staticMask * maxW);
++	}
++
++	vec3 ycc0 = rgb_to_ycbcr(baseRgb);
+ 	float yCenter = ycc0.x;
+ 
+ 	/*
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index 7ba9885..46c2853 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -436,12 +436,15 @@ int DebayerEGL::initMultiPass(PixelFormat inputFormat, PixelFormat outputFormat)
+ 	ltmWidth_ = std::clamp(outputSize_.width / 20u, 32u, 128u);
+ 	ltmHeight_ = std::clamp(outputSize_.height / 20u, 32u, 128u);
+ 
+-	pass1Tex_ = createRenderTexture(outputSize_.width, outputSize_.height, pass1Fbo_);
++	pass1Tex_[0] = createRenderTexture(outputSize_.width, outputSize_.height, pass1Fbo_[0]);
++	pass1Tex_[1] = createRenderTexture(outputSize_.width, outputSize_.height, pass1Fbo_[1]);
++	pass1Idx_ = 0;
++	prevValid_ = false;
+ 	ltmTexA_ = createRenderTexture(ltmWidth_, ltmHeight_, ltmFboA_);
+ 	ltmTexB_ = createRenderTexture(ltmWidth_, ltmHeight_, ltmFboB_);
+ 	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+ 
+-	if (!pass1Tex_ || !ltmTexA_ || !ltmTexB_) {
++	if (!pass1Tex_[0] || !pass1Tex_[1] || !ltmTexA_ || !ltmTexB_) {
+ 		LOG(Debayer, Warning) << "Multi-pass FBO allocation failed, falling back to single-pass";
+ 		destroyMultiPass();
+ 		return -ENOMEM;
+@@ -505,9 +508,11 @@ int DebayerEGL::initMultiPass(PixelFormat inputFormat, PixelFormat outputFormat)
+ 	postUniTexIn_ = glGetUniformLocation(postProg_, "tex_in");
+ 	postUniTexLtm_ = glGetUniformLocation(postProg_, "tex_ltm");
+ 	postUniTexLut_ = glGetUniformLocation(postProg_, "tex_lut");
++	postUniTexPrev_ = glGetUniformLocation(postProg_, "tex_prev");
+ 	postUniOutStep_ = glGetUniformLocation(postProg_, "out_step");
+ 	postUniAgain_ = glGetUniformLocation(postProg_, "again");
+ 	postUniLutValid_ = glGetUniformLocation(postProg_, "lut_valid");
++	postUniTnrValid_ = glGetUniformLocation(postProg_, "tnr_valid");
+ 
+ 	if (initColorLut() != 0)
+ 		LOG(Debayer, Warning) << "3D color LUT upload failed, using analytic tone fallback";
+@@ -527,14 +532,18 @@ void DebayerEGL::destroyMultiPass()
+ 	}
+ 	lutValid_ = false;
+ 
+-	if (pass1Fbo_) {
+-		glDeleteFramebuffers(1, &pass1Fbo_);
+-		pass1Fbo_ = 0;
+-	}
+-	if (pass1Tex_) {
+-		glDeleteTextures(1, &pass1Tex_);
+-		pass1Tex_ = 0;
++	for (unsigned int i = 0; i < 2; i++) {
++		if (pass1Fbo_[i]) {
++			glDeleteFramebuffers(1, &pass1Fbo_[i]);
++			pass1Fbo_[i] = 0;
++		}
++		if (pass1Tex_[i]) {
++			glDeleteTextures(1, &pass1Tex_[i]);
++			pass1Tex_[i] = 0;
++		}
+ 	}
++	pass1Idx_ = 0;
++	prevValid_ = false;
+ 	if (ltmFboA_) {
+ 		glDeleteFramebuffers(1, &ltmFboA_);
+ 		ltmFboA_ = 0;
+@@ -603,6 +612,16 @@ void DebayerEGL::runPostPasses(eGLImage &eglImageOut, const DebayerParams &param
+ 		{ 1.0f, 0.0f },
+ 	};
+ 
++	const unsigned int currIdx = pass1Idx_;
++	const unsigned int prevIdx = currIdx ^ 1u;
++	const float again = params.analogueGain;
++	const float gr = params.gains[0];
++	const float gb = params.gains[2];
++	const bool gainStable = prevValid_ &&
++				std::fabs(again - prevAgain_) <= 0.20f * std::max(prevAgain_, 1.0f) &&
++				std::fabs(gr - prevGainR_) <= 0.08f &&
++				std::fabs(gb - prevGainB_) <= 0.08f;
++
+ 	/* Pass 2: Downsample sRGB luma to coarse local illumination grid. */
+ 	glBindFramebuffer(GL_FRAMEBUFFER, ltmFboA_);
+ 	glViewport(0, 0, ltmWidth_, ltmHeight_);
+@@ -611,7 +630,7 @@ void DebayerEGL::runPostPasses(eGLImage &eglImageOut, const DebayerParams &param
+ 	glUniformMatrix4fv(ltmDownUniProj_, 1, GL_FALSE, fullProj);
+ 	glUniform1f(ltmDownUniStride_, 1.0f);
+ 	glActiveTexture(GL_TEXTURE0);
+-	glBindTexture(GL_TEXTURE_2D, pass1Tex_);
++	glBindTexture(GL_TEXTURE_2D, pass1Tex_[currIdx]);
+ 	glUniform1i(ltmDownUniTexIn_, 0);
+ 	glUniform2f(ltmDownUniTileStep_, 1.0f / ltmWidth_, 1.0f / ltmHeight_);
+ 	drawQuad(ltmDownAttrVert_, ltmDownAttrTex_, &fullTex[0][0]);
+@@ -635,7 +654,7 @@ void DebayerEGL::runPostPasses(eGLImage &eglImageOut, const DebayerParams &param
+ 	glUniform2f(ltmBlurUniDir_, 0.0f, 1.0f / ltmHeight_);
+ 	drawQuad(ltmBlurAttrVert_, ltmBlurAttrTex_, &fullTex[0][0]);
+ 
+-	/* Pass 4: YCbCr bilateral denoise + LTM + adaptive sharpen + 3D LUT -> DMA-BUF out. */
++	/* Pass 4: TNR + YCbCr bilateral denoise + LTM + adaptive sharpen + 3D LUT -> DMA-BUF out. */
+ 	egl_.attachTextureToFBO(eglImageOut);
+ 	glViewport(0, 0, outputSize_.width, outputSize_.height);
+ 	glClear(GL_COLOR_BUFFER_BIT);
+@@ -643,7 +662,7 @@ void DebayerEGL::runPostPasses(eGLImage &eglImageOut, const DebayerParams &param
+ 	glUniformMatrix4fv(postUniProj_, 1, GL_FALSE, fullProj);
+ 	glUniform1f(postUniStride_, 1.0f);
+ 	glActiveTexture(GL_TEXTURE0);
+-	glBindTexture(GL_TEXTURE_2D, pass1Tex_);
++	glBindTexture(GL_TEXTURE_2D, pass1Tex_[currIdx]);
+ 	glUniform1i(postUniTexIn_, 0);
+ 	glActiveTexture(GL_TEXTURE1);
+ 	glBindTexture(GL_TEXTURE_2D, ltmTexA_);
+@@ -653,11 +672,23 @@ void DebayerEGL::runPostPasses(eGLImage &eglImageOut, const DebayerParams &param
+ 		glBindTexture(GL_TEXTURE_2D, lutTex_);
+ 		glUniform1i(postUniTexLut_, 2);
+ 	}
++	if (postUniTexPrev_ >= 0 && postUniTnrValid_ >= 0) {
++		glActiveTexture(GL_TEXTURE3);
++		glBindTexture(GL_TEXTURE_2D, pass1Tex_[gainStable ? prevIdx : currIdx]);
++		glUniform1i(postUniTexPrev_, 3);
++		glUniform1f(postUniTnrValid_, gainStable ? 1.0f : 0.0f);
++	}
+ 	glUniform2f(postUniOutStep_, 1.0f / outputSize_.width, 1.0f / outputSize_.height);
+-	glUniform1f(postUniAgain_, params.analogueGain);
++	glUniform1f(postUniAgain_, again);
+ 	glUniform1f(postUniLutValid_, lutValid_ ? 1.0f : 0.0f);
+ 	drawQuad(postAttrVert_, postAttrTex_, &fullTex[0][0]);
+ 	glActiveTexture(GL_TEXTURE0);
++
++	pass1Idx_ = prevIdx;
++	prevValid_ = true;
++	prevAgain_ = again;
++	prevGainR_ = gr;
++	prevGainB_ = gb;
+ }
+ 
+ int DebayerEGL::configure(const StreamConfiguration &inputCfg,
+@@ -1048,7 +1079,7 @@ int DebayerEGL::debayerGPU(FrameBuffer *input, FrameBuffer *output, const Debaye
+ 		return -ENOMEM;
+ 
+ 	if (useMultiPass_) {
+-		glBindFramebuffer(GL_FRAMEBUFFER, pass1Fbo_);
++		glBindFramebuffer(GL_FRAMEBUFFER, pass1Fbo_[pass1Idx_]);
+ 		egl_.useProgram(programId_);
+ 		setShaderVariableValues(*eglImageIn, params);
+ 		glViewport(0, 0, outputSize_.width, outputSize_.height);
+diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+index 0f72737..ac95a2b 100644
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -127,11 +127,16 @@ private:
+ 	bool lscUploaded_ = false;
+ 	std::array<uint8_t, DebayerParams::kLscSize * 3> lastLscMesh_{};
+ 
+-	/* Multi-pass GPU ISP pipeline (LTM, YCbCr denoise, adaptive sharpen, 3D LUT) */
++	/* Multi-pass GPU ISP pipeline (LTM, TNR, YCbCr denoise, adaptive sharpen, 3D LUT) */
+ 	bool useMultiPass_ = false;
+ 	GLuint postVertShader_ = 0;
+-	GLuint pass1Tex_ = 0;
+-	GLuint pass1Fbo_ = 0;
++	std::array<GLuint, 2> pass1Tex_{};
++	std::array<GLuint, 2> pass1Fbo_{};
++	unsigned int pass1Idx_ = 0;
++	bool prevValid_ = false;
++	float prevAgain_ = 1.0f;
++	float prevGainR_ = 1.0f;
++	float prevGainB_ = 1.0f;
+ 	GLuint ltmTexA_ = 0;
+ 	GLuint ltmFboA_ = 0;
+ 	GLuint ltmTexB_ = 0;
+@@ -165,9 +170,11 @@ private:
+ 	GLint postUniTexIn_ = -1;
+ 	GLint postUniTexLtm_ = -1;
+ 	GLint postUniTexLut_ = -1;
++	GLint postUniTexPrev_ = -1;
+ 	GLint postUniOutStep_ = -1;
+ 	GLint postUniAgain_ = -1;
+ 	GLint postUniLutValid_ = -1;
++	GLint postUniTnrValid_ = -1;
+ 
+ 	Size nativeOutputSize_;
+ 	Rectangle window_;
