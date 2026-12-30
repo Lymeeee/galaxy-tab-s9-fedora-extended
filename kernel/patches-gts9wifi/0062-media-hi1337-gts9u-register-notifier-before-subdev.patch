@@ -1,0 +1,72 @@
+From: Lymeeee <mr_xunyu@163.com>
+Subject: [PATCH] media: hi1337-gts9u: register lens notifier before sensor subdev
+
+hi1337_probe() previously called v4l2_async_register_subdev(&sensor->sd)
+before initializing and registering sensor->notifier for the DW9808 VCM
+lens.  When qcom_camss probes before hi1337 (the common case once both
+are built as modules), v4l2_async_register_subdev() immediately matches
+sensor->sd against the CAMSS notifier before sensor->notifier exists;
+sensor->notifier is then registered afterward with parent == NULL, the
+VCM never binds, and camss_subdev_notifier_complete() never fires,
+leaving all cameras missing from /dev/media0.
+
+Initialize, populate, and register sensor->notifier before calling
+v4l2_async_register_subdev(&sensor->sd), matching the v4l2-async core's
+expected ordering.  The async framework defers lens matching until the
+sensor subdev itself attaches to the CAMSS media device, so ancillary
+link creation still succeeds regardless of probe order.  Also fix the
+probe error path so v4l2_async_nf_unregister() is only called after
+v4l2_async_nf_register() succeeds.
+
+---
+diff --git a/drivers/media/i2c/hi1337_gts9u.c b/drivers/media/i2c/hi1337_gts9u.c
+index 9f5c59f..9be252f 100644
+--- a/drivers/media/i2c/hi1337_gts9u.c
++++ b/drivers/media/i2c/hi1337_gts9u.c
+@@ -865,33 +865,33 @@ static int hi1337_probe(struct i2c_client *client)
+ 		goto free_controls;
+ 
+ 	/*
+-	 * Register the sensor subdev to the async framework before its
+-	 * sub-device notifier so the entity is attached to the CAMSS media
+-	 * device by the time the VCM lens binds below;
+-	 * media_create_ancillary_link() requires that.
++	 * Register the lens sub-notifier before publishing the sensor subdev so
++	 * v4l2_async_match_notify() finds and reparents it to the CAMSS root
++	 * notifier regardless of probe order.  Lens matching is deferred by the
++	 * async core until the sensor subdev attaches to the CAMSS media device,
++	 * which satisfies media_create_ancillary_link().
+ 	 */
+-	ret = v4l2_async_register_subdev(&sensor->sd);
+-	if (ret)
+-		goto cleanup_entity;
+-
+ 	v4l2_async_subdev_nf_init(&sensor->notifier, &sensor->sd);
+ 	sensor->notifier.ops = &hi1337_async_ops;
+ 
+ 	ret = hi1337_parse_lenses(sensor);
+ 	if (ret)
+-		goto unregister_subdev;
++		goto cleanup_notifier;
+ 
+ 	ret = v4l2_async_nf_register(&sensor->notifier);
+ 	if (ret)
+-		goto unregister_subdev;
++		goto cleanup_notifier;
++
++	ret = v4l2_async_register_subdev(&sensor->sd);
++	if (ret)
++		goto unregister_notifier;
+ 
+ 	return 0;
+ 
+-unregister_subdev:
++unregister_notifier:
+ 	v4l2_async_nf_unregister(&sensor->notifier);
++cleanup_notifier:
+ 	v4l2_async_nf_cleanup(&sensor->notifier);
+-	v4l2_async_unregister_subdev(&sensor->sd);
+-cleanup_entity:
+ 	media_entity_cleanup(&sensor->sd.entity);
+ free_controls:
+ 	v4l2_ctrl_handler_free(&sensor->ctrl_handler);

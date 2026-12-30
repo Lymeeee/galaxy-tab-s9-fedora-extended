@@ -1,0 +1,410 @@
+From: Lymeeee <mr_xunyu@163.com>
+Subject: [PATCH] media: qcom: camss: gen3: fix RDI config, MMIO barrier, and CCIF violation recovery
+
+On SM8550 (Titan 780), full-resolution front camera streaming can
+silently freeze mid-stream with CSID RDI_IRQ_STATUS reporting fatal
+CCIF_VIOLATION (BIT(29)) + ERROR_REC_CCIF_VIOLATION (BIT(20)) and VFE
+BUS_IRQ_STATUS0 BIT(30) / CCIF_VIOLATION_STATUS BIT(23) (WM23), while
+CSI-2 RX has zero errors and sensor SOF/EOF timing stays lock-step.
+Once latched, RDI0 and WM23 halt permanently with no kernel log.
+
+Address four gaps in the Gen3 CSID/VFE driver compared to Qualcomm's
+Titan 780 reference driver:
+- Stop setting unconfigured DROP_H/V and CROP_H/V enable bits in
+  CSID_RDI_CFG1 (program PACKING_FORMAT_MIPI | PIX_STORE only).
+- Enable CSID_RDI_ERR_RECOVERY_CFG0 (overflow_ctrl_en | frame-boundary
+  recovery mode = 0x9) on Titan 780 RDIs when starting a stream.
+- Read back VFE_BUS_WM_IMAGE_ADDR in vfe_wm_update() so the posted AXI
+  write reaches the VFE slave before CSID_RUP_AUP_CMD is written on the
+  separate CSID register block.
+- Unmask CSID RDI CCIF_VIOLATION interrupts on full Titan 780 CSIDs,
+  log occurrences, and automatically reset and restart the CSID/VFE WM
+  pipeline from a workqueue while preserving active vb2 buffers so a
+  transient violation recovers on the next frame instead of freezing
+  permanently.
+
+---
+diff --git a/drivers/media/platform/qcom/camss/camss-csid-gen3.c b/drivers/media/platform/qcom/camss/camss-csid-gen3.c
+index 0fdbf75..201895b 100644
+--- a/drivers/media/platform/qcom/camss/camss-csid-gen3.c
++++ b/drivers/media/platform/qcom/camss/camss-csid-gen3.c
+@@ -4,12 +4,16 @@
+  *
+  * Copyright (c) 2024 Qualcomm Technologies, Inc.
+  */
++#include <linux/atomic.h>
+ #include <linux/completion.h>
+ #include <linux/delay.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/kernel.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
++#include <linux/spinlock.h>
++#include <linux/workqueue.h>
+ 
+ #include "camss.h"
+ #include "camss-csid.h"
+@@ -35,6 +39,7 @@
+ 
+ #define CSID_TOP_IRQ_STATUS		0x7C
+ #define		 TOP_IRQ_STATUS_RESET_DONE	BIT(0)
++#define		 TOP_IRQ_RDI(rdi)		BIT(8 + (rdi))
+ 
+ #define CSID_TOP_IRQ_MASK		0x80
+ #define CSID_TOP_IRQ_CLEAR		0x84
+@@ -56,8 +61,13 @@
+ #define CSID_BUF_DONE_IRQ_SET		0x98
+ 
+ #define CSID_CSI2_RDIN_IRQ_STATUS(rdi)	(0xEC + 0x10 * (rdi))
++#define		RDI_ERR_REC_CCIF_VIOLATION	BIT(20)
+ #define		RUP_DONE_IRQ_STATUS		BIT(23)
++#define		RDI_CCIF_VIOLATION		BIT(29)
++#define		RDI_CCIF_ERR_MASK		(RDI_CCIF_VIOLATION | \
++						 RDI_ERR_REC_CCIF_VIOLATION)
+ 
++#define CSID_CSI2_RDIN_IRQ_MASK(rdi)	(0xF0 + 0x10 * (rdi))
+ #define CSID_CSI2_RDIN_IRQ_CLEAR(rdi)	(0xF4 + 0x10 * (rdi))
+ #define CSID_CSI2_RDIN_IRQ_SET(rdi)	(0xF8 + 0x10 * (rdi))
+ 
+@@ -99,6 +109,10 @@
+ #define		RDI_CFG1_PIX_STORE		BIT(10)
+ #define		RDI_CFG1_PACKING_FORMAT_MIPI	BIT(15)
+ 
++#define CSID_RDI_ERR_RECOVERY_CFG0(rdi)	(0x514 + 0x100 * (rdi))
++#define		RDI_ERR_RECOVERY_OVERFLOW_CTRL_EN	BIT(0)
++#define		RDI_ERR_RECOVERY_OVERFLOW_CTRL_MODE	BIT(3)
++
+ #define CSID_RDI_IRQ_SUBSAMPLE_PATTERN(rdi)	(csid_is_lite(csid) && IS_CSID_690(csid) ?\
+ 							(0x348 + 0x100 * (rdi)) :\
+ 							(0x548 + 0x100 * (rdi)))
+@@ -196,10 +210,6 @@ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8
+ 
+ 	val = RDI_CFG1_PACKING_FORMAT_MIPI;
+ 	val |= RDI_CFG1_PIX_STORE;
+-	val |= RDI_CFG1_DROP_H_EN;
+-	val |= RDI_CFG1_DROP_V_EN;
+-	val |= RDI_CFG1_CROP_H_EN;
+-	val |= RDI_CFG1_CROP_V_EN;
+ 
+ 	writel(val, csid->base + CSID_RDI_CFG1(port));
+ 
+@@ -217,6 +227,28 @@ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8
+ 	if (enable)
+ 		val |= RDI_CFG0_EN;
+ 	writel(val, csid->base + CSID_RDI_CFG0(port));
++
++	if (!IS_CSID_690(csid)) {
++		val = enable ? (RDI_ERR_RECOVERY_OVERFLOW_CTRL_EN |
++				RDI_ERR_RECOVERY_OVERFLOW_CTRL_MODE) : 0;
++		writel(val, csid->base + CSID_RDI_ERR_RECOVERY_CFG0(port));
++	}
++
++	if (!csid_is_lite(csid) && !IS_CSID_690(csid)) {
++		u32 top_mask = readl(csid->base + CSID_TOP_IRQ_MASK);
++
++		writel(0xFFFFFFFF, csid->base + CSID_CSI2_RDIN_IRQ_CLEAR(port));
++		writel(IRQ_CMD_CLEAR, csid->base + CSID_IRQ_CMD);
++		if (enable) {
++			writel(RDI_CCIF_ERR_MASK,
++			       csid->base + CSID_CSI2_RDIN_IRQ_MASK(port));
++			top_mask |= TOP_IRQ_RDI(port);
++		} else {
++			writel(0, csid->base + CSID_CSI2_RDIN_IRQ_MASK(port));
++			top_mask &= ~TOP_IRQ_RDI(port);
++		}
++		writel(top_mask, csid->base + CSID_TOP_IRQ_MASK);
++	}
+ }
+ 
+ static void csid_configure_stream(struct csid_device *csid, u8 enable)
+@@ -283,6 +315,18 @@ static irqreturn_t csid_isr(int irq, void *dev)
+ 				/* clear the reg update bit */
+ 				csid_subdev_reg_update(csid, i, true);
+ 
++			if (!csid_is_lite(csid) && !IS_CSID_690(csid) &&
++			    (val & RDI_CCIF_ERR_MASK)) {
++				writel(0, csid->base + CSID_CSI2_RDIN_IRQ_MASK(i));
++				dev_warn_ratelimited(csid->camss->dev,
++						     "CSID%u RDI%d CCIF violation (irq=0x%08x), scheduling recovery\n",
++						     csid->id, i, val);
++				if (!atomic_read(&csid->stopping)) {
++					atomic_or(BIT(i), &csid->err_ports);
++					schedule_work(&csid->recovery_work);
++				}
++			}
++
+ 			if (buf_done_val & BIT(BUF_DONE_IRQ_STATUS_RDI_OFFSET + i)) {
+ 				/*
+ 				 * For Titan Gen3, bus done and RUP IRQ have been moved to
+@@ -311,24 +355,31 @@ static irqreturn_t csid_isr(int irq, void *dev)
+ static int csid_reset(struct csid_device *csid)
+ {
+ 	unsigned long time;
+-	u32 val;
++	u32 val, buf_done_mask = 0;
+ 	int i;
+ 
+ 	reinit_completion(&csid->reset_complete);
+ 
+-	writel(1, csid->base + CSID_TOP_IRQ_CLEAR);
+-	writel(1, csid->base + CSID_IRQ_CMD);
+-	writel(1, csid->base + CSID_TOP_IRQ_MASK);
++	writel(0xFFFFFFFF, csid->base + CSID_TOP_IRQ_CLEAR);
++	writel(IRQ_CMD_CLEAR, csid->base + CSID_IRQ_CMD);
++	writel(TOP_IRQ_STATUS_RESET_DONE, csid->base + CSID_TOP_IRQ_MASK);
+ 
+ 	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS; i++)
+ 		if (csid->phy.en_vc & BIT(i)) {
+-			writel(BIT(BUF_DONE_IRQ_STATUS_RDI_OFFSET + i),
+-			       csid->base + CSID_BUF_DONE_IRQ_CLEAR);
+-			writel(IRQ_CMD_CLEAR, csid->base + CSID_IRQ_CMD);
+-			writel(BIT(BUF_DONE_IRQ_STATUS_RDI_OFFSET + i),
+-			       csid->base + CSID_BUF_DONE_IRQ_MASK);
++			buf_done_mask |= BIT(BUF_DONE_IRQ_STATUS_RDI_OFFSET + i);
++			if (!csid_is_lite(csid) && !IS_CSID_690(csid)) {
++				writel(0, csid->base + CSID_CSI2_RDIN_IRQ_MASK(i));
++				writel(0xFFFFFFFF,
++				       csid->base + CSID_CSI2_RDIN_IRQ_CLEAR(i));
++			}
+ 		}
+ 
++	if (buf_done_mask) {
++		writel(buf_done_mask, csid->base + CSID_BUF_DONE_IRQ_CLEAR);
++		writel(IRQ_CMD_CLEAR, csid->base + CSID_IRQ_CMD);
++		writel(buf_done_mask, csid->base + CSID_BUF_DONE_IRQ_MASK);
++	}
++
+ 	/* preserve registers */
+ 	val = RST_LOCATION | RST_MODE;
+ 	writel(val, csid->base + CSID_RST_CFG);
+@@ -346,9 +397,114 @@ static int csid_reset(struct csid_device *csid)
+ 	return 0;
+ }
+ 
++static void csid_gen3_recovery_work(struct work_struct *work)
++{
++	struct csid_device *csid = container_of(work, struct csid_device,
++						recovery_work);
++	struct camss *camss = csid->camss;
++	struct vfe_device *vfe;
++	const struct vfe_hw_ops *vfe_ops;
++	bool active = false;
++	bool restarted = false;
++	unsigned long flags;
++	u32 err_ports;
++	int i, b, ret;
++
++	err_ports = atomic_xchg(&csid->err_ports, 0);
++	if (!err_ports || atomic_read(&csid->stopping))
++		return;
++
++	if (csid->id >= camss->res->vfe_num)
++		return;
++
++	vfe = &camss->vfe[csid->id];
++	vfe_ops = vfe->res->hw_ops;
++
++	mutex_lock(&vfe->stream_lock);
++	if (vfe->stream_count == 0 || atomic_read(&csid->stopping)) {
++		mutex_unlock(&vfe->stream_lock);
++		return;
++	}
++
++	spin_lock_irqsave(&vfe->output_lock, flags);
++	for (i = 0; i < vfe->res->line_num; i++) {
++		struct vfe_output *output = &vfe->line[i].output;
++
++		if (output->state == VFE_OUTPUT_ON) {
++			vfe_ops->vfe_wm_stop(vfe, output->wm_idx[0]);
++			output->state = VFE_OUTPUT_IDLE;
++			active = true;
++		}
++	}
++	spin_unlock_irqrestore(&vfe->output_lock, flags);
++
++	if (!active) {
++		mutex_unlock(&vfe->stream_lock);
++		return;
++	}
++
++	if (vfe_ops->clear_bus_irq)
++		vfe_ops->clear_bus_irq(vfe);
++
++	/* Cut off CSI2 RX before resetting CSID */
++	writel(0, csid->base + CSID_CSI2_RX_CFG0);
++	writel(0, csid->base + CSID_CSI2_RX_CFG1);
++
++	ret = csid_reset(csid);
++	if (ret < 0) {
++		dev_err(camss->dev, "CSID%u CCIF recovery reset failed: %d\n",
++			csid->id, ret);
++		mutex_unlock(&vfe->stream_lock);
++		return;
++	}
++
++	spin_lock_irqsave(&vfe->output_lock, flags);
++	for (i = 0; i < vfe->res->line_num; i++) {
++		struct vfe_line *line = &vfe->line[i];
++		struct vfe_output *output = &line->output;
++
++		if (output->state != VFE_OUTPUT_IDLE)
++			continue;
++
++		output->state = VFE_OUTPUT_ON;
++		vfe_ops->reg_update_clear(vfe, line->id);
++		vfe_ops->vfe_wm_start(vfe, output->wm_idx[0], line);
++
++		for (b = 0; b < 2; b++) {
++			if (output->buf[b]) {
++				vfe_ops->vfe_wm_update(vfe, output->wm_idx[0],
++						       output->buf[b]->addr[0],
++						       line);
++				vfe_ops->reg_update(vfe, line->id);
++			}
++		}
++
++		while (output->gen2.active_num < 2) {
++			struct camss_buffer *buf = vfe_buf_get_pending(output);
++
++			if (!buf)
++				break;
++			output->buf[output->gen2.active_num++] = buf;
++			vfe_ops->vfe_wm_update(vfe, output->wm_idx[0],
++					       buf->addr[0], line);
++			vfe_ops->reg_update(vfe, line->id);
++		}
++
++		restarted = true;
++	}
++
++	if (restarted && !atomic_read(&csid->stopping))
++		csid_configure_stream(csid, 1);
++
++	spin_unlock_irqrestore(&vfe->output_lock, flags);
++
++	mutex_unlock(&vfe->stream_lock);
++}
++
+ static void csid_subdev_init(struct csid_device *csid)
+ {
+ 	csid->testgen.nmodes = CSID_PAYLOAD_MODE_DISABLED;
++	INIT_WORK(&csid->recovery_work, csid_gen3_recovery_work);
+ }
+ 
+ const struct csid_hw_ops csid_ops_gen3 = {
+diff --git a/drivers/media/platform/qcom/camss/camss-csid.c b/drivers/media/platform/qcom/camss/camss-csid.c
+index 51f2090..8c0046d 100644
+--- a/drivers/media/platform/qcom/camss/camss-csid.c
++++ b/drivers/media/platform/qcom/camss/camss-csid.c
+@@ -723,6 +723,8 @@ static int csid_set_power(struct v4l2_subdev *sd, int on)
+ 
+ 		csid->phy.need_vc_update = true;
+ 
++		atomic_set(&csid->stopping, 0);
++		atomic_set(&csid->err_ports, 0);
+ 		enable_irq(csid->irq);
+ 
+ 		ret = csid->res->hw_ops->reset(csid);
+@@ -737,6 +739,10 @@ static int csid_set_power(struct v4l2_subdev *sd, int on)
+ 
+ 		csid->res->hw_ops->hw_version(csid);
+ 	} else {
++		atomic_set(&csid->stopping, 1);
++		synchronize_irq(csid->irq);
++		if (csid->recovery_work.func)
++			cancel_work_sync(&csid->recovery_work);
+ 		disable_irq(csid->irq);
+ 		camss_disable_clocks(csid->nclocks, csid->clock);
+ 		regulator_bulk_disable(csid->num_supplies,
+diff --git a/drivers/media/platform/qcom/camss/camss-csid.h b/drivers/media/platform/qcom/camss/camss-csid.h
+index 5296b10..88c3e7f 100644
+--- a/drivers/media/platform/qcom/camss/camss-csid.h
++++ b/drivers/media/platform/qcom/camss/camss-csid.h
+@@ -10,8 +10,10 @@
+ #ifndef QC_MSM_CAMSS_CSID_H
+ #define QC_MSM_CAMSS_CSID_H
+ 
++#include <linux/atomic.h>
+ #include <linux/clk.h>
+ #include <linux/interrupt.h>
++#include <linux/workqueue.h>
+ #include <media/media-entity.h>
+ #include <media/v4l2-ctrls.h>
+ #include <media/v4l2-device.h>
+@@ -160,6 +162,9 @@ struct csid_device {
+ 	struct regulator_bulk_data *supplies;
+ 	int num_supplies;
+ 	struct completion reset_complete;
++	struct work_struct recovery_work;
++	atomic_t err_ports;
++	atomic_t stopping;
+ 	struct csid_testgen_config testgen;
+ 	bool tpg_linked;
+ 	struct csid_phy_config phy;
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe-gen3.c b/drivers/media/platform/qcom/camss/camss-vfe-gen3.c
+index 2257961..957aa3e 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe-gen3.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe-gen3.c
+@@ -49,6 +49,12 @@
+ 
+ #define VFE_BUS_WM_CGC_OVERRIDE		(BUS_REG_BASE + 0x08)
+ #define		WM_CGC_OVERRIDE_ALL		(0x7FFFFFF)
++#define VFE_BUS_IRQ_CLEAR0		(BUS_REG_BASE + 0x20)
++#define VFE_BUS_IRQ_CLEAR1		(BUS_REG_BASE + 0x24)
++#define VFE_BUS_IRQ_STATUS0		(BUS_REG_BASE + 0x28)
++#define VFE_BUS_GLOBAL_IRQ_CMD		(BUS_REG_BASE + 0x30)
++#define		VFE_BUS_GLOBAL_IRQ_CLEAR	BIT(0)
++#define VFE_BUS_OVERFLOW_STATUS_CLEAR	(BUS_REG_BASE + 0x60)
+ 
+ #define VFE_BUS_WM_CFG(n)		(BUS_REG_BASE + 0x200 + (n) * 0x100)
+ #define		WM_CFG_EN			BIT(0)
+@@ -128,10 +134,28 @@ static void vfe_wm_update(struct vfe_device *vfe, u8 wm, u32 addr,
+ 	else
+ 		writel((addr >> 8), vfe->base + VFE_BUS_WM_IMAGE_ADDR(wm));
+ 
++	/*
++	 * Ensure the posted MMIO write reaches the VFE slave before the caller
++	 * triggers CSID_RUP_AUP_CMD on the separate CSID register block.
++	 */
++	readl(vfe->base + VFE_BUS_WM_IMAGE_ADDR(wm));
++
+ 	dev_dbg(vfe->camss->dev, "wm:%d, image buf addr:0x%x\n",
+ 		wm, addr);
+ }
+ 
++static void vfe_clear_bus_irq(struct vfe_device *vfe)
++{
++	if (IS_VFE_690(vfe))
++		return;
++
++	writel(0xFFFFFFFF, vfe->base + VFE_BUS_IRQ_CLEAR0);
++	writel(0xFFFFFFFF, vfe->base + VFE_BUS_IRQ_CLEAR1);
++	writel(0xFFFFFFFF, vfe->base + VFE_BUS_OVERFLOW_STATUS_CLEAR);
++	writel(VFE_BUS_GLOBAL_IRQ_CLEAR, vfe->base + VFE_BUS_GLOBAL_IRQ_CMD);
++	readl(vfe->base + VFE_BUS_IRQ_STATUS0);
++}
++
+ static void vfe_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
+ {
+ 	int port_id = line_id;
+@@ -175,6 +199,7 @@ static int vfe_halt(struct vfe_device *vfe)
+ }
+ 
+ const struct vfe_hw_ops vfe_ops_gen3 = {
++	.clear_bus_irq = vfe_clear_bus_irq,
+ 	.global_reset = vfe_global_reset,
+ 	.hw_version = vfe_hw_version,
+ 	.isr = vfe_isr,
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe.h b/drivers/media/platform/qcom/camss/camss-vfe.h
+index ae9dad3..9c37cc4 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe.h
++++ b/drivers/media/platform/qcom/camss/camss-vfe.h
+@@ -100,6 +100,7 @@ struct vfe_device;
+ 
+ struct vfe_hw_ops {
+ 	void (*enable_irq)(struct vfe_device *vfe);
++	void (*clear_bus_irq)(struct vfe_device *vfe);
+ 	void (*global_reset)(struct vfe_device *vfe);
+ 	u32 (*hw_version)(struct vfe_device *vfe);
+ 	irqreturn_t (*isr)(int irq, void *dev);
