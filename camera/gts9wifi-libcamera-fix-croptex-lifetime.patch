@@ -1,0 +1,59 @@
+From: Lymeeee <mr_xunyu@163.com>
+Subject: [PATCH] libcamera: debayer_egl: fix dangling stack pointer for cropTex
+
+In multi-pass mode, DebayerEGL::setShaderVariableValues() populated a
+stack-local GLfloat cropTex[4][2] array and passed its address to
+glVertexAttribPointer(). Because glVertexAttribPointer() only stores the
+client-side pointer until glDrawArrays() runs later in debayerGPU(), the
+returned stack frame was clobbered before drawing — causing every vertex
+to read garbage/zero UV coordinates and sample a single constant texel
+across the entire frame (appearing as a solid purple rectangle after
+AWB + CCM).
+
+Store cropTex_ as a DebayerEGL member array so it stays valid until
+glDrawArrays() completes and remains thread-safe across concurrent
+front/rear camera instances.
+
+---
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index 46c2853..9f7f294 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -844,7 +844,6 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 		{ 1.0f, 1.0f },
+ 		{ 1.0f, 0.0f },
+ 	};
+-	GLfloat cropTex[4][2];
+ 	const GLfloat *activeTexCoords = &tcoordinates[0][0];
+ 	const GLfloat *activeProj = projMatrix;
+ 
+@@ -860,11 +859,12 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 			uScale = outAspect / inAspect;
+ 			uOff = (1.0f - uScale) * 0.5f;
+ 		}
+-		cropTex[0][0] = uOff;          cropTex[0][1] = vOff;
+-		cropTex[1][0] = uOff;          cropTex[1][1] = vOff + vScale;
+-		cropTex[2][0] = uOff + uScale; cropTex[2][1] = vOff + vScale;
+-		cropTex[3][0] = uOff + uScale; cropTex[3][1] = vOff;
+-		activeTexCoords = &cropTex[0][0];
++		/* Store in member buffer: glVertexAttribPointer keeps this pointer until glDrawArrays(). */
++		cropTex_[0][0] = uOff;          cropTex_[0][1] = vOff;
++		cropTex_[1][0] = uOff;          cropTex_[1][1] = vOff + vScale;
++		cropTex_[2][0] = uOff + uScale; cropTex_[2][1] = vOff + vScale;
++		cropTex_[3][0] = uOff + uScale; cropTex_[3][1] = vOff;
++		activeTexCoords = &cropTex_[0][0];
+ 		activeProj = identityProj;
+ 	}
+ 
+diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+index ac95a2b..73d4b4b 100644
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -129,6 +129,7 @@ private:
+ 
+ 	/* Multi-pass GPU ISP pipeline (LTM, TNR, YCbCr denoise, adaptive sharpen, 3D LUT) */
+ 	bool useMultiPass_ = false;
++	GLfloat cropTex_[4][2]{};
+ 	GLuint postVertShader_ = 0;
+ 	std::array<GLuint, 2> pass1Tex_{};
+ 	std::array<GLuint, 2> pass1Fbo_{};
