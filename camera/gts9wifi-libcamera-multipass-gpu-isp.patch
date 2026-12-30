@@ -1,0 +1,1033 @@
+From: Lymeeee <mr_xunyu@163.com>
+Subject: [PATCH] libcamera: software_isp: multi-pass GPU ISP with YCbCr NR, LTM, adaptive sharpen, and 3D LUT
+
+Upgrade DebayerEGL for packed CSI-2 RAW10/RAW12 streams from a single-pass
+fragment shader to a clean 4-pass GLES 2.0/ES 1.00 pipeline while keeping
+single-pass fallback for unpacked formats and FBO allocation failures:
+
+1. Pass 1 (bayer_1x_packed.frag with MULTIPASS_STAGE1):
+   Render directly at outputSize_ with centered aspect-preserving UV crop
+   (instead of sensor-sized viewport) to cut downstream bandwidth and pixel
+   work by up to 4.2x on 4:3->16:9 viewfinder streams.  Keep DPC, Bayer
+   bilateral denoise, Malvar-He-Cutler 5x5 demosaic, 2D 17x13 LSC, highlight
+   desaturation, CCM, filmic shoulder, contrast and sRGB; store BT.709 luma
+   in alpha.  Cache 2D LSC uploads so glTexSubImage2D only runs when the
+   interpolated mesh actually changes.
+
+2. Pass 2 (isp_ltm_down.frag):
+   Downsample Pass-1 luma into a coarse local illumination grid
+   (clamp(out/20, 32, 128), e.g. 96x54 at 1080p) using a 4x4 bilinear grid.
+
+3. Pass 3a/3b (isp_ltm_blur.frag):
+   Separable normalized 9-tap Gaussian blur (sigma ~= 2.2) across the coarse
+   grid for smooth, halo-free local illumination estimation.
+
+4. Pass 4 (isp_post.frag -> zero-copy DMA-BUF output):
+   - 8-tap two-ring hardware-bilinear YCbCr bilateral chroma denoise
+     (strong chroma speckle removal with tight luma-edge preservation) plus
+     gentle ISO-adaptive luma denoise.
+   - Multi-scale local tone mapping (shadow lift attenuated at high ISO +
+     gentle highlight compression).
+   - Noise-cored, ISO-adaptive edge-aware unsharp-mask sharpening.
+   - 32x32x32 RGB 3D LUT (1024x32 packed atlas with exact half-texel
+     trilinear lookup) baking Samsung OEM gamma15_ipe_v2 tone curve plus
+     hue-selective skin/foliage/sky tuning while keeping the grey axis
+     strictly neutral.
+   - Subtle +/-0.5 LSB triangular dither to eliminate 8-bit gradient banding.
+
+---
+diff --git a/src/libcamera/shaders/bayer_1x_packed.frag b/src/libcamera/shaders/bayer_1x_packed.frag
+index 27e6a2b..cdebe87 100644
+--- a/src/libcamera/shaders/bayer_1x_packed.frag
++++ b/src/libcamera/shaders/bayer_1x_packed.frag
+@@ -322,8 +322,10 @@ void main(void)
+ 			       0.5 * (same4.x + same4.y) - diagSum) * (0.125 * mhcW);
+ 		float chH = clamp(patterns.y + hCorr, 0.0, 1.0);
+ 		float chV = clamp(patterns.x + vCorr, 0.0, 1.0);
++#if !defined(MULTIPASS_STAGE1)
+ 		float sharp = 0.16 * (1.0 - smoothstep(1.5, 4.5, again));
+ 		c_denoised = clamp(c_denoised + sharp * (c_denoised - patterns.z), 0.0, 1.0);
++#endif
+ 		rgb = even_col ?
+ 			vec3(chV, c_denoised, chH) :
+ 			vec3(chH, c_denoised, chV);
+@@ -392,11 +394,19 @@ void main(void)
+ 	rgb.g = apply_contrast(rgb.g);
+ 	rgb.b = apply_contrast(rgb.b);
+ 
+-	/* Apply optional user gamma relative to default 2.2, then sRGB + OEM tone curve. */
++	/* Apply optional user gamma relative to default 2.2, then sRGB EOTF. */
+ 	float gammaRel = gamma * 2.2;
+ 	if (abs(gammaRel - 1.0) > 0.01)
+ 		rgb = pow(max(rgb, vec3(0.0)), vec3(gammaRel));
+-	rgb = oem_samsung_tone(linear_to_srgb(rgb));
++	rgb = linear_to_srgb(rgb);
++
++#if defined(MULTIPASS_STAGE1)
++	/* Output clean sRGB + BT.709 luma in alpha for the downstream GPU passes
++	 * (local tone mapping, YCbCr bilateral denoise, adaptive sharpening & 3D LUT). */
++	float outLum = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
++	gl_FragColor = vec4(rgb, outLum);
++#else
++	rgb = oem_samsung_tone(rgb);
+ 
+ 	/* Gentle low-ISO vibrance lift (preserves neutral greys and prevents red/skin clipping). */
+ 	float cMax = max(rgb.r, max(rgb.g, rgb.b));
+@@ -411,4 +421,5 @@ void main(void)
+ #else
+ 	gl_FragColor = vec4(rgb, 1.0);
+ #endif
++#endif
+ }
+diff --git a/src/libcamera/shaders/isp_ltm_blur.frag b/src/libcamera/shaders/isp_ltm_blur.frag
+new file mode 100644
+index 0000000..c78fe88
+--- /dev/null
++++ b/src/libcamera/shaders/isp_ltm_blur.frag
+@@ -0,0 +1,32 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * isp_ltm_blur.frag - Separable 9-tap Gaussian blur for smooth, halo-free
++ * local illumination estimation.
++ */
++
++#ifdef GL_ES
++precision mediump float;
++#endif
++
++varying vec2 textureOut;
++
++uniform sampler2D tex_in;
++uniform vec2 blur_dir;
++
++void main(void)
++{
++	/* Normalized 9-tap Gaussian weights (sigma ~= 2.2). */
++	vec2 acc = vec2(0.0);
++
++	acc += texture2D(tex_in, clamp(textureOut - 4.0 * blur_dir, vec2(0.0), vec2(1.0))).rg * 0.0361;
++	acc += texture2D(tex_in, clamp(textureOut - 3.0 * blur_dir, vec2(0.0), vec2(1.0))).rg * 0.0745;
++	acc += texture2D(tex_in, clamp(textureOut - 2.0 * blur_dir, vec2(0.0), vec2(1.0))).rg * 0.1248;
++	acc += texture2D(tex_in, clamp(textureOut - 1.0 * blur_dir, vec2(0.0), vec2(1.0))).rg * 0.1702;
++	acc += texture2D(tex_in, clamp(textureOut,                  vec2(0.0), vec2(1.0))).rg * 0.1888;
++	acc += texture2D(tex_in, clamp(textureOut + 1.0 * blur_dir, vec2(0.0), vec2(1.0))).rg * 0.1702;
++	acc += texture2D(tex_in, clamp(textureOut + 2.0 * blur_dir, vec2(0.0), vec2(1.0))).rg * 0.1248;
++	acc += texture2D(tex_in, clamp(textureOut + 3.0 * blur_dir, vec2(0.0), vec2(1.0))).rg * 0.0745;
++	acc += texture2D(tex_in, clamp(textureOut + 4.0 * blur_dir, vec2(0.0), vec2(1.0))).rg * 0.0361;
++
++	gl_FragColor = vec4(acc.x, acc.y, acc.x, 1.0);
++}
+diff --git a/src/libcamera/shaders/isp_ltm_down.frag b/src/libcamera/shaders/isp_ltm_down.frag
+new file mode 100644
+index 0000000..7dcb408
+--- /dev/null
++++ b/src/libcamera/shaders/isp_ltm_down.frag
+@@ -0,0 +1,35 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * isp_ltm_down.frag - Downsample Pass-1 sRGB+luma texture into a coarse local
++ * illumination grid (96x54) for halo-free local tone mapping (LTM).
++ */
++
++#ifdef GL_ES
++precision mediump float;
++#endif
++
++varying vec2 textureOut;
++
++uniform sampler2D tex_in;
++uniform vec2 tile_step;
++
++void main(void)
++{
++	float sum = 0.0;
++	float maxL = 0.0;
++
++	/* 4x4 bilinear taps across the tile cover ~64 effective samples. */
++	for (int y = 0; y < 4; y++) {
++		float oy = (float(y) - 1.5) * (tile_step.y * 0.25);
++		for (int x = 0; x < 4; x++) {
++			float ox = (float(x) - 1.5) * (tile_step.x * 0.25);
++			vec2 uv = clamp(textureOut + vec2(ox, oy), vec2(0.0), vec2(1.0));
++			float lum = texture2D(tex_in, uv).a;
++			sum += lum;
++			maxL = max(maxL, lum);
++		}
++	}
++
++	float meanL = sum * (1.0 / 16.0);
++	gl_FragColor = vec4(meanL, maxL, meanL, 1.0);
++}
+diff --git a/src/libcamera/shaders/isp_post.frag b/src/libcamera/shaders/isp_post.frag
+new file mode 100644
+index 0000000..5739b38
+--- /dev/null
++++ b/src/libcamera/shaders/isp_post.frag
+@@ -0,0 +1,211 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * isp_post.frag - Final GPU ISP post-processing pass:
++ *   1. Edge-preserving YCbCr chroma bilateral denoise + gentle luma denoise
++ *   2. Multi-scale local tone mapping (shadow lift + highlight roll-off)
++ *   3. Noise-cored, ISO-adaptive edge-aware unsharp-mask sharpening
++ *   4. 32x32x32 3D LUT (Samsung OEM tone curve + selective color preference)
++ *   5. Subtle triangular dither to prevent 8-bit gradient banding
++ */
++
++#ifdef GL_ES
++precision highp float;
++#endif
++
++varying vec2 textureOut;
++
++uniform sampler2D tex_in;
++uniform sampler2D tex_ltm;
++uniform sampler2D tex_lut;
++uniform vec2 out_step;
++uniform float again;
++uniform float lut_valid;
++
++vec3 rgb_to_ycbcr(vec3 c)
++{
++	float y  = dot(c, vec3(0.2126, 0.7152, 0.0722));
++	float cb = (c.b - y) * 0.53895 + 0.5;
++	float cr = (c.r - y) * 0.63500 + 0.5;
++	return vec3(y, cb, cr);
++}
++
++vec3 ycbcr_to_rgb(vec3 ycc)
++{
++	float y  = ycc.x;
++	float cb = ycc.y - 0.5;
++	float cr = ycc.z - 0.5;
++	float r  = y + 1.57480 * cr;
++	float g  = y - 0.18733 * cb - 0.46812 * cr;
++	float b  = y + 1.85560 * cb;
++	return clamp(vec3(r, g, b), 0.0, 1.0);
++}
++
++/* Exact trilinear lookup inside a 1024x32 packed 32x32x32 RGB 3D LUT atlas. */
++vec3 sample_lut3d(vec3 c)
++{
++	vec3 sc = clamp(c, 0.0, 1.0);
++	float bCoord = sc.b * 31.0;
++	float b0 = floor(bCoord);
++	float b1 = min(b0 + 1.0, 31.0);
++	float bFrac = bCoord - b0;
++
++	float u0 = (b0 * 32.0 + 0.5 + sc.r * 31.0) * (1.0 / 1024.0);
++	float u1 = (b1 * 32.0 + 0.5 + sc.r * 31.0) * (1.0 / 1024.0);
++	float v  = (0.5 + sc.g * 31.0) * (1.0 / 32.0);
++
++	vec3 lut0 = texture2D(tex_lut, vec2(u0, v)).rgb;
++	vec3 lut1 = texture2D(tex_lut, vec2(u1, v)).rgb;
++	return mix(lut0, lut1, bFrac);
++}
++
++/* Fallback OEM tone curve if 3D LUT creation failed. */
++vec3 oem_samsung_tone(vec3 s)
++{
++	vec3 delta = s * (vec3(1.0) - s) *
++		(-1.26119 + s * (4.63516 + s * (-3.83801 + s * 0.71920)));
++	return clamp(s + delta * 0.75, 0.0, 1.0);
++}
++
++/* Lightweight hash-based triangular dither (+/- 0.5 LSB) to suppress banding. */
++float tri_dither(vec2 p)
++{
++	float n1 = fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
++	float n2 = fract(sin(dot(p, vec2(39.3468, 11.135))) * 24634.6345);
++	return (n1 - n2) * (1.0 / 255.0);
++}
++
++void accumulate_tap(vec2 uv, float spatialW, float yCenter,
++		    float invY2, float invC2, float invSharpY2,
++		    inout float ySum, inout float yWsum,
++		    inout float ySharpSum, inout float ySharpWsum,
++		    inout vec2 cSum, inout float cWsum)
++{
++	vec4 s = texture2D(tex_in, clamp(uv, vec2(0.0), vec2(1.0)));
++	vec3 ycc = rgb_to_ycbcr(s.rgb);
++	float dy = ycc.x - yCenter;
++	float dy2 = dy * dy;
++
++	/* Gentle edge-preserving luma denoise (keeps fine textures crisp). */
++	float wy = spatialW / (1.0 + dy2 * invY2);
++	ySum += ycc.x * wy;
++	yWsum += wy;
++
++	/* Tighter bilateral neighborhood for unsharp-mask base (avoids halos). */
++	float ws = spatialW / (1.0 + dy2 * invSharpY2);
++	ySharpSum += ycc.x * ws;
++	ySharpWsum += ws;
++
++	/* Stronger chroma bilateral denoise to eliminate color speckles cleanly. */
++	float wc = spatialW / (1.0 + dy2 * invC2);
++	cSum += ycc.yz * wc;
++	cWsum += wc;
++}
++
++void main(void)
++{
++	float gainT = clamp(log2(max(again, 1.0)) / log2(12.0), 0.0, 1.0);
++
++	vec4 c0 = texture2D(tex_in, textureOut);
++	vec3 ycc0 = rgb_to_ycbcr(c0.rgb);
++	float yCenter = ycc0.x;
++
++	/*
++	 * Two-ring 8-tap bilateral neighborhood using hardware bilinear fetches:
++	 *   - Inner ring (r1): crisp detail reference & tight chroma smoothing
++	 *   - Outer ring (r2): wide chroma denoising (~9x9 effective footprint)
++	 */
++	float r1 = mix(1.15, 1.85, gainT);
++	float r2 = mix(2.20, 3.80, gainT);
++	float d2 = r2 * 0.7071;
++
++	float ySigma = mix(0.022, 0.068, gainT);
++	float cSigma = mix(0.065, 0.165, gainT);
++	float sSigma = mix(0.055, 0.085, gainT);
++
++	float invY2 = 1.0 / (ySigma * ySigma);
++	float invC2 = 1.0 / (cSigma * cSigma);
++	float invSharpY2 = 1.0 / (sSigma * sSigma);
++
++	float ySum = yCenter;
++	float yWsum = 1.0;
++	float ySharpSum = yCenter;
++	float ySharpWsum = 1.0;
++	vec2 cSum = ycc0.yz;
++	float cWsum = 1.0;
++
++	/* Inner cardinal ring */
++	accumulate_tap(textureOut + vec2( r1, 0.0) * out_step, 0.85, yCenter, invY2, invC2, invSharpY2, ySum, yWsum, ySharpSum, ySharpWsum, cSum, cWsum);
++	accumulate_tap(textureOut + vec2(-r1, 0.0) * out_step, 0.85, yCenter, invY2, invC2, invSharpY2, ySum, yWsum, ySharpSum, ySharpWsum, cSum, cWsum);
++	accumulate_tap(textureOut + vec2(0.0,  r1) * out_step, 0.85, yCenter, invY2, invC2, invSharpY2, ySum, yWsum, ySharpSum, ySharpWsum, cSum, cWsum);
++	accumulate_tap(textureOut + vec2(0.0, -r1) * out_step, 0.85, yCenter, invY2, invC2, invSharpY2, ySum, yWsum, ySharpSum, ySharpWsum, cSum, cWsum);
++
++	/* Outer diagonal ring */
++	accumulate_tap(textureOut + vec2( d2,  d2) * out_step, 0.60, yCenter, invY2, invC2, invSharpY2, ySum, yWsum, ySharpSum, ySharpWsum, cSum, cWsum);
++	accumulate_tap(textureOut + vec2(-d2,  d2) * out_step, 0.60, yCenter, invY2, invC2, invSharpY2, ySum, yWsum, ySharpSum, ySharpWsum, cSum, cWsum);
++	accumulate_tap(textureOut + vec2( d2, -d2) * out_step, 0.60, yCenter, invY2, invC2, invSharpY2, ySum, yWsum, ySharpSum, ySharpWsum, cSum, cWsum);
++	accumulate_tap(textureOut + vec2(-d2, -d2) * out_step, 0.60, yCenter, invY2, invC2, invSharpY2, ySum, yWsum, ySharpSum, ySharpWsum, cSum, cWsum);
++
++	float yDenoised = ySum / yWsum;
++	float yBase = ySharpSum / ySharpWsum;
++	vec2 cFiltered = cSum / cWsum;
++
++	/* Blend luma denoising gently with gain so daytime texture stays razor-sharp. */
++	float lumaNrMix = mix(0.22, 0.72, gainT);
++	float yClean = mix(yCenter, yDenoised, lumaNrMix);
++
++	/* High-frequency detail relative to edge-preserving base. */
++	float detail = yCenter - yBase;
++
++	/*
++	 * Local Tone Mapping (LTM / pseudo-HDR) from blurred 96x54 illumination map:
++	 *   - Shadow lift in dark regions (attenuated at high ISO to avoid noise boost)
++	 *   - Gentle highlight compression in bright windows/skies to preserve texture
++	 */
++	float lumaEnv = texture2D(tex_ltm, textureOut).r;
++	float shadowFactor = clamp((0.40 - lumaEnv) * 2.5, 0.0, 1.0);
++	shadowFactor *= shadowFactor * (1.0 - 0.55 * gainT);
++	float hlFactor = clamp((lumaEnv - 0.62) * 2.63, 0.0, 1.0);
++
++	/* Lift deep shadows while anchoring true blacks smoothly. */
++	float shadowLift = 1.0 + 0.34 * shadowFactor * smoothstep(0.03, 0.25, yClean);
++	float hlCompress = 1.0 - 0.16 * hlFactor * smoothstep(0.45, 0.92, yClean);
++	float ltmGain = clamp(shadowLift * hlCompress, 0.82, 1.36);
++
++	float yMapped = clamp(yClean * ltmGain, 0.0, 1.0);
++
++	/* Scale chroma slightly with LTM ratio so lifted shadows stay natural. */
++	float chromaScale = pow(max(ltmGain, 0.5), 0.30);
++	chromaScale *= mix(1.0, 0.86, gainT);
++	vec2 cbcr = (cFiltered - vec2(0.5)) * chromaScale + vec2(0.5);
++
++	/*
++	 * Noise-cored, ISO-adaptive unsharp mask sharpening:
++	 * suppresses grain amplification in flat regions while crisping real edges.
++	 */
++	float coreThr = mix(0.008, 0.032, gainT);
++	float detailMag = abs(detail);
++	float coredDetail = sign(detail) * max(detailMag - coreThr, 0.0);
++	float sharpAmt = mix(0.55, 0.12, gainT);
++	float sharpDelta = clamp(coredDetail * sharpAmt, -0.09, 0.09);
++
++	float yFinal = clamp(yMapped + sharpDelta, 0.0, 1.0);
++	vec3 rgb = ycbcr_to_rgb(vec3(yFinal, cbcr.x, cbcr.y));
++
++	/* 32x32x32 3D LUT (Samsung OEM tone curve + hue-selective color tuning). */
++	if (lut_valid > 0.5) {
++		vec3 lutCol = sample_lut3d(rgb);
++		float lutMix = mix(1.0, 0.78, gainT);
++		rgb = mix(rgb, lutCol, lutMix);
++	} else {
++		rgb = oem_samsung_tone(rgb);
++	}
++
++	/* Subtle triangular dither prevents 8-bit sky/wall banding. */
++	rgb = clamp(rgb + vec3(tri_dither(gl_FragCoord.xy)), 0.0, 1.0);
++
++#if defined(SWAP_BLUE)
++	gl_FragColor = vec4(rgb.bgr, 1.0);
++#else
++	gl_FragColor = vec4(rgb, 1.0);
++#endif
++}
+diff --git a/src/libcamera/shaders/meson.build b/src/libcamera/shaders/meson.build
+index c409ff9..10a40d8 100644
+--- a/src/libcamera/shaders/meson.build
++++ b/src/libcamera/shaders/meson.build
+@@ -7,6 +7,9 @@ shader_files = files([
+     'bayer_unpacked.frag',
+     'bayer_unpacked.vert',
+     'identity.vert',
++    'isp_ltm_down.frag',
++    'isp_ltm_blur.frag',
++    'isp_post.frag',
+ ])
+ 
+ # Generate header from shaders
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index 5e728ac..7ba9885 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -10,7 +10,9 @@
+ #include "debayer_egl.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <assert.h>
++#include <cmath>
+ #include <memory>
+ #include <stdlib.h>
+ #include <string>
+@@ -158,6 +160,9 @@ int DebayerEGL::initBayerShaders(PixelFormat inputFormat, PixelFormat outputForm
+ 	/* Specify GL_OES_EGL_image_external */
+ 	egl_.pushEnv(shaderEnv, "#extension GL_OES_EGL_image_external: enable");
+ 
++	if (useMultiPass_)
++		egl_.pushEnv(shaderEnv, "#define MULTIPASS_STAGE1");
++
+ 	/*
+ 	 * Tell shaders how to re-order output taking account of how the pixels
+ 	 * are actually stored by EGL.
+@@ -286,6 +291,375 @@ int DebayerEGL::initBayerShaders(PixelFormat inputFormat, PixelFormat outputForm
+ 	return getShaderVariableLocations();
+ }
+ 
++static GLuint createRenderTexture(uint32_t width, uint32_t height, GLuint &fbo)
++{
++	GLuint tex = 0;
++
++	glGenTextures(1, &tex);
++	glBindTexture(GL_TEXTURE_2D, tex);
++	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0,
++		     GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++
++	glGenFramebuffers(1, &fbo);
++	glBindFramebuffer(GL_FRAMEBUFFER, fbo);
++	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++			       GL_TEXTURE_2D, tex, 0);
++
++	if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
++		glDeleteFramebuffers(1, &fbo);
++		glDeleteTextures(1, &tex);
++		fbo = 0;
++		return 0;
++	}
++
++	return tex;
++}
++
++static float hueWeight(float hue, float center, float sigma)
++{
++	float d = std::fabs(hue - center);
++	if (d > 180.0f)
++		d = 360.0f - d;
++	float x = d / sigma;
++	return std::exp(-0.5f * x * x);
++}
++
++static float smoothstepf(float edge0, float edge1, float x)
++{
++	float t = std::clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
++	return t * t * (3.0f - 2.0f * t);
++}
++
++int DebayerEGL::initColorLut()
++{
++	constexpr unsigned int kN = 32;
++	constexpr unsigned int kAtlasW = kN * kN;
++	std::vector<uint8_t> data(kAtlasW * kN * 3);
++
++	for (unsigned int bi = 0; bi < kN; bi++) {
++		float b0 = static_cast<float>(bi) / (kN - 1);
++		for (unsigned int gi = 0; gi < kN; gi++) {
++			float g0 = static_cast<float>(gi) / (kN - 1);
++			for (unsigned int ri = 0; ri < kN; ri++) {
++				float r0 = static_cast<float>(ri) / (kN - 1);
++
++				/* Analytic fit to Samsung OEM gamma15_ipe_v2 tone curve. */
++				auto oemTone = [](float s) {
++					float d = s * (1.0f - s) *
++						  (-1.26119f + s * (4.63516f + s * (-3.83801f + s * 0.71920f)));
++					return std::clamp(s + d * 0.75f, 0.0f, 1.0f);
++				};
++
++				float r = oemTone(r0);
++				float g = oemTone(g0);
++				float b = oemTone(b0);
++
++				/* Hue-selective preference (strictly neutral on r == g == b). */
++				float cMax = std::max({ r, g, b });
++				float cMin = std::min({ r, g, b });
++				float chroma = cMax - cMin;
++
++				if (chroma > 1e-4f) {
++					float y = 0.2126f * r + 0.7152f * g + 0.0722f * b;
++					float sat = chroma / std::max(cMax, 1e-4f);
++					float hue;
++
++					if (cMax == r)
++						hue = 60.0f * std::fmod((g - b) / chroma + 6.0f, 6.0f);
++					else if (cMax == g)
++						hue = 60.0f * ((b - r) / chroma + 2.0f);
++					else
++						hue = 60.0f * ((r - g) / chroma + 4.0f);
++
++					float wSkin = hueWeight(hue, 28.0f, 22.0f);
++					float wGreen = hueWeight(hue, 115.0f, 35.0f);
++					float wBlue = hueWeight(hue, 215.0f, 28.0f);
++
++					float midGate = smoothstepf(0.02f, 0.15f, y) *
++							(1.0f - smoothstepf(0.82f, 0.98f, y));
++					float boost = (0.05f + 0.02f * wSkin +
++						       0.07f * wGreen + 0.08f * wBlue) *
++						      (1.0f - sat) * midGate;
++					/* Keep skin tones restrained and natural, never oversaturated. */
++					boost -= 0.03f * wSkin * sat * midGate;
++
++					float satScale = 1.0f + boost;
++					r = std::clamp(y + (r - y) * satScale, 0.0f, 1.0f);
++					g = std::clamp(y + (g - y) * satScale, 0.0f, 1.0f);
++					b = std::clamp(y + (b - y) * satScale, 0.0f, 1.0f);
++				}
++
++				unsigned int idx = (gi * kAtlasW + bi * kN + ri) * 3;
++				data[idx + 0] = static_cast<uint8_t>(std::lround(r * 255.0f));
++				data[idx + 1] = static_cast<uint8_t>(std::lround(g * 255.0f));
++				data[idx + 2] = static_cast<uint8_t>(std::lround(b * 255.0f));
++			}
++		}
++	}
++
++	glGenTextures(1, &lutTex_);
++	glActiveTexture(GL_TEXTURE2);
++	glBindTexture(GL_TEXTURE_2D, lutTex_);
++	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, kAtlasW, kN, 0,
++		     GL_RGB, GL_UNSIGNED_BYTE, data.data());
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++	glActiveTexture(GL_TEXTURE0);
++
++	if (glGetError() != GL_NO_ERROR) {
++		glDeleteTextures(1, &lutTex_);
++		lutTex_ = 0;
++		lutValid_ = false;
++		return -ENODEV;
++	}
++
++	lutValid_ = true;
++	return 0;
++}
++
++int DebayerEGL::initMultiPass(PixelFormat inputFormat, PixelFormat outputFormat)
++{
++	BayerFormat bayer = BayerFormat::fromPixelFormat(inputFormat);
++
++	/* Enable multi-pass pipeline on packed CSI-2 RAW10/RAW12 streams. */
++	if (bayer.packing != BayerFormat::Packing::CSI2 ||
++	    (bayer.bitDepth != 10 && bayer.bitDepth != 12))
++		return -ENOTSUP;
++
++	ltmWidth_ = std::clamp(outputSize_.width / 20u, 32u, 128u);
++	ltmHeight_ = std::clamp(outputSize_.height / 20u, 32u, 128u);
++
++	pass1Tex_ = createRenderTexture(outputSize_.width, outputSize_.height, pass1Fbo_);
++	ltmTexA_ = createRenderTexture(ltmWidth_, ltmHeight_, ltmFboA_);
++	ltmTexB_ = createRenderTexture(ltmWidth_, ltmHeight_, ltmFboB_);
++	glBindFramebuffer(GL_FRAMEBUFFER, 0);
++
++	if (!pass1Tex_ || !ltmTexA_ || !ltmTexB_) {
++		LOG(Debayer, Warning) << "Multi-pass FBO allocation failed, falling back to single-pass";
++		destroyMultiPass();
++		return -ENOMEM;
++	}
++
++	std::vector<std::string> baseEnv;
++	egl_.pushEnv(baseEnv, "#version 100");
++
++	if (egl_.compileVertexShader(postVertShader_, identity_vert, baseEnv)) {
++		LOG(Debayer, Warning) << "Multi-pass vertex shader compile failed";
++		destroyMultiPass();
++		return -ENODEV;
++	}
++
++	auto buildProg = [&](GLuint &prog, Span<const unsigned char> fragSrc,
++			     const std::vector<std::string> &env) -> int {
++		GLuint frag = 0;
++		if (egl_.compileFragmentShader(frag, fragSrc, env))
++			return -ENODEV;
++		utils::scope_exit fg([&] { glDeleteShader(frag); });
++		if (egl_.linkProgram(prog, postVertShader_, frag))
++			return -ENODEV;
++		return 0;
++	};
++
++	if (buildProg(ltmDownProg_, isp_ltm_down_frag, baseEnv) ||
++	    buildProg(ltmBlurProg_, isp_ltm_blur_frag, baseEnv)) {
++		LOG(Debayer, Warning) << "Multi-pass LTM shader build failed";
++		destroyMultiPass();
++		return -ENODEV;
++	}
++
++	std::vector<std::string> postEnv = baseEnv;
++	if (outputFormat == formats::ABGR8888 || outputFormat == formats::XBGR8888)
++		egl_.pushEnv(postEnv, "#define SWAP_BLUE");
++
++	if (buildProg(postProg_, isp_post_frag, postEnv)) {
++		LOG(Debayer, Warning) << "Multi-pass post shader build failed";
++		destroyMultiPass();
++		return -ENODEV;
++	}
++
++	ltmDownAttrVert_ = glGetAttribLocation(ltmDownProg_, "vertexIn");
++	ltmDownAttrTex_ = glGetAttribLocation(ltmDownProg_, "textureIn");
++	ltmDownUniProj_ = glGetUniformLocation(ltmDownProg_, "proj_matrix");
++	ltmDownUniStride_ = glGetUniformLocation(ltmDownProg_, "stride_factor");
++	ltmDownUniTexIn_ = glGetUniformLocation(ltmDownProg_, "tex_in");
++	ltmDownUniTileStep_ = glGetUniformLocation(ltmDownProg_, "tile_step");
++
++	ltmBlurAttrVert_ = glGetAttribLocation(ltmBlurProg_, "vertexIn");
++	ltmBlurAttrTex_ = glGetAttribLocation(ltmBlurProg_, "textureIn");
++	ltmBlurUniProj_ = glGetUniformLocation(ltmBlurProg_, "proj_matrix");
++	ltmBlurUniStride_ = glGetUniformLocation(ltmBlurProg_, "stride_factor");
++	ltmBlurUniTexIn_ = glGetUniformLocation(ltmBlurProg_, "tex_in");
++	ltmBlurUniDir_ = glGetUniformLocation(ltmBlurProg_, "blur_dir");
++
++	postAttrVert_ = glGetAttribLocation(postProg_, "vertexIn");
++	postAttrTex_ = glGetAttribLocation(postProg_, "textureIn");
++	postUniProj_ = glGetUniformLocation(postProg_, "proj_matrix");
++	postUniStride_ = glGetUniformLocation(postProg_, "stride_factor");
++	postUniTexIn_ = glGetUniformLocation(postProg_, "tex_in");
++	postUniTexLtm_ = glGetUniformLocation(postProg_, "tex_ltm");
++	postUniTexLut_ = glGetUniformLocation(postProg_, "tex_lut");
++	postUniOutStep_ = glGetUniformLocation(postProg_, "out_step");
++	postUniAgain_ = glGetUniformLocation(postProg_, "again");
++	postUniLutValid_ = glGetUniformLocation(postProg_, "lut_valid");
++
++	if (initColorLut() != 0)
++		LOG(Debayer, Warning) << "3D color LUT upload failed, using analytic tone fallback";
++
++	LOG(Debayer, Info) << "Multi-pass GPU ISP enabled: "
++			   << outputSize_.width << "x" << outputSize_.height
++			   << " (LTM " << ltmWidth_ << "x" << ltmHeight_
++			   << ", LUT " << (lutValid_ ? "32^3" : "off") << ")";
++	return 0;
++}
++
++void DebayerEGL::destroyMultiPass()
++{
++	if (lutTex_) {
++		glDeleteTextures(1, &lutTex_);
++		lutTex_ = 0;
++	}
++	lutValid_ = false;
++
++	if (pass1Fbo_) {
++		glDeleteFramebuffers(1, &pass1Fbo_);
++		pass1Fbo_ = 0;
++	}
++	if (pass1Tex_) {
++		glDeleteTextures(1, &pass1Tex_);
++		pass1Tex_ = 0;
++	}
++	if (ltmFboA_) {
++		glDeleteFramebuffers(1, &ltmFboA_);
++		ltmFboA_ = 0;
++	}
++	if (ltmTexA_) {
++		glDeleteTextures(1, &ltmTexA_);
++		ltmTexA_ = 0;
++	}
++	if (ltmFboB_) {
++		glDeleteFramebuffers(1, &ltmFboB_);
++		ltmFboB_ = 0;
++	}
++	if (ltmTexB_) {
++		glDeleteTextures(1, &ltmTexB_);
++		ltmTexB_ = 0;
++	}
++	if (ltmDownProg_) {
++		glDeleteProgram(ltmDownProg_);
++		ltmDownProg_ = 0;
++	}
++	if (ltmBlurProg_) {
++		glDeleteProgram(ltmBlurProg_);
++		ltmBlurProg_ = 0;
++	}
++	if (postProg_) {
++		glDeleteProgram(postProg_);
++		postProg_ = 0;
++	}
++	if (postVertShader_) {
++		glDeleteShader(postVertShader_);
++		postVertShader_ = 0;
++	}
++	useMultiPass_ = false;
++}
++
++void DebayerEGL::drawQuad(GLint attrVert, GLint attrTex, const GLfloat *tcoords)
++{
++	static const GLfloat vcoords[4][2] = {
++		{ -1.0f, -1.0f },
++		{ -1.0f, +1.0f },
++		{ +1.0f, +1.0f },
++		{ +1.0f, -1.0f },
++	};
++
++	glEnableVertexAttribArray(attrVert);
++	glVertexAttribPointer(attrVert, 2, GL_FLOAT, GL_FALSE,
++			      2 * sizeof(GLfloat), vcoords);
++	glEnableVertexAttribArray(attrTex);
++	glVertexAttribPointer(attrTex, 2, GL_FLOAT, GL_FALSE,
++			      2 * sizeof(GLfloat), tcoords);
++	glDrawArrays(GL_TRIANGLE_FAN, 0, DEBAYER_OPENGL_COORDS);
++}
++
++void DebayerEGL::runPostPasses(eGLImage &eglImageOut, const DebayerParams &params)
++{
++	static const GLfloat fullProj[16] = {
++		1, 0, 0, 0,
++		0, 1, 0, 0,
++		0, 0, 1, 0,
++		0, 0, 0, 1
++	};
++	static const GLfloat fullTex[4][2] = {
++		{ 0.0f, 0.0f },
++		{ 0.0f, 1.0f },
++		{ 1.0f, 1.0f },
++		{ 1.0f, 0.0f },
++	};
++
++	/* Pass 2: Downsample sRGB luma to coarse local illumination grid. */
++	glBindFramebuffer(GL_FRAMEBUFFER, ltmFboA_);
++	glViewport(0, 0, ltmWidth_, ltmHeight_);
++	glClear(GL_COLOR_BUFFER_BIT);
++	egl_.useProgram(ltmDownProg_);
++	glUniformMatrix4fv(ltmDownUniProj_, 1, GL_FALSE, fullProj);
++	glUniform1f(ltmDownUniStride_, 1.0f);
++	glActiveTexture(GL_TEXTURE0);
++	glBindTexture(GL_TEXTURE_2D, pass1Tex_);
++	glUniform1i(ltmDownUniTexIn_, 0);
++	glUniform2f(ltmDownUniTileStep_, 1.0f / ltmWidth_, 1.0f / ltmHeight_);
++	drawQuad(ltmDownAttrVert_, ltmDownAttrTex_, &fullTex[0][0]);
++
++	/* Pass 3a: Horizontal separable Gaussian blur. */
++	glBindFramebuffer(GL_FRAMEBUFFER, ltmFboB_);
++	glClear(GL_COLOR_BUFFER_BIT);
++	egl_.useProgram(ltmBlurProg_);
++	glUniformMatrix4fv(ltmBlurUniProj_, 1, GL_FALSE, fullProj);
++	glUniform1f(ltmBlurUniStride_, 1.0f);
++	glActiveTexture(GL_TEXTURE0);
++	glBindTexture(GL_TEXTURE_2D, ltmTexA_);
++	glUniform1i(ltmBlurUniTexIn_, 0);
++	glUniform2f(ltmBlurUniDir_, 1.0f / ltmWidth_, 0.0f);
++	drawQuad(ltmBlurAttrVert_, ltmBlurAttrTex_, &fullTex[0][0]);
++
++	/* Pass 3b: Vertical separable Gaussian blur. */
++	glBindFramebuffer(GL_FRAMEBUFFER, ltmFboA_);
++	glClear(GL_COLOR_BUFFER_BIT);
++	glBindTexture(GL_TEXTURE_2D, ltmTexB_);
++	glUniform2f(ltmBlurUniDir_, 0.0f, 1.0f / ltmHeight_);
++	drawQuad(ltmBlurAttrVert_, ltmBlurAttrTex_, &fullTex[0][0]);
++
++	/* Pass 4: YCbCr bilateral denoise + LTM + adaptive sharpen + 3D LUT -> DMA-BUF out. */
++	egl_.attachTextureToFBO(eglImageOut);
++	glViewport(0, 0, outputSize_.width, outputSize_.height);
++	glClear(GL_COLOR_BUFFER_BIT);
++	egl_.useProgram(postProg_);
++	glUniformMatrix4fv(postUniProj_, 1, GL_FALSE, fullProj);
++	glUniform1f(postUniStride_, 1.0f);
++	glActiveTexture(GL_TEXTURE0);
++	glBindTexture(GL_TEXTURE_2D, pass1Tex_);
++	glUniform1i(postUniTexIn_, 0);
++	glActiveTexture(GL_TEXTURE1);
++	glBindTexture(GL_TEXTURE_2D, ltmTexA_);
++	glUniform1i(postUniTexLtm_, 1);
++	if (lutValid_ && lutTex_) {
++		glActiveTexture(GL_TEXTURE2);
++		glBindTexture(GL_TEXTURE_2D, lutTex_);
++		glUniform1i(postUniTexLut_, 2);
++	}
++	glUniform2f(postUniOutStep_, 1.0f / outputSize_.width, 1.0f / outputSize_.height);
++	glUniform1f(postUniAgain_, params.analogueGain);
++	glUniform1f(postUniLutValid_, lutValid_ ? 1.0f : 0.0f);
++	drawQuad(postAttrVert_, postAttrTex_, &fullTex[0][0]);
++	glActiveTexture(GL_TEXTURE0);
++}
++
+ int DebayerEGL::configure(const StreamConfiguration &inputCfg,
+ 			  const std::vector<std::reference_wrapper<const StreamConfiguration>> &outputCfgs,
+ 			  [[maybe_unused]] bool ccmEnabled)
+@@ -420,6 +794,12 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 		0, 0, 1, 0,
+ 		trans, trans, 0, 1
+ 	};
++	static const GLfloat identityProj[16] = {
++		1, 0, 0, 0,
++		0, 1, 0, 0,
++		0, 0, 1, 0,
++		0, 0, 0, 1
++	};
+ 	/* Static const coordinates */
+ 	static const GLfloat vcoordinates[4][2] = {
+ 		{ -1.0f, -1.0f },
+@@ -433,6 +813,29 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 		{ 1.0f, 1.0f },
+ 		{ 1.0f, 0.0f },
+ 	};
++	GLfloat cropTex[4][2];
++	const GLfloat *activeTexCoords = &tcoordinates[0][0];
++	const GLfloat *activeProj = projMatrix;
++
++	if (useMultiPass_) {
++		float inAspect = static_cast<float>(width_) / static_cast<float>(height_);
++		float outAspect = static_cast<float>(outputSize_.width) / static_cast<float>(outputSize_.height);
++		float uScale = 1.0f, vScale = 1.0f, uOff = 0.0f, vOff = 0.0f;
++
++		if (outAspect > inAspect) {
++			vScale = inAspect / outAspect;
++			vOff = (1.0f - vScale) * 0.5f;
++		} else if (outAspect < inAspect) {
++			uScale = outAspect / inAspect;
++			uOff = (1.0f - uScale) * 0.5f;
++		}
++		cropTex[0][0] = uOff;          cropTex[0][1] = vOff;
++		cropTex[1][0] = uOff;          cropTex[1][1] = vOff + vScale;
++		cropTex[2][0] = uOff + uScale; cropTex[2][1] = vOff + vScale;
++		cropTex[3][0] = uOff + uScale; cropTex[3][1] = vOff;
++		activeTexCoords = &cropTex[0][0];
++		activeProj = identityProj;
++	}
+ 
+ 	/* vertexIn - bayer_8.vert */
+ 	glEnableVertexAttribArray(attributeVertex_);
+@@ -442,7 +845,7 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 	/* textureIn - bayer_8.vert */
+ 	glEnableVertexAttribArray(attributeTexture_);
+ 	glVertexAttribPointer(attributeTexture_, 2, GL_FLOAT, GL_TRUE,
+-			      2 * sizeof(GLfloat), tcoordinates);
++			      2 * sizeof(GLfloat), activeTexCoords);
+ 
+ 	/*
+ 	 * Set the sampler2D to the respective texture unit for each texutre
+@@ -463,7 +866,7 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 	glUniform2fv(textureUniformSize_, 1, imgSize);
+ 	glUniform2fv(textureUniformStep_, 1, Step);
+ 	glUniform1f(textureUniformStrideFactor_, Stride);
+-	glUniformMatrix4fv(textureUniformProjMatrix_, 1, GL_FALSE, projMatrix);
++	glUniformMatrix4fv(textureUniformProjMatrix_, 1, GL_FALSE, activeProj);
+ 
+ 	LOG(Debayer, Debug) << "vertexIn " << attributeVertex_ << " textureIn " << attributeTexture_
+ 			    << " tex_y " << textureUniformBayerDataIn_
+@@ -511,18 +914,30 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 
+ 	if (lscTexUniformDataIn_ >= 0 && lscMeshRangeUniformDataIn_ >= 0) {
+ 		if (params.lscMeshValid && params.lscMeshScale > 1e-4f) {
+-			if (!lscTextureId_)
++			if (!lscTextureId_) {
+ 				glGenTextures(1, &lscTextureId_);
++				lscUploaded_ = false;
++			}
+ 			glActiveTexture(GL_TEXTURE2);
+ 			glBindTexture(GL_TEXTURE_2D, lscTextureId_);
+-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+-			glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+-			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB,
+-				     DebayerParams::kLscWidth, DebayerParams::kLscHeight,
+-				     0, GL_RGB, GL_UNSIGNED_BYTE, params.lscMesh.data());
++			if (!lscUploaded_) {
++				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++				glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++				glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB,
++					     DebayerParams::kLscWidth, DebayerParams::kLscHeight,
++					     0, GL_RGB, GL_UNSIGNED_BYTE, params.lscMesh.data());
++				lastLscMesh_ = params.lscMesh;
++				lscUploaded_ = true;
++			} else if (lastLscMesh_ != params.lscMesh) {
++				glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++				glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
++						DebayerParams::kLscWidth, DebayerParams::kLscHeight,
++						GL_RGB, GL_UNSIGNED_BYTE, params.lscMesh.data());
++				lastLscMesh_ = params.lscMesh;
++			}
+ 			glUniform1i(lscTexUniformDataIn_, 2);
+ 			glUniform2f(lscMeshRangeUniformDataIn_, params.lscMeshMin, params.lscMeshScale);
+ 			glActiveTexture(GL_TEXTURE0);
+@@ -632,12 +1047,23 @@ int DebayerEGL::debayerGPU(FrameBuffer *input, FrameBuffer *output, const Debaye
+ 	if (!eglImageOut)
+ 		return -ENOMEM;
+ 
+-	egl_.attachTextureToFBO(*eglImageOut);
+-	setShaderVariableValues(*eglImageIn, params);
++	if (useMultiPass_) {
++		glBindFramebuffer(GL_FRAMEBUFFER, pass1Fbo_);
++		egl_.useProgram(programId_);
++		setShaderVariableValues(*eglImageIn, params);
++		glViewport(0, 0, outputSize_.width, outputSize_.height);
++		glClear(GL_COLOR_BUFFER_BIT);
++		glDrawArrays(GL_TRIANGLE_FAN, 0, DEBAYER_OPENGL_COORDS);
+ 
+-	glViewport(0, 0, width_, height_);
+-	glClear(GL_COLOR_BUFFER_BIT);
+-	glDrawArrays(GL_TRIANGLE_FAN, 0, DEBAYER_OPENGL_COORDS);
++		runPostPasses(*eglImageOut, params);
++	} else {
++		egl_.attachTextureToFBO(*eglImageOut);
++		setShaderVariableValues(*eglImageIn, params);
++
++		glViewport(0, 0, width_, height_);
++		glClear(GL_COLOR_BUFFER_BIT);
++		glDrawArrays(GL_TRIANGLE_FAN, 0, DEBAYER_OPENGL_COORDS);
++	}
+ 
+ 	GLenum err = glGetError();
+ 	if (err != GL_NO_ERROR) {
+@@ -713,8 +1139,12 @@ int DebayerEGL::start()
+ 
+ 	LOG(Debayer, Debug) << "Available fragment shader texture units " << maxTextureImageUnits;
+ 
+-	if (initBayerShaders(inputPixelFormat_, outputPixelFormat_))
++	useMultiPass_ = (initMultiPass(inputPixelFormat_, outputPixelFormat_) == 0);
++
++	if (initBayerShaders(inputPixelFormat_, outputPixelFormat_)) {
++		destroyMultiPass();
+ 		return -EINVAL;
++	}
+ 
+ 	return 0;
+ }
+@@ -724,13 +1154,18 @@ void DebayerEGL::stop()
+ 	eglImageOutCache_.clear();
+ 	eglImageInCache_.clear();
+ 
++	destroyMultiPass();
++
+ 	if (lscTextureId_) {
+ 		glDeleteTextures(1, &lscTextureId_);
+ 		lscTextureId_ = 0;
+ 	}
++	lscUploaded_ = false;
+ 
+-	if (programId_)
++	if (programId_) {
+ 		glDeleteProgram(programId_);
++		programId_ = 0;
++	}
+ }
+ 
+ SizeRange DebayerEGL::sizes(PixelFormat inputFormat, const Size &inputSize)
+diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+index 51697ae..0f72737 100644
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -9,6 +9,7 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <deque>
+ #include <memory>
+ #include <stdint.h>
+@@ -65,9 +66,14 @@ private:
+ 	static int getInputConfig(PixelFormat inputFormat, DebayerInputConfig &config);
+ 	static int getOutputConfig(PixelFormat outputFormat, DebayerOutputConfig &config);
+ 	int initBayerShaders(PixelFormat inputFormat, PixelFormat outputFormat);
++	int initMultiPass(PixelFormat inputFormat, PixelFormat outputFormat);
++	int initColorLut();
++	void destroyMultiPass();
+ 	int getShaderVariableLocations();
+ 	void setShaderVariableValues(eGLImage &eGLImageIn, const DebayerParams &params);
+ 	int debayerGPU(FrameBuffer *input, FrameBuffer *output, const DebayerParams &params, std::optional<MappedFrameBuffer> *mappedInputBuffer, std::optional<DmaSyncer> *inputBufferDmaSyncer);
++	void runPostPasses(eGLImage &eglImageOut, const DebayerParams &params);
++	void drawQuad(GLint attrVert, GLint attrTex, const GLfloat *tcoords);
+ 
+ 	eGLImage *getCachedInputFrameBuffer(FrameBuffer *input, std::optional<MappedFrameBuffer> *inMapped, std::optional<DmaSyncer> *inDmaSyncer);
+ 	eGLImage *getCachedOutputFrameBuffer(FrameBuffer *output);
+@@ -118,6 +124,50 @@ private:
+ 	GLint lscTexUniformDataIn_;
+ 	GLint lscMeshRangeUniformDataIn_;
+ 	GLuint lscTextureId_ = 0;
++	bool lscUploaded_ = false;
++	std::array<uint8_t, DebayerParams::kLscSize * 3> lastLscMesh_{};
++
++	/* Multi-pass GPU ISP pipeline (LTM, YCbCr denoise, adaptive sharpen, 3D LUT) */
++	bool useMultiPass_ = false;
++	GLuint postVertShader_ = 0;
++	GLuint pass1Tex_ = 0;
++	GLuint pass1Fbo_ = 0;
++	GLuint ltmTexA_ = 0;
++	GLuint ltmFboA_ = 0;
++	GLuint ltmTexB_ = 0;
++	GLuint ltmFboB_ = 0;
++	GLuint lutTex_ = 0;
++	bool lutValid_ = false;
++	uint32_t ltmWidth_ = 0;
++	uint32_t ltmHeight_ = 0;
++
++	GLuint ltmDownProg_ = 0;
++	GLint ltmDownAttrVert_ = -1;
++	GLint ltmDownAttrTex_ = -1;
++	GLint ltmDownUniProj_ = -1;
++	GLint ltmDownUniStride_ = -1;
++	GLint ltmDownUniTexIn_ = -1;
++	GLint ltmDownUniTileStep_ = -1;
++
++	GLuint ltmBlurProg_ = 0;
++	GLint ltmBlurAttrVert_ = -1;
++	GLint ltmBlurAttrTex_ = -1;
++	GLint ltmBlurUniProj_ = -1;
++	GLint ltmBlurUniStride_ = -1;
++	GLint ltmBlurUniTexIn_ = -1;
++	GLint ltmBlurUniDir_ = -1;
++
++	GLuint postProg_ = 0;
++	GLint postAttrVert_ = -1;
++	GLint postAttrTex_ = -1;
++	GLint postUniProj_ = -1;
++	GLint postUniStride_ = -1;
++	GLint postUniTexIn_ = -1;
++	GLint postUniTexLtm_ = -1;
++	GLint postUniTexLut_ = -1;
++	GLint postUniOutStep_ = -1;
++	GLint postUniAgain_ = -1;
++	GLint postUniLutValid_ = -1;
+ 
+ 	Size nativeOutputSize_;
+ 	Rectangle window_;
