@@ -1,0 +1,232 @@
+From: Lymeeee <mr_xunyu@163.com>
+Subject: [PATCH] media: qcom: camss: gen3: handle RDI overflow recovery, defer error arming, and add SM8550 DMA latency QoS
+
+Follow-up to 0063 based on live MMIO register dumps on SM8550 (Titan 780):
+
+1. With CSID_RDI_ERR_RECOVERY_CFG0 = 0x9 enabled, VFE WM23 memory
+   backpressure is reported as VFE OVERFLOW_ST BIT(23) and CSID
+   RDI0_IRQ_STATUS BIT(19) (OVERFLOW_RECOVERY) instead of CCIF_VIOLATION.
+   Include RDI_OVERFLOW_RECOVERY (BIT(19)) in RDI_CCIF_ERR_MASK so
+   overflow stalls are also logged and recovered automatically.
+
+2. Defer arming RDI error IRQs until the first BUF_DONE completes on an
+   RDI channel (both on initial stream start and after a recovery reset).
+   Arming immediately during stream start caused the rear HI1337 60fps
+   mode to false-trigger frame-0 CCIF recovery loops before frame
+   boundaries synchronized.
+
+3. Hold a 1000 us cpu_latency_qos request on CAMSS_8550 only while CAMSS
+   is runtime-resumed (released on runtime suspend, system suspend via
+   pm_runtime_force_suspend, and driver teardown).  This prevents the
+   SM8550 CPU cluster from entering deep cluster sleep / RPMh sleep-set
+   during inter-frame idle gaps, eliminating the CAMNOC/memory
+   backpressure that overflows VFE write masters during full-resolution
+   3408x2556 streaming.
+
+---
+diff --git a/drivers/media/platform/qcom/camss/camss-csid-gen3.c b/drivers/media/platform/qcom/camss/camss-csid-gen3.c
+index 201895b..be1f7fd 100644
+--- a/drivers/media/platform/qcom/camss/camss-csid-gen3.c
++++ b/drivers/media/platform/qcom/camss/camss-csid-gen3.c
+@@ -5,6 +5,7 @@
+  * Copyright (c) 2024 Qualcomm Technologies, Inc.
+  */
+ #include <linux/atomic.h>
++#include <linux/bitops.h>
+ #include <linux/completion.h>
+ #include <linux/delay.h>
+ #include <linux/interrupt.h>
+@@ -61,11 +62,13 @@
+ #define CSID_BUF_DONE_IRQ_SET		0x98
+ 
+ #define CSID_CSI2_RDIN_IRQ_STATUS(rdi)	(0xEC + 0x10 * (rdi))
++#define		RDI_OVERFLOW_RECOVERY		BIT(19)
+ #define		RDI_ERR_REC_CCIF_VIOLATION	BIT(20)
+ #define		RUP_DONE_IRQ_STATUS		BIT(23)
+ #define		RDI_CCIF_VIOLATION		BIT(29)
+ #define		RDI_CCIF_ERR_MASK		(RDI_CCIF_VIOLATION | \
+-						 RDI_ERR_REC_CCIF_VIOLATION)
++						 RDI_ERR_REC_CCIF_VIOLATION | \
++						 RDI_OVERFLOW_RECOVERY)
+ 
+ #define CSID_CSI2_RDIN_IRQ_MASK(rdi)	(0xF0 + 0x10 * (rdi))
+ #define CSID_CSI2_RDIN_IRQ_CLEAR(rdi)	(0xF4 + 0x10 * (rdi))
+@@ -237,17 +240,17 @@ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8
+ 	if (!csid_is_lite(csid) && !IS_CSID_690(csid)) {
+ 		u32 top_mask = readl(csid->base + CSID_TOP_IRQ_MASK);
+ 
++		/*
++		 * Keep RDI error IRQs masked until the first frame completes
++		 * (BUF_DONE), avoiding false startup/mid-frame violation resets
++		 * before frame boundaries synchronize.
++		 */
++		clear_bit(port, &csid->err_armed);
++		writel(0, csid->base + CSID_CSI2_RDIN_IRQ_MASK(port));
+ 		writel(0xFFFFFFFF, csid->base + CSID_CSI2_RDIN_IRQ_CLEAR(port));
+ 		writel(IRQ_CMD_CLEAR, csid->base + CSID_IRQ_CMD);
+-		if (enable) {
+-			writel(RDI_CCIF_ERR_MASK,
+-			       csid->base + CSID_CSI2_RDIN_IRQ_MASK(port));
+-			top_mask |= TOP_IRQ_RDI(port);
+-		} else {
+-			writel(0, csid->base + CSID_CSI2_RDIN_IRQ_MASK(port));
+-			top_mask &= ~TOP_IRQ_RDI(port);
+-		}
+-		writel(top_mask, csid->base + CSID_TOP_IRQ_MASK);
++		writel(top_mask & ~TOP_IRQ_RDI(port),
++		       csid->base + CSID_TOP_IRQ_MASK);
+ 	}
+ }
+ 
+@@ -308,6 +311,8 @@ static irqreturn_t csid_isr(int irq, void *dev)
+ 	/* Read and clear IRQ status for each enabled RDI channel */
+ 	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS; i++)
+ 		if (csid->phy.en_vc & BIT(i)) {
++			bool faulted = false;
++
+ 			val = readl(csid->base + CSID_CSI2_RDIN_IRQ_STATUS(i));
+ 			writel(val, csid->base + CSID_CSI2_RDIN_IRQ_CLEAR(i));
+ 
+@@ -316,10 +321,13 @@ static irqreturn_t csid_isr(int irq, void *dev)
+ 				csid_subdev_reg_update(csid, i, true);
+ 
+ 			if (!csid_is_lite(csid) && !IS_CSID_690(csid) &&
++			    test_bit(i, &csid->err_armed) &&
+ 			    (val & RDI_CCIF_ERR_MASK)) {
++				faulted = true;
++				clear_bit(i, &csid->err_armed);
+ 				writel(0, csid->base + CSID_CSI2_RDIN_IRQ_MASK(i));
+ 				dev_warn_ratelimited(csid->camss->dev,
+-						     "CSID%u RDI%d CCIF violation (irq=0x%08x), scheduling recovery\n",
++						     "CSID%u RDI%d error (irq=0x%08x), scheduling recovery\n",
+ 						     csid->id, i, val);
+ 				if (!atomic_read(&csid->stopping)) {
+ 					atomic_or(BIT(i), &csid->err_ports);
+@@ -334,6 +342,21 @@ static irqreturn_t csid_isr(int irq, void *dev)
+ 				 * VFE of this event. Trigger VFE to handle bus done process.
+ 				 */
+ 				camss_buf_done(csid->camss, csid->id, i);
++
++				if (!faulted && !csid_is_lite(csid) &&
++				    !IS_CSID_690(csid) &&
++				    !test_and_set_bit(i, &csid->err_armed)) {
++					u32 top_mask = readl(csid->base + CSID_TOP_IRQ_MASK);
++
++					writel(0xFFFFFFFF,
++					       csid->base + CSID_CSI2_RDIN_IRQ_CLEAR(i));
++					writel(IRQ_CMD_CLEAR,
++					       csid->base + CSID_IRQ_CMD);
++					writel(RDI_CCIF_ERR_MASK,
++					       csid->base + CSID_CSI2_RDIN_IRQ_MASK(i));
++					writel(top_mask | TOP_IRQ_RDI(i),
++					       csid->base + CSID_TOP_IRQ_MASK);
++				}
+ 			}
+ 		}
+ 
+@@ -359,6 +382,7 @@ static int csid_reset(struct csid_device *csid)
+ 	int i;
+ 
+ 	reinit_completion(&csid->reset_complete);
++	csid->err_armed = 0;
+ 
+ 	writel(0xFFFFFFFF, csid->base + CSID_TOP_IRQ_CLEAR);
+ 	writel(IRQ_CMD_CLEAR, csid->base + CSID_IRQ_CMD);
+diff --git a/drivers/media/platform/qcom/camss/camss-csid.h b/drivers/media/platform/qcom/camss/camss-csid.h
+index 88c3e7f..a86bfc6 100644
+--- a/drivers/media/platform/qcom/camss/camss-csid.h
++++ b/drivers/media/platform/qcom/camss/camss-csid.h
+@@ -163,6 +163,7 @@ struct csid_device {
+ 	int num_supplies;
+ 	struct completion reset_complete;
+ 	struct work_struct recovery_work;
++	unsigned long err_armed;
+ 	atomic_t err_ports;
+ 	atomic_t stopping;
+ 	struct csid_testgen_config testgen;
+diff --git a/drivers/media/platform/qcom/camss/camss.c b/drivers/media/platform/qcom/camss/camss.c
+index f8e5cf9..ab91f54 100644
+--- a/drivers/media/platform/qcom/camss/camss.c
++++ b/drivers/media/platform/qcom/camss/camss.c
+@@ -32,6 +32,7 @@
+ 
+ #define CAMSS_CLOCK_MARGIN_NUMERATOR 105
+ #define CAMSS_CLOCK_MARGIN_DENOMINATOR 100
++#define CAMSS_8550_CPU_DMA_LATENCY_US 1000
+ 
+ /* Top-level CAMSS version register */
+ #define CAMSS_HW_VERSION		0x0
+@@ -5535,6 +5536,8 @@ err_v4l2_device_unregister:
+ 	v4l2_device_unregister(&camss->v4l2_dev);
+ 	v4l2_async_nf_cleanup(&camss->notifier);
+ 	pm_runtime_disable(dev);
++	if (cpu_latency_qos_request_active(&camss->qos_req))
++		cpu_latency_qos_remove_request(&camss->qos_req);
+ err_media_device_cleanup:
+ 	media_device_cleanup(&camss->media_dev);
+ err_genpd_cleanup:
+@@ -5550,6 +5553,8 @@ void camss_delete(struct camss *camss)
+ 	media_device_cleanup(&camss->media_dev);
+ 
+ 	pm_runtime_disable(camss->dev);
++	if (cpu_latency_qos_request_active(&camss->qos_req))
++		cpu_latency_qos_remove_request(&camss->qos_req);
+ }
+ 
+ /*
+@@ -5843,10 +5848,15 @@ static int __maybe_unused camss_runtime_suspend(struct device *dev)
+ 	}
+ 
+ #if IS_ENABLED(CONFIG_PM_CLK)
+-	return pm_clk_suspend(dev);
+-#else
+-	return 0;
++	ret = pm_clk_suspend(dev);
++	if (ret)
++		return ret;
+ #endif
++
++	if (cpu_latency_qos_request_active(&camss->qos_req))
++		cpu_latency_qos_remove_request(&camss->qos_req);
++
++	return 0;
+ }
+ 
+ static int __maybe_unused camss_runtime_resume(struct device *dev)
+@@ -5870,6 +5880,16 @@ static int __maybe_unused camss_runtime_resume(struct device *dev)
+ 			return ret;
+ 	}
+ 
++	/*
++	 * Prevent SM8550 CPUs from entering deep cluster sleep / RPMh sleep-set
++	 * while CAMSS is active, avoiding CAMNOC/memory backpressure that
++	 * overflows VFE write masters during full-resolution streaming.
++	 */
++	if (camss->res->version == CAMSS_8550 &&
++	    !cpu_latency_qos_request_active(&camss->qos_req))
++		cpu_latency_qos_add_request(&camss->qos_req,
++					    CAMSS_8550_CPU_DMA_LATENCY_US);
++
+ 	return 0;
+ }
+ 
+diff --git a/drivers/media/platform/qcom/camss/camss.h b/drivers/media/platform/qcom/camss/camss.h
+index 7dc2fd9..3dcb70a 100644
+--- a/drivers/media/platform/qcom/camss/camss.h
++++ b/drivers/media/platform/qcom/camss/camss.h
+@@ -11,6 +11,7 @@
+ #define QC_MSM_CAMSS_H
+ 
+ #include <linux/device.h>
++#include <linux/pm_qos.h>
+ #include <linux/types.h>
+ #include <media/v4l2-async.h>
+ #include <media/v4l2-device.h>
+@@ -140,6 +141,7 @@ struct camss {
+ 	struct device_link *genpd_link;
+ 	struct icc_path *icc_path[ICC_SM8250_COUNT];
+ 	const struct camss_resources *res;
++	struct pm_qos_request qos_req;
+ 	bool legacy_phy;
+ };
+ 
