@@ -15,8 +15,9 @@ aarch64 RPM with the Phase 1 userspace pieces from the Ubuntu port:
   selected slots (5 GHz RX fix) after firmware updates
 - `gts9wifi-keyboard-fw.service` retries the V37 keyboard firmware update after
   the root filesystem is mounted
-- the Chinese setup also sets the per-user GNOME language through AccountsService
-  and reinstalls packages whose zh_CN translations the image build skipped
+- the English locale switcher sets the per-user GNOME language through
+  AccountsService and installs `langpacks-en` / `glibc-langpack-en`
+  (rootfs images now default to Simplified Chinese)
 - NetworkManager dispatcher that disables Wi-Fi background scanning
 - `gts9wifi-update ffmpeg`, which enables RPM Fusion Free (if not already
   enabled) and swaps Fedora's `ffmpeg-free` for full `ffmpeg` (HEVC/H.264/HDR10
@@ -35,9 +36,9 @@ aarch64 RPM with the Phase 1 userspace pieces from the Ubuntu port:
 - `平板杂项设置` (Tab9 Settings), a GTK4/libadwaita application in the app grid that
   aggregates the device controls, power profile, USB debug switch and
   system/firmware status (`gts9wifi-settings`); its Setup page adds
-  EasyEffects, a LibreOffice -> ONLYOFFICE swap, IBus Rime with the Wanxiang
+  EasyEffects, ElyOffice, IBus Rime with the Wanxiang
   dictionary (libpinyin removed, grammar model skipped, inline preedit off),
-  RPM Fusion/Copr, Simplified Chinese,
+  RPM Fusion/Copr, English locale switching,
   USTC/TUNA mirror switching, the dnf protection switch and the convertible
   power-key toggle, and Advanced installs
   components, flashes/rolls back the boot pair (typed confirmation) and

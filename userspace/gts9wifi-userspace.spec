@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.37
+Version:        0.18.38
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -373,6 +373,7 @@ fi
 %{_libexecdir}/gts9wifi-camera-resume
 %{_libexecdir}/gts9wifi-camera-calib
 %{_libexecdir}/gts9wifi-mem-sleep
+%attr(0755, root, root) %{_libexecdir}/gts9wifi-ely-office
 %{_libexecdir}/gts9wifi-librepods
 %attr(0755, root, root) %{_libexecdir}/gts9wifi-wifi-hotspot
 %{_libexecdir}/gts9wifi-osu-lazer
@@ -497,6 +498,15 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Wed Dec 30 2026 Lymeeee <mr_xunyu@163.com> - 0.18.38-1
+- Default GNOME locale region (org.gnome.system.locale) to zh_CN.UTF-8 to match
+  the rootfs Simplified Chinese default.
+- gts9wifi-settings: replace the Simplified Chinese setup action with an
+  English (en_US.UTF-8) locale switcher.
+- gts9wifi-ely-office & gts9wifi-settings: add one-click ElyOffice aarch64 RPM
+  installer/updater under 扩展应用安装, pulling the latest release from
+  ELY-Open-Source/ElyOffice.
+
 * Tue Dec 29 2026 Lymeeee <mr_xunyu@163.com> - 0.18.37-1
 - gts9wifi-userspace.spec (%post): guard semodule -i, udevadm trigger, and
   tuned-ppd restart with SHA256 stamps so unchanged policy/rules/profiles are

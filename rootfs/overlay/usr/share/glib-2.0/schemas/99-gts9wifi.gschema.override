@@ -22,3 +22,6 @@ idle-delay = uint32 300
 
 [org.gnome.desktop.interface]
 gtk-theme = 'adw-gtk3'
+
+[org.gnome.system.locale]
+region = 'zh_CN.UTF-8'

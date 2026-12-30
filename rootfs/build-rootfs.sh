@@ -61,6 +61,18 @@ if [ -f "$repo_dir/rootfs/overlay/etc/yum.repos.d/gts9wifi.repo" ]; then
 fi
 
 echo ">>> Installing rootfs packages"
+# The official Fedora container image restricts %_install_langs to English in
+# /etc/rpm/macros.image-language-conf, causing RPM to skip zh_CN .mo files
+# while keeping them in the rpmdb.  Allow Simplified Chinese (and English
+# fallback) during the image build without bloating the rootfs with ~500 MB of
+# unused locales; the macro file is dropped from $rootfs before packing.
+mkdir -p /etc/rpm
+printf '%%_install_langs C:en:en_US:en_US.UTF-8:zh:zh_CN:zh_CN.UTF-8:zh-Hans:zh_Hans\n' \
+    > /etc/rpm/macros.image-language-conf
+rm -f "$rootfs/etc/rpm/macros.image-language-conf"
+if [ -f /etc/dnf/dnf.conf ]; then
+    sed -i '/^override_install_langs=/d' /etc/dnf/dnf.conf
+fi
 # --use-host-config: dnf5 loads repositories from the (empty) installroot
 # otherwise; the container's own repo config + gpg keys are what we want.
 dnf -y --installroot="$rootfs" --releasever="$fedora_release" \
@@ -69,6 +81,7 @@ dnf -y --installroot="$rootfs" --releasever="$fedora_release" \
     NetworkManager NetworkManager-wifi wpa_supplicant \
     openssh-server openssh-clients \
     sudo chrony zram-generator python3 \
+    glibc-langpack-zh \
     bluez bluez-tools \
     qrtr \
     alsa-ucm alsa-utils dtc \
@@ -84,12 +97,14 @@ if [ "$desktop" = "gnome" ]; then
     # touch support (on-screen keyboard, gestures) needs no extra setup.
     dnf -y --installroot="$rootfs" --releasever="$fedora_release" \
         --use-host-config --setopt=install_weak_deps=False --setopt=tsflags=nodocs \
-        --exclude='abrt*' --exclude=sos --exclude='satyr*' \
+        --exclude='abrt*' --exclude=sos --exclude='satyr*' --exclude='libreoffice*' \
         install '@^workstation-product-environment'
     # Drop abrt/sos/satyr crash-reporting daemons (keep libreport-filesystem,
     # which Fedora 45's mdadm -> udisks2 -> gvfs -> gnome-shell chain requires).
+    # Also drop LibreOffice so the image stays leaner (users can install
+    # ElyOffice from Tab9 Settings instead).
     dnf -y --installroot="$rootfs" --use-host-config -q remove \
-        'abrt*' sos 'satyr*' || true
+        'abrt*' sos 'satyr*' 'libreoffice*' || true
     # The first-login welcome wizard has nothing to offer in a pre-provisioned
     # image; drop it so the first boot goes straight to the gdm login.
     dnf -y --installroot="$rootfs" --use-host-config -q remove \
@@ -124,11 +139,25 @@ if [ "$desktop" = "gnome" ]; then
     # as weak deps that install_weak_deps=False strips.  Missing, Pango
     # resolves "Adwaita Mono" to proportional Noto Sans and every terminal
     # renders letterspaced (verified on hardware, 2026-09-05).
-    # Install adw-gtk3-theme so legacy GTK3 apps (e.g. LibreOffice) match
-    # libadwaita styling out of the box.  Chinese fallback is configured in
+    # Install adw-gtk3-theme so legacy GTK3 apps match libadwaita styling out
+    # of the box.  Chinese fallback is configured in
     # 65-gts9wifi-cjk-fallback.conf (Microsoft YaHei -> Noto Sans CJK SC).
     dnf -y --installroot="$rootfs" --use-host-config --setopt=tsflags=nodocs \
         install adwaita-mono-fonts adwaita-sans-fonts adw-gtk3-theme
+    # Default the system and installed packages to Simplified Chinese (with
+    # English fallback).  Keep weak deps enabled here so RPM Supplements
+    # matching langpacks-zh_CN are pulled in automatically; firefox only
+    # Recommends firefox-langpacks, so include it explicitly when present.
+    # Keep LibreOffice excluded so weak deps do not pull it back in.
+    zh_pkgs=(langpacks-zh_CN glibc-langpack-zh)
+    if rpm --root="$rootfs" -q firefox >/dev/null 2>&1; then
+        zh_pkgs+=(firefox-langpacks)
+    fi
+    dnf -y --installroot="$rootfs" --use-host-config \
+        --setopt=install_weak_deps=True --setopt=tsflags=nodocs \
+        --exclude='abrt*' --exclude=sos --exclude='satyr*' \
+        --exclude='libreoffice*' --exclude='man-pages-zh-CN' \
+        install "${zh_pkgs[@]}"
     # The camera stack: the Workstation group installs no libcamera userspace
     # at all — Snapshot reaches cameras through PipeWire's libcamera monitor,
     # so without these the app reports "connect a camera" while the kernel
@@ -480,6 +509,12 @@ systemctl --root="$rootfs" disable vendor.mount vendor-dsp.mount vendor-firmware
 # service and vendor.mount (super -> erofs /vendor).
 
 echo ">>> Cleaning"
+rm -f "$rootfs/etc/rpm/macros.image-language-conf"
+if [ "$desktop" = "gnome" ] && \
+   ! find "$rootfs/usr/share/locale/zh_CN/LC_MESSAGES" -name '*.mo' -print -quit 2>/dev/null | grep -q .; then
+    echo "ERROR: no zh_CN .mo translations written to rootfs (check %_install_langs)" >&2
+    exit 1
+fi
 rm -rf "$rootfs/var/cache/dnf" "$rootfs/var/cache/rpm" "$rootfs/var/log/dnf*"
 rm -f "$rootfs/etc/machine-id" "$rootfs/var/lib/systemd/random-seed"
 
