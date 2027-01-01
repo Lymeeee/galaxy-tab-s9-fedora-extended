@@ -6,8 +6,13 @@
 }
 
 /* Minimal icon-only top-bar system monitor (CPU / RAM / zram swap).
-   Inherit icon-size, padding, margin and box spacing directly from GNOME
-   Shell's native .panel-status-indicators-box / .system-status-icon rules. */
+   Keep native icon-size (1.091em) and margin (0 4px), adding 6px box spacing
+   (14 logical px total) so the optical whitespace matches the Quick Settings
+   Wi-Fi / Bluetooth / Speaker / Battery cluster (~24px on HiDPI). */
+#panel .panel-button .gts9-monitor-box {
+    spacing: 6px;
+}
+
 #panel .panel-button .gts9-monitor-icon {
     -st-icon-style: symbolic;
     color: #ffffff;
@@ -15,4 +20,12 @@
 
 #panel .panel-button .gts9-monitor-icon.gts9-monitor-warning {
     color: #ff7800;
+}
+
+/* Keep non-reactive popup readout rows crisp white instead of dimmed grey. */
+.popup-menu-item.gts9-monitor-menu-item,
+.popup-menu-item.gts9-monitor-menu-item:insensitive,
+.popup-inactive-menu-item.gts9-monitor-menu-item,
+.popup-inactive-menu-item.gts9-monitor-menu-item:insensitive {
+    color: #ffffff;
 }

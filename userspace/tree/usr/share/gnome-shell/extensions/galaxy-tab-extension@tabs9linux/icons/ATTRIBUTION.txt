@@ -6,9 +6,7 @@ Sources and licenses for the symbolic icons in this directory:
   Normalized to plain viewBox="0 0 16 16" and fill="#222222".
 
 - gts9-ram-symbolic.svg
-  From Papirus Icon Theme (https://github.com/PapirusDevelopmentTeam/papirus-icon-theme,
-  Papirus/16x16/symbolic/devices/ram-symbolic.svg) — GPL-3.0-only.
-  Normalized to plain viewBox="0 0 16 16" and fill="#222222".
+  Original minimal solid RAM module with four evenly spaced rounded pins — MIT.
 
 - gts9-swap-symbolic.svg
   From GNOME Shell Extensions system-monitor / Icon Development Kit

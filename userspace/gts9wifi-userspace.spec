@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.41
+Version:        0.18.42
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT and GPL-3.0-only
@@ -510,6 +510,13 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Fri Jan 01 2027 Lymeeee <mr_xunyu@163.com> - 0.18.42-1
+- galaxy-tab-extension (systemMonitor): replace RAM icon with a minimal
+  solid rounded module with four evenly spaced pins (MIT), widen box
+  spacing to 6px (14 logical px total) to match the optical rhythm of
+  Quick Settings status icons, and keep non-reactive popup readout rows
+  crisp white (#ffffff) instead of dimmed grey.
+
 * Fri Jan 01 2027 Lymeeee <mr_xunyu@163.com> - 0.18.41-1
 - galaxy-tab-extension: add an icon-only top-bar system monitor widget
   (systemMonitor.js) using Papirus symbolic CPU/RAM icons (GPL-3.0-only)

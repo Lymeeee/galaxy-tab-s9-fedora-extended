@@ -91,7 +91,7 @@ export class SystemMonitor {
         indicator.accessible_name = isZh ? 'CPU、内存与 Swap 监视' : 'CPU, RAM and Swap Monitor';
 
         const box = new St.BoxLayout({
-            style_class: 'panel-status-indicators-box',
+            style_class: 'panel-status-indicators-box gts9-monitor-box',
         });
 
         const makeIcon = filename => {
@@ -113,10 +113,16 @@ export class SystemMonitor {
         box.add_child(this._icons.swap);
         indicator.add_child(box);
 
+        const makeReadoutItem = text => {
+            const item = new PopupMenu.PopupMenuItem(text, {reactive: false});
+            item.add_style_class_name('gts9-monitor-menu-item');
+            return item;
+        };
+
         this._menuItems = {
-            cpu: new PopupMenu.PopupMenuItem('CPU', {reactive: false}),
-            ram: new PopupMenu.PopupMenuItem('RAM', {reactive: false}),
-            swap: new PopupMenu.PopupMenuItem('Swap', {reactive: false}),
+            cpu: makeReadoutItem('CPU'),
+            ram: makeReadoutItem('RAM'),
+            swap: makeReadoutItem('Swap'),
         };
         indicator.menu.addMenuItem(this._menuItems.cpu);
         indicator.menu.addMenuItem(this._menuItems.ram);
