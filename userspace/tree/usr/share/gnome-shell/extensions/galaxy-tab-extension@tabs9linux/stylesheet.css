@@ -6,19 +6,29 @@
 }
 
 /* Minimal icon-only top-bar system monitor (CPU / RAM / zram swap).
-   Keep native icon-size (1.091em) and margin (0 4px), adding 6px box spacing
-   (14 logical px total) so the optical whitespace matches the Quick Settings
-   Wi-Fi / Bluetooth / Speaker / Battery cluster (~24px on HiDPI). */
-#panel .panel-button .gts9-monitor-box {
-    spacing: 6px;
+   Strip all panel-button horizontal padding and per-icon outer margin so the
+   monitor sits as close as possible to Quick Settings and neighboring
+   indicators without looking like a separate capsule.  Box spacing of 14px
+   preserves the inner icon rhythm matching Quick Settings (~24-25px at 1.75x). */
+#panel .panel-button.gts9-monitor-button {
+    -natural-hpadding: 0px;
+    -minimum-hpadding: 0px;
+    padding: 0;
 }
 
-#panel .panel-button .gts9-monitor-icon {
+#panel .panel-button.gts9-monitor-button .gts9-monitor-box {
+    spacing: 14px;
+    padding: 0;
+}
+
+#panel .panel-button.gts9-monitor-button .gts9-monitor-box > .gts9-monitor-icon {
     -st-icon-style: symbolic;
     color: #ffffff;
+    margin: 0;
+    padding: 0;
 }
 
-#panel .panel-button .gts9-monitor-icon.gts9-monitor-warning {
+#panel .panel-button.gts9-monitor-button .gts9-monitor-box > .gts9-monitor-icon.gts9-monitor-warning {
     color: #ff7800;
 }
 

@@ -37,6 +37,21 @@
       <summary>Top-bar system monitor icons</summary>
       <description>Show icon-only CPU, RAM and swap (zram) indicators in the top bar that turn orange when usage reaches their configured thresholds.</description>
     </key>
+    <key name="system-monitor-show-cpu" type="b">
+      <default>true</default>
+      <summary>Show CPU monitor icon</summary>
+      <description>Show the CPU usage icon in the top-bar system monitor.</description>
+    </key>
+    <key name="system-monitor-show-ram" type="b">
+      <default>true</default>
+      <summary>Show RAM monitor icon</summary>
+      <description>Show the RAM usage icon in the top-bar system monitor.</description>
+    </key>
+    <key name="system-monitor-show-swap" type="b">
+      <default>true</default>
+      <summary>Show swap monitor icon</summary>
+      <description>Show the swap (zram) usage icon in the top-bar system monitor.</description>
+    </key>
     <key name="system-monitor-cpu-threshold" type="i">
       <default>80</default>
       <range min="10" max="100"/>

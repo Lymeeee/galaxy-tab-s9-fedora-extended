@@ -141,39 +141,65 @@ export default class GalaxyTabPreferences extends ExtensionPreferences {
 
         const toggle = new Adw.SwitchRow({
             title: _('显示状态栏监视图标'),
-            subtitle: _('在顶部面板右侧显示三个图标。'),
+            subtitle: _('在顶部面板右侧显示选中的资源图标。'),
         });
         settings.bind('system-monitor', toggle, 'active',
             Gio.SettingsBindFlags.DEFAULT);
         group.add(toggle);
 
-        const addThreshold = (key, title, subtitle) => {
-            const row = new Adw.SpinRow({
-                title,
-                subtitle,
+        const addMetric = (showKey, thresholdKey, showTitle, showSubtitle, thresholdTitle, thresholdSubtitle) => {
+            const showRow = new Adw.SwitchRow({
+                title: showTitle,
+                subtitle: showSubtitle,
+            });
+            settings.bind(showKey, showRow, 'active',
+                Gio.SettingsBindFlags.DEFAULT);
+            settings.bind('system-monitor', showRow, 'sensitive',
+                Gio.SettingsBindFlags.GET);
+            group.add(showRow);
+
+            const thresholdRow = new Adw.SpinRow({
+                title: thresholdTitle,
+                subtitle: thresholdSubtitle,
                 adjustment: new Gtk.Adjustment({
                     lower: 10,
                     upper: 100,
                     step_increment: 5,
                     page_increment: 10,
-                    value: settings.get_int(key),
+                    value: settings.get_int(thresholdKey),
                 }),
             });
-            row.connect('notify::value', () => {
-                const value = Math.round(row.value);
-                if (settings.get_int(key) !== value)
-                    settings.set_int(key, value);
+            thresholdRow.connect('notify::value', () => {
+                const value = Math.round(thresholdRow.value);
+                if (settings.get_int(thresholdKey) !== value)
+                    settings.set_int(thresholdKey, value);
             });
-            settings.bind('system-monitor', row, 'sensitive',
-                Gio.SettingsBindFlags.GET);
-            group.add(row);
+            const syncThresholdSensitive = () => {
+                thresholdRow.sensitive =
+                    settings.get_boolean('system-monitor') &&
+                    settings.get_boolean(showKey);
+            };
+            syncThresholdSensitive();
+            const idMaster = settings.connect('changed::system-monitor', syncThresholdSensitive);
+            const idShow = settings.connect(`changed::${showKey}`, syncThresholdSensitive);
+            thresholdRow.connect('destroy', () => {
+                settings.disconnect(idMaster);
+                settings.disconnect(idShow);
+            });
+            group.add(thresholdRow);
         };
 
-        addThreshold('system-monitor-cpu-threshold',
+        addMetric(
+            'system-monitor-show-cpu', 'system-monitor-cpu-threshold',
+            _('显示 CPU'), _('在顶栏和菜单中显示 CPU 占用。'),
             _('CPU 告警阈值 (%)'), _('达到此占用率时 CPU 图标变为橙色。'));
-        addThreshold('system-monitor-ram-threshold',
+        addMetric(
+            'system-monitor-show-ram', 'system-monitor-ram-threshold',
+            _('显示 RAM'), _('在顶栏和菜单中显示内存占用。'),
             _('RAM 告警阈值 (%)'), _('达到此占用率时内存图标变为橙色。'));
-        addThreshold('system-monitor-swap-threshold',
+        addMetric(
+            'system-monitor-show-swap', 'system-monitor-swap-threshold',
+            _('显示 Swap (zram)'), _('在顶栏和菜单中显示 Swap 占用。'),
             _('Swap (zram) 告警阈值 (%)'), _('达到此占用率时 Swap 图标变为橙色。'));
 
         return group;

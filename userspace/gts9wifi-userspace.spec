@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.43
+Version:        0.18.44
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT and GPL-3.0-only
@@ -510,6 +510,15 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Fri Jan 01 2027 Lymeeee <mr_xunyu@163.com> - 0.18.44-1
+- galaxy-tab-extension (systemMonitor): add per-metric visibility toggles
+  (system-monitor-show-cpu/ram/swap) in GSettings and prefs.js so CPU, RAM,
+  and Swap can each be shown or hidden independently (hiding the panel
+  indicator when all three are off). Tighten outer horizontal padding
+  (-natural-hpadding: 0px; -minimum-hpadding: 0px; padding: 0) and drop
+  per-icon outer margin while keeping 14px box spacing so the widget sits
+  tightly beside Quick Settings and neighboring panel indicators.
+
 * Fri Jan 01 2027 Lymeeee <mr_xunyu@163.com> - 0.18.43-1
 - gts9wifi-mirrors / gts9wifi-settings: scope mirror switching to system
   Flathub only (USTC or official dl.flathub.org, with backup/restore) and

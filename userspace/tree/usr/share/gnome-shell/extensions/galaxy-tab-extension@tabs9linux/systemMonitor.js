@@ -21,9 +21,19 @@ const WARNING_CLASS = 'gts9-monitor-warning';
 const INDICATOR_ID = 'gts9-system-monitor';
 
 const KEY_ENABLED = 'system-monitor';
+const KEY_SHOW_CPU = 'system-monitor-show-cpu';
+const KEY_SHOW_RAM = 'system-monitor-show-ram';
+const KEY_SHOW_SWAP = 'system-monitor-show-swap';
 const KEY_CPU_THRESHOLD = 'system-monitor-cpu-threshold';
 const KEY_RAM_THRESHOLD = 'system-monitor-ram-threshold';
 const KEY_SWAP_THRESHOLD = 'system-monitor-swap-threshold';
+
+const ITEM_KEYS = ['cpu', 'ram', 'swap'];
+const SHOW_KEY_MAP = {
+    cpu: KEY_SHOW_CPU,
+    ram: KEY_SHOW_RAM,
+    swap: KEY_SHOW_SWAP,
+};
 
 const decoder = new TextDecoder();
 
@@ -58,13 +68,17 @@ export class SystemMonitor {
     enable() {
         const keys = [
             KEY_ENABLED,
+            KEY_SHOW_CPU,
+            KEY_SHOW_RAM,
+            KEY_SHOW_SWAP,
             KEY_CPU_THRESHOLD,
             KEY_RAM_THRESHOLD,
             KEY_SWAP_THRESHOLD,
         ];
         for (const key of keys) {
             const id = this._settings.connect(`changed::${key}`, () => {
-                if (key === KEY_ENABLED)
+                if (key === KEY_ENABLED || key === KEY_SHOW_CPU ||
+                    key === KEY_SHOW_RAM || key === KEY_SHOW_SWAP)
                     this._syncEnabled();
                 else
                     this._applyWarningColors();
@@ -74,11 +88,27 @@ export class SystemMonitor {
         this._syncEnabled();
     }
 
+    _anyVisible() {
+        return ITEM_KEYS.some(k => this._settings.get_boolean(SHOW_KEY_MAP[k]));
+    }
+
+    _syncVisibility() {
+        if (!this._icons || !this._menuItems)
+            return;
+        for (const key of ITEM_KEYS) {
+            const show = this._settings.get_boolean(SHOW_KEY_MAP[key]);
+            this._icons[key].visible = show;
+            this._menuItems[key].visible = show;
+        }
+    }
+
     _syncEnabled() {
-        if (this._settings.get_boolean(KEY_ENABLED))
+        if (this._settings.get_boolean(KEY_ENABLED) && this._anyVisible()) {
             this._start();
-        else
+            this._syncVisibility();
+        } else {
             this._stop();
+        }
     }
 
     _start() {
@@ -88,6 +118,7 @@ export class SystemMonitor {
         const isZh = GLib.get_language_names().some(l => l.startsWith('zh'));
         const indicator = new PanelMenu.Button(0.0,
             isZh ? '系统资源监视' : 'System Resource Monitor', false);
+        indicator.add_style_class_name('gts9-monitor-button');
         indicator.accessible_name = isZh ? 'CPU、内存与 Swap 监视' : 'CPU, RAM and Swap Monitor';
 
         const box = new St.BoxLayout({
@@ -150,6 +181,7 @@ export class SystemMonitor {
         this._warnState = {cpu: false, ram: false, swap: false};
         this._prevTotal = null;
         this._prevIdle = null;
+        this._syncVisibility();
         Main.panel.addToStatusArea(INDICATOR_ID, indicator, 1, 'right');
 
         this._update();
