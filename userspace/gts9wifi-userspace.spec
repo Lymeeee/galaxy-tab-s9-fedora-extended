@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.39
+Version:        0.18.40
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -510,6 +510,15 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Fri Jan 01 2027 Lymeeee <mr_xunyu@163.com> - 0.18.40-1
+- gts9wifi-camera-calib: extract OEM ldc11_sw_v2 rational LDC parameters from
+  vendor Chromatix blobs, preserve user-tuned ldc* scalars, and default
+  ldcEnabled to 0 (the native front lens is already nearly conformal).
+- gts9wifi-hardware-toggle: add `camera-front-ldc <0|1>` to atomically toggle
+  `ldcEnabled` in hi1337-gts9u-front.yaml.
+- gts9wifi-settings: add a "前置相机畸变拉直（LDC）" SwitchRow under the
+  camera group in Tab9 Settings.
+
 * Fri Jan 01 2027 Lymeeee <mr_xunyu@163.com> - 0.18.39-1
 - zram-generator: raise zram0 from 3686 MiB (lzo-rle) to 7372 MiB (zstd,
   100% usable RAM) for extra cold-page headroom on 7.2 GiB RAM; keep

@@ -87,7 +87,7 @@ DEFAULT_AWB_PARAMS = {
         ("lscK2", "0.60"),
         ("lscMaxGain", "1.38"),
         ("lscMaxLumaGain", "1.65"),
-        ("ldcEnabled", "1"),
+        ("ldcEnabled", "0"),
         ("ldcFx", "1729.0"),
         ("ldcFy", "1729.0"),
         ("ldcK1", "4.048720"),
@@ -443,7 +443,7 @@ def extract_ldc_params(nodes):
                 max(abs(v) for v in coeffs) < 1e-4):
             continue
         return {
-            "ldcEnabled": "1",
+            "ldcEnabled": "0",
             "ldcFx": "%.4f" % fx,
             "ldcFy": "%.4f" % fy,
             "ldcK1": "%.6f" % k1,

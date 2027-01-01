@@ -9,6 +9,7 @@
 #   display-acl <0|1|2|3>
 #   camera-auto-flash <0|1>
 #   camera-awb <front|rear> <rGainScale> <bGainScale> <maxBlueGain>
+#   camera-front-ldc <0|1>
 #   speaker-protection <0|1>
 #   speaker-disabled <0|1>
 
@@ -315,8 +316,75 @@ if updated == 0:
 PY
 		;;
 
+	camera-front-ldc)
+		val="${1:-}"
+		case "$val" in
+			0|1) ;;
+			*) echo "camera-front-ldc: value must be 0 or 1" >&2; exit 2 ;;
+		esac
+		exec python3 - "$val" <<'PY'
+import os, re, sys, tempfile
+
+val = sys.argv[1]
+path = "/usr/share/libcamera/ipa/simple/hi1337-gts9u-front.yaml"
+if not os.path.isfile(path):
+    sys.exit("camera-front-ldc: front tuning yaml not found (install libcamera first)")
+
+with open(path, "r", encoding="utf-8") as f:
+    lines = f.readlines()
+
+out = []
+in_awb = False
+awb_indent = 6
+updated = False
+
+for line in lines:
+    stripped = line.lstrip(" ")
+    indent = len(line) - len(stripped)
+    if re.match(r"^-\s*Awb\s*:", stripped):
+        in_awb = True
+        awb_indent = indent + 4
+        out.append(line)
+        continue
+    if in_awb:
+        if stripped.startswith("-") and indent <= awb_indent - 2:
+            if not updated:
+                out.append(f"{' ' * awb_indent}ldcEnabled: {val}\n")
+                updated = True
+            in_awb = False
+            out.append(line)
+            continue
+        if re.match(r"^ldcEnabled\s*:", stripped):
+            out.append(f"{' ' * indent}ldcEnabled: {val}\n")
+            updated = True
+            continue
+        out.append(line)
+        if re.match(r"^algorithm\s*:", stripped) and not updated:
+            awb_indent = indent
+        continue
+    out.append(line)
+
+if in_awb and not updated:
+    out.append(f"{' ' * awb_indent}ldcEnabled: {val}\n")
+
+d = os.path.dirname(path)
+fd, tmp = tempfile.mkstemp(dir=d, prefix=".ldc.", suffix=".tmp")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.writelines(out)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY
+		;;
+
 	*)
-		echo "usage: gts9wifi-hardware-toggle <flashlight|vibrator|spen-palm|spen-parallax|display-vrr|display-acl|camera-auto-flash|camera-awb|speaker-protection|speaker-disabled> ..." >&2
+		echo "usage: gts9wifi-hardware-toggle <flashlight|vibrator|spen-palm|spen-parallax|display-vrr|display-acl|camera-auto-flash|camera-awb|camera-front-ldc|speaker-protection|speaker-disabled> ..." >&2
 		exit 2
 		;;
 esac

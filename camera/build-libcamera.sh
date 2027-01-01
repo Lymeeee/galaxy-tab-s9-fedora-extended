@@ -58,7 +58,7 @@ sed -i '/^Patch13:/a Patch14: gts9wifi-libcamera-multipass-gpu-isp.patch' "$spec
 sed -i '/^Patch14:/a Patch15: gts9wifi-libcamera-awb-tnr.patch' "$spec"
 sed -i '/^Patch15:/a Patch16: gts9wifi-libcamera-fix-croptex-lifetime.patch' "$spec"
 sed -i '/^Patch16:/a Patch17: gts9wifi-libcamera-front-ldc.patch' "$spec"
-sed -i 's/^Release:.*/Release: 7%{?dist}.gts9wifi22/' "$spec"
+sed -i 's/^Release:.*/Release: 7%{?dist}.gts9wifi23/' "$spec"
 
 rpmbuild -bb "$spec"
 

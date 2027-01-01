@@ -98,11 +98,11 @@ def main():
         assert "2.198100" not in text
 
         _d, _ccms, _rp, _lsc, ldc_params = camera_calib.extract_all(path, sensor="front")
-        assert ldc_params is not None and ldc_params["ldcEnabled"] == "1"
+        assert ldc_params is not None and ldc_params["ldcEnabled"] == "0"
         assert ldc_params["ldcFx"] == "1729.0000"
         front_yaml = camera_calib.render_yaml(
             path, digest, points, sensor="front", ldc_params=ldc_params)
-        assert "ldcEnabled: 1" in front_yaml and "ldcK6: 0.417194" in front_yaml
+        assert "ldcEnabled: 0" in front_yaml and "ldcK6: 0.417194" in front_yaml
 
         broken = bytearray(blob)
         broken[-1] ^= 0xff

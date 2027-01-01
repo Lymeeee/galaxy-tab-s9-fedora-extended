@@ -47,6 +47,7 @@ PANEL_ACL_NODE = '/sys/class/backlight/ae94000.dsi.0/acl_mode'
 PANEL_ACL_CONF = '/var/lib/gts9wifi/panel-acl-mode'
 ADAPTIVE_VRR_CONF = '/var/lib/gts9wifi/adaptive-vrr'
 CAMERA_AUTO_FLASH_CONF = '/var/lib/gts9wifi/camera-auto-flash'
+CAMERA_FRONT_YAML = '/usr/share/libcamera/ipa/simple/hi1337-gts9u-front.yaml'
 SPEAKER_PROTECTION_CONF = '/var/lib/gts9wifi/speaker-protection'
 SPEAKER_DISABLED_FLAG = '/etc/gts9wifi/speaker-disabled'
 WIFI_REGDOM_CONF = '/var/lib/gts9wifi/wifi-regdom'
@@ -1118,6 +1119,44 @@ class Settings(Adw.Application):
 
         af_row.connect('notify::active', on_auto_flash_toggled)
         group.add(af_row)
+
+        ldc_on, ldc_ready = self.read_camera_front_ldc()
+        ldc_row = Adw.SwitchRow(
+            title='前置相机畸变拉直（LDC）',
+            subtitle=(
+                '默认关闭以保留自然人脸比例与更高锐度；拍文档/白板需要边缘直线笔直时开启（重开相机生效）。'
+                if ldc_ready else
+                '未检测到前置相机 LDC 标定参数，请先更新相机组件或重新导入原厂校准。'),
+            active=ldc_on,
+            sensitive=ldc_ready)
+        ldc_guard = {'busy': False}
+
+        def on_ldc_toggled(row, _pspec):
+            if ldc_guard['busy']:
+                return
+            want = '1' if row.get_active() else '0'
+            ldc_guard['busy'] = True
+            row.set_sensitive(False)
+
+            def worker():
+                result = run(['pkexec', HW_TOGGLE, 'camera-front-ldc', want], timeout=30)
+                GLib.idle_add(finish, result)
+
+            def finish(result):
+                ldc_guard['busy'] = False
+                cur_on, cur_ready = self.read_camera_front_ldc()
+                row.set_sensitive(cur_ready)
+                if result is None or result.returncode != 0:
+                    ldc_guard['busy'] = True
+                    row.set_active(cur_on)
+                    ldc_guard['busy'] = False
+                    self.alert('无法切换前置相机畸变拉直', '需要 root 授权，请确认已安装前置相机调校文件。')
+                return False
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        ldc_row.connect('notify::active', on_ldc_toggled)
+        group.add(ldc_row)
         self._add_camera_awb_rows(group)
         page.add(group)
 
@@ -1327,6 +1366,28 @@ class Settings(Adw.Application):
             self.update_status()
 
         self.open_subpage('设备与固件状态', build, header_end=refresh)
+
+    def read_camera_front_ldc(self):
+        text = read(CAMERA_FRONT_YAML)
+        if not text:
+            return False, False
+        in_awb = False
+        enabled = False
+        has_fx = False
+        for line in text.splitlines():
+            stripped = line.lstrip(' ')
+            if re.match(r'^-\s*Awb\s*:', stripped):
+                in_awb = True
+                continue
+            if in_awb:
+                if stripped.startswith('-'):
+                    break
+                m = re.match(r'^ldcEnabled\s*:\s*([^\s#]+)', stripped)
+                if m:
+                    enabled = m.group(1).strip().lower() in ('1', 'true', 'on', 'yes')
+                elif re.match(r'^ldcFx\s*:\s*[0-9.]+', stripped):
+                    has_fx = True
+        return enabled, has_fx
 
     def read_camera_awb(self, yaml_path, defaults):
         r_def, b_def, mb_def = defaults

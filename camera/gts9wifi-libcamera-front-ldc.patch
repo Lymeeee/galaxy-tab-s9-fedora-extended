@@ -108,12 +108,14 @@ diff --git a/src/ipa/simple/data/hi1337-gts9u-front.yaml b/src/ipa/simple/data/h
 index 2e0573a..0e7f33a 100644
 --- a/src/ipa/simple/data/hi1337-gts9u-front.yaml
 +++ b/src/ipa/simple/data/hi1337-gts9u-front.yaml
-@@ -16,6 +16,16 @@ algorithms:
+@@ -16,6 +16,18 @@ algorithms:
        lscK2: 0.60
        lscMaxGain: 1.38
        lscMaxLumaGain: 1.65
 +      # OEM HI1337 front LDC (ldc11_sw_v2) OpenCV rational radial model from com.samsung.tuned.hynix_hi1337_front.bin.
-+      ldcEnabled: 1
++      # Disabled by default: the native front lens is already nearly conformal (0.99x face aspect ratio),
++      # while full rectilinear dewarp stretches edge faces to 1.65x. Set ldcEnabled: 1 for straight lines.
++      ldcEnabled: 0
 +      ldcFx: 1729.0
 +      ldcFy: 1729.0
 +      ldcK1: 4.048720
