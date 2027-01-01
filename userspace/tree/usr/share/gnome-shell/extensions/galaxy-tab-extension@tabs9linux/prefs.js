@@ -25,6 +25,7 @@ export default class GalaxyTabPreferences extends ExtensionPreferences {
             page.add(boot);
         page.add(this._lockGroup());
         page.add(this._displayGroup());
+        page.add(this._monitorGroup());
         page.add(this._keyboardGroup());
         window.add(page);
     }
@@ -127,6 +128,53 @@ export default class GalaxyTabPreferences extends ExtensionPreferences {
                 this.getSettings().set_int('rounded-corner-radius', value);
         });
         group.add(radius);
+
+        return group;
+    }
+
+    _monitorGroup() {
+        const settings = this.getSettings();
+        const group = new Adw.PreferencesGroup({
+            title: _('状态栏监视'),
+            description: _('顶栏仅显示 CPU、RAM、Swap (zram) 符号图标，每秒刷新；达到阈值后变为橙色。'),
+        });
+
+        const toggle = new Adw.SwitchRow({
+            title: _('显示状态栏监视图标'),
+            subtitle: _('在顶部面板右侧显示三个图标。'),
+        });
+        settings.bind('system-monitor', toggle, 'active',
+            Gio.SettingsBindFlags.DEFAULT);
+        group.add(toggle);
+
+        const addThreshold = (key, title, subtitle) => {
+            const row = new Adw.SpinRow({
+                title,
+                subtitle,
+                adjustment: new Gtk.Adjustment({
+                    lower: 10,
+                    upper: 100,
+                    step_increment: 5,
+                    page_increment: 10,
+                    value: settings.get_int(key),
+                }),
+            });
+            row.connect('notify::value', () => {
+                const value = Math.round(row.value);
+                if (settings.get_int(key) !== value)
+                    settings.set_int(key, value);
+            });
+            settings.bind('system-monitor', row, 'sensitive',
+                Gio.SettingsBindFlags.GET);
+            group.add(row);
+        };
+
+        addThreshold('system-monitor-cpu-threshold',
+            _('CPU 告警阈值 (%)'), _('达到此占用率时 CPU 图标变为橙色。'));
+        addThreshold('system-monitor-ram-threshold',
+            _('RAM 告警阈值 (%)'), _('达到此占用率时内存图标变为橙色。'));
+        addThreshold('system-monitor-swap-threshold',
+            _('Swap (zram) 告警阈值 (%)'), _('达到此占用率时 Swap 图标变为橙色。'));
 
         return group;
     }

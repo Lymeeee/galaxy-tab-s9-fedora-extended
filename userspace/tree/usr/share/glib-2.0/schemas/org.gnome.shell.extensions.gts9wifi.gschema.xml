@@ -32,5 +32,28 @@
       <summary>Low-brightness warning</summary>
       <description>Show a notification when the panel is below 36%, where it leaves DC dimming. The automatic-brightness floor already keeps automatic changes above this point; manual changes still warn.</description>
     </key>
+    <key name="system-monitor" type="b">
+      <default>true</default>
+      <summary>Top-bar system monitor icons</summary>
+      <description>Show icon-only CPU, RAM and swap (zram) indicators in the top bar that turn orange when usage reaches their configured thresholds.</description>
+    </key>
+    <key name="system-monitor-cpu-threshold" type="i">
+      <default>80</default>
+      <range min="10" max="100"/>
+      <summary>CPU warning threshold</summary>
+      <description>Turn the CPU icon orange when CPU usage reaches this percentage.</description>
+    </key>
+    <key name="system-monitor-ram-threshold" type="i">
+      <default>80</default>
+      <range min="10" max="100"/>
+      <summary>RAM warning threshold</summary>
+      <description>Turn the RAM icon orange when RAM usage reaches this percentage.</description>
+    </key>
+    <key name="system-monitor-swap-threshold" type="i">
+      <default>70</default>
+      <range min="10" max="100"/>
+      <summary>Swap warning threshold</summary>
+      <description>Turn the swap (zram) icon orange when swap usage reaches this percentage.</description>
+    </key>
   </schema>
 </schemalist>

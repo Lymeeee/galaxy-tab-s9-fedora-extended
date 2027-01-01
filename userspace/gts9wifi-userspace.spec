@@ -1,10 +1,10 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.40
+Version:        0.18.41
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
-License:        MIT
+License:        MIT and GPL-3.0-only
 URL:            https://github.com/Lymeeee/galaxy-tab-s9-fedora-extended
 BuildArch:      aarch64
 Source0:        %{name}-%{version}.tar.gz
@@ -510,6 +510,14 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Fri Jan 01 2027 Lymeeee <mr_xunyu@163.com> - 0.18.41-1
+- galaxy-tab-extension: add an icon-only top-bar system monitor widget
+  (systemMonitor.js) using Papirus symbolic CPU/RAM icons (GPL-3.0-only)
+  and GNOME Icon Development Kit's swap icon (CC0-1.0), refreshing every
+  second via /proc/stat and /proc/meminfo. Icons stay white normally and
+  turn orange (#ff7800) when usage reaches configurable GSettings
+  thresholds (default 80/80/70%), adjustable in extension preferences.
+
 * Fri Jan 01 2027 Lymeeee <mr_xunyu@163.com> - 0.18.40-1
 - gts9wifi-camera-calib: extract OEM ldc11_sw_v2 rational LDC parameters from
   vendor Chromatix blobs, preserve user-tuned ldc* scalars, and default

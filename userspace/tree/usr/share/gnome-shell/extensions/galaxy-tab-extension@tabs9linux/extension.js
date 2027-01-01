@@ -28,6 +28,7 @@ import {BrightnessWarning} from './brightnessWarning.js';
 import {AutoBrightnessFloor} from './autoBrightnessFloor.js';
 import {BrightnessOsdGuard} from './brightnessOsdGuard.js';
 import {ScreenOffMenu} from './screenOffMenu.js';
+import {SystemMonitor} from './systemMonitor.js';
 
 export default class GalaxyTabExtension extends Extension {
     enable() {
@@ -83,6 +84,10 @@ export default class GalaxyTabExtension extends Extension {
         const brightnessOsdGuard = new BrightnessOsdGuard();
         brightnessOsdGuard.enable();
         modules.push(brightnessOsdGuard);
+        const systemMonitor = new SystemMonitor(
+            this._settings, this.path, () => this.openPreferences());
+        systemMonitor.enable();
+        modules.push(systemMonitor);
         this._userModules = modules;
     }
 
