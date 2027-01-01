@@ -6,14 +6,16 @@
 }
 
 /* Minimal icon-only top-bar system monitor (CPU / RAM / zram swap).
-   Strip all panel-button horizontal padding and per-icon outer margin so the
-   monitor sits as close as possible to Quick Settings and neighboring
-   indicators without looking like a separate capsule.  Box spacing of 14px
-   preserves the inner icon rhythm matching Quick Settings (~24-25px at 1.75x). */
+   Strip panel-button horizontal padding and per-icon outer margin so the
+   monitor sits flush beside Quick Settings (~27px at 1.75x vs 24-25px inside).
+   Add margin-left outside the hover capsule so neighboring indicators on the
+   left keep normal inter-button breathing room (~41px) instead of getting
+   pulled in.  Box spacing of 14px preserves the inner icon rhythm. */
 #panel .panel-button.gts9-monitor-button {
     -natural-hpadding: 0px;
     -minimum-hpadding: 0px;
     padding: 0;
+    margin-left: 14px;
 }
 
 #panel .panel-button.gts9-monitor-button .gts9-monitor-box {
