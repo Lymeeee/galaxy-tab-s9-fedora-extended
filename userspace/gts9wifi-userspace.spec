@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.42
+Version:        0.18.43
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT and GPL-3.0-only
@@ -510,6 +510,15 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Fri Jan 01 2027 Lymeeee <mr_xunyu@163.com> - 0.18.43-1
+- gts9wifi-mirrors / gts9wifi-settings: scope mirror switching to system
+  Flathub only (USTC or official dl.flathub.org, with backup/restore) and
+  leave Fedora/RPM Fusion DNF repositories on default metalink
+  auto-selection; reject legacy TUNA mode and avoid touching
+  /etc/yum.repos.d or running dnf clean all. Also check both
+  rpmfusion-free-release and rpmfusion-nonfree-release and disable the
+  RPM Fusion button once both are installed.
+
 * Fri Jan 01 2027 Lymeeee <mr_xunyu@163.com> - 0.18.42-1
 - galaxy-tab-extension (systemMonitor): replace RAM icon with a minimal
   solid rounded module with four evenly spaced pins (MIT), widen box

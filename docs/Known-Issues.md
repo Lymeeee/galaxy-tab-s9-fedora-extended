@@ -24,7 +24,7 @@
 - 根文件系统在无 SELinux 环境下打包，首次开机时会自动以 permissive 模式完成全盘 relabel 并重启一次；此后所有正常启动均运行在 **enforcing** 模式。
 
 ### 6. 部分应用需要满血版 FFmpeg
-- Fedora 官方源自带的 `ffmpeg-free` 移除了部分专利编解码器；可在 **Tab9 设置** 中点击安装或终端执行 `sudo gts9wifi-update ffmpeg` 切换至 RPM Fusion 完整版 `ffmpeg`（支持 H.264/HEVC/HDR10 硬解）。
+- Fedora 官方源自带的 `ffmpeg-free` 移除了部分专利编解码器；可在 **平板杂项设置** 中启用 RPM Fusion，然后执行 `sudo dnf swap ffmpeg-free ffmpeg --allowerasing` 切换至完整版 `ffmpeg`（支持 H.264/HEVC/HDR10 硬解）。
 
 ---
 

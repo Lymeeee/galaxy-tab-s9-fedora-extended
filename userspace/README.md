@@ -39,7 +39,7 @@ aarch64 RPM with the Phase 1 userspace pieces from the Ubuntu port:
   EasyEffects, ElyOffice, IBus Rime with the Wanxiang
   dictionary (libpinyin removed, grammar model skipped, inline preedit off),
   RPM Fusion/Copr, English locale switching,
-  USTC/TUNA mirror switching, the dnf protection switch and the convertible
+  USTC/official Flathub mirror switching, the dnf protection switch and the convertible
   power-key toggle, and Advanced installs
   components, flashes/rolls back the boot pair (typed confirmation) and
   installs the keyboard V37 firmware file

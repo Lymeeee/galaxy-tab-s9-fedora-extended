@@ -37,7 +37,7 @@
 - **GPU**：Adreno 740（主线 `msm` 驱动 + Mesa Freedreno），完整支持 OpenGL / Vulkan 硬件加速。
 - **VPU（Qualcomm Iris / VPU 3.0）**：
   - 内核合入 5 枚 `qcom-iris` HFI gen2 补丁；用户态安装定制 `qcom-va-driver`（含 Flatpak 注入目录 `/run/host/usr/lib64/qcom-va-driver-flatpak`）。
-  - 支持 H.264 / HEVC 硬件编解码及 VP9 / AV1 硬件解码；Firefox、GStreamer、FFmpeg（通过 `gts9wifi-update ffmpeg` 安装 RPM Fusion 完整版）与 Flatpak Moonlight 均可原生调用 VA-API。
+  - 支持 H.264 / HEVC 硬件编解码及 VP9 / AV1 硬件解码；Firefox、GStreamer、FFmpeg（启用 RPM Fusion 后安装完整版 `ffmpeg`）与 Flatpak Moonlight 均可原生调用 VA-API。
 
 ---
 

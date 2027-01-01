@@ -85,12 +85,14 @@ SPEN_BUTTON_PRESETS = [
     ('无操作', 'none'),
     ('自定义…', None),
 ]
-MIRROR_IDS = ['ustc', 'tuna']
-MIRROR_HOSTS = {
-    'ustc': 'mirrors.ustc.edu.cn',
-    'tuna': 'mirrors.tuna.tsinghua.edu.cn',
+FLATHUB_MIRROR_IDS = ['ustc', 'official']
+FLATHUB_MIRROR_LABELS = ['USTC（中科大）', '官方源（dl.flathub.org）']
+FLATHUB_MIRROR_URLS = {
+    'ustc': 'https://mirrors.ustc.edu.cn/flathub',
+    'official': 'https://dl.flathub.org/repo/',
 }
-MIRROR_BACKUP_LINK = '/var/lib/gts9wifi/mirror/latest'
+FLATHUB_BACKUP_FILE = '/var/lib/gts9wifi/mirror/flathub-url'
+RPMFUSION_MIRROR_HOST = 'mirrors.ustc.edu.cn'
 
 STATUS_ZH = {
     'Charging': '充电中',
@@ -1240,7 +1242,7 @@ class Settings(Adw.Application):
         self.nav_row(
             setup,
             '系统初始化与软件源',
-            '原厂指纹/相机校准、切换英文与输入法、RPM Fusion 与镜像源',
+            '原厂指纹/相机校准、切换英文与输入法、RPM Fusion 与 Flathub 镜像',
             self.open_provisioning_subpage)
         page.add(setup)
 
@@ -1320,21 +1322,35 @@ class Settings(Adw.Application):
             page.add(locale)
 
             repos = Adw.PreferencesGroup(
-                title='软件仓库与镜像源',
-                description='建议使用 USTC，RPM Fusion 更全。')
-            self.action_row(repos, 'RPM Fusion',
-                '启用 free 与 nonfree 仓库', '启用',
-                self.enable_rpmfusion)
+                title='软件仓库与 Flathub 镜像',
+                description='Fedora 与 RPM Fusion 使用默认自动选源（metalink），此处仅切换系统级 Flathub 镜像。')
+            missing_rf = self.rpmfusion_missing()
+            rf_enabled = not missing_rf
+            self.action_row(
+                repos,
+                'RPM Fusion',
+                '已启用 free 与 nonfree 仓库' if rf_enabled else '启用 free 与 nonfree 仓库',
+                '已启用' if rf_enabled else '启用',
+                self.enable_rpmfusion,
+                sensitive=not rf_enabled)
+            current_flathub = self.system_flathub_url()
+            selected_idx = 0
+            if current_flathub:
+                for i, mid in enumerate(FLATHUB_MIRROR_IDS):
+                    if current_flathub.rstrip('/') == FLATHUB_MIRROR_URLS[mid].rstrip('/'):
+                        selected_idx = i
+                        break
             self.mirror_row = Adw.ComboRow(
-                title='镜像源',
-                model=Gtk.StringList.new(['USTC', 'TUNA']),
-                selected=0)
+                title='Flathub 镜像源',
+                subtitle=f'当前：{current_flathub}' if current_flathub else '未检测到系统级 flathub 远端',
+                model=Gtk.StringList.new(FLATHUB_MIRROR_LABELS),
+                selected=selected_idx)
             repos.add(self.mirror_row)
-            self.action_row(repos, '切换软件源镜像',
-                '应用所选镜像并清理缓存', '应用', self.apply_mirrors)
-            restore_row = self.action_row(repos, '恢复原先镜像源',
-                '恢复首次切换前的仓库备份', '恢复', self.restore_mirrors)
-            restore_row.set_visible(os.path.exists(MIRROR_BACKUP_LINK))
+            self.action_row(repos, '切换 Flathub 镜像',
+                '仅修改系统级 Flathub 远端，不动 DNF 软件源', '应用', self.apply_mirrors)
+            restore_row = self.action_row(repos, '恢复原先 Flathub 源',
+                '恢复首次切换前的 Flathub 地址备份', '恢复', self.restore_mirrors)
+            restore_row.set_visible(os.path.exists(FLATHUB_BACKUP_FILE))
             page.add(repos)
 
         self.open_subpage('系统初始化与软件源', build)
@@ -1503,12 +1519,15 @@ class Settings(Adw.Application):
             exp.add_row(act)
             group.add(exp)
 
-    def mirror_host(self):
-        row = getattr(self, 'mirror_row', None)
-        idx = row.get_selected() if row is not None else 0
-        if idx < 0 or idx >= len(MIRROR_IDS):
-            idx = 0
-        return MIRROR_HOSTS[MIRROR_IDS[idx]]
+    def system_flathub_url(self):
+        result = run(['flatpak', 'remotes', '--system', '--columns=name,url'])
+        if result is None or result.returncode != 0:
+            return ''
+        for line in result.stdout.splitlines():
+            parts = line.split(None, 1)
+            if len(parts) == 2 and parts[0] == 'flathub':
+                return parts[1].strip()
+        return ''
 
     def protect_enabled(self):
         try:
@@ -1658,18 +1677,26 @@ class Settings(Adw.Application):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def rpmfusion_missing(self):
+        return [
+            pkg for pkg in ('rpmfusion-free-release', 'rpmfusion-nonfree-release')
+            if rpm(pkg) == '未安装'
+        ]
+
     def enable_rpmfusion(self):
-        if rpm('rpmfusion-free-release') != '未安装':
-            self.alert('RPM Fusion已启用', '发行版软件包已安装。')
+        missing = self.rpmfusion_missing()
+        if not missing:
+            self.alert('RPM Fusion 已启用', 'free 与 nonfree 发行版软件包均已安装。')
             return
-        host = self.mirror_host()
-        command = (
-            'pkexec dnf install -y '
-            f'https://{host}/rpmfusion/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm '
-            f'https://{host}/rpmfusion/nonfree/fedora/rpmfusion-nonfree-release-$(rpm -E %fedora).noarch.rpm')
+        host = RPMFUSION_MIRROR_HOST
+        urls = [
+            f'https://{host}/rpmfusion/{"free" if pkg == "rpmfusion-free-release" else "nonfree"}/fedora/{pkg}-$(rpm -E %fedora).noarch.rpm'
+            for pkg in missing
+        ]
+        command = 'pkexec dnf install -y ' + ' '.join(urls)
         self.confirm_simple(
             '启用 RPM Fusion？',
-            '从 %s 安装 RPM Fusion 发行版软件包。' % host,
+            f'从 {host} 安装 {"、".join(missing)}。',
             lambda: self.open_terminal(['bash', '-lc', command]))
 
     def enable_english(self):
@@ -1765,16 +1792,17 @@ class Settings(Adw.Application):
             lambda: self.open_terminal([IME]))
 
     def apply_mirrors(self):
-        mirror = MIRROR_IDS[self.mirror_row.get_selected()]
+        mirror = FLATHUB_MIRROR_IDS[self.mirror_row.get_selected()]
+        url = FLATHUB_MIRROR_URLS[mirror]
         self.confirm_simple(
-            '切换软件源镜像？',
-            '会保留备份；可用“恢复”还原。',
+            '切换 Flathub 镜像？',
+            f'仅将系统级 Flathub 远端切换为 {url}，不影响 DNF 仓库；首次切换会保留原地址备份。',
             lambda: self.open_terminal(['pkexec', '/usr/libexec/gts9wifi-mirrors', mirror]))
 
     def restore_mirrors(self):
         self.confirm_simple(
-            '恢复仓库文件？',
-            '恢复首次切换镜像前的仓库备份。',
+            '恢复 Flathub 源？',
+            '将系统级 Flathub 远端恢复为首次切换前的备份地址，不影响 DNF 仓库。',
             lambda: self.open_terminal(['pkexec', '/usr/libexec/gts9wifi-mirrors', '--restore']))
 
     def nav_row(self, group, title, subtitle, callback):
@@ -1796,9 +1824,10 @@ class Settings(Adw.Application):
         nav_page = Adw.NavigationPage(title=title, child=toolbar)
         self.window.push_subpage(nav_page)
 
-    def action_row(self, group, title, subtitle, button_label, callback, destructive=False):
+    def action_row(self, group, title, subtitle, button_label, callback, destructive=False, sensitive=True):
         row = Adw.ActionRow(title=title, subtitle=subtitle)
         button = Gtk.Button(label=button_label, valign=Gtk.Align.CENTER)
+        button.set_sensitive(sensitive)
         if destructive:
             button.add_css_class('destructive-action')
         button.connect('clicked', lambda _button: callback())
