@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.38
+Version:        0.18.39
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT
@@ -46,6 +46,7 @@ Requires:       libwacom-data
 Requires:       bluez
 Requires:       chrony
 Requires:       zram-generator
+Requires:       earlyoom
 Requires:       pipewire-module-filter-chain-lv2
 Requires:       lv2-calf-plugins
 Requires:       tuned-ppd
@@ -234,6 +235,14 @@ systemctl enable --now gts9wifi-mem-sleep-deep.service >/dev/null 2>&1 || :
 systemctl enable --now gts9wifi-device-name.service >/dev/null 2>&1 || :
 systemctl enable gts9wifi-rtc-time.service >/dev/null 2>&1 || :
 systemctl enable --now irqbalance.service >/dev/null 2>&1 || :
+systemctl enable --now earlyoom.service >/dev/null 2>&1 || :
+_earlyoom_stamp="/var/lib/gts9wifi/earlyoom-dropin.sha256"
+_earlyoom_hash="$(sha256sum %{_unitdir}/earlyoom.service.d/90-gts9wifi.conf 2>/dev/null | awk '{print $1}')"
+_earlyoom_old="$(cat "$_earlyoom_stamp" 2>/dev/null || :)"
+if [ "${1:-1}" -eq 1 ] || [ -z "$_earlyoom_hash" ] || [ "$_earlyoom_hash" != "$_earlyoom_old" ]; then
+    systemctl try-restart earlyoom.service >/dev/null 2>&1 || :
+    [ -n "$_earlyoom_hash" ] && printf '%s\n' "$_earlyoom_hash" > "$_earlyoom_stamp"
+fi
 # Wire GNOME's native power-profile switcher (tuned-ppd) to the GTS9
 # SM8550-AC profiles and only restart tuned-ppd when profiles/config changed.
 if [ -d /etc/tuned ]; then
@@ -309,7 +318,8 @@ if [ "$1" = 0 ] && command -v semodule >/dev/null 2>&1; then
     semodule -r gts9wifi >/dev/null 2>&1 || :
     rm -f /var/lib/gts9wifi/selinux-policy.sha256 \
           /var/lib/gts9wifi/udev-rules.sha256 \
-          /var/lib/gts9wifi/tuned-profiles.sha256
+          /var/lib/gts9wifi/tuned-profiles.sha256 \
+          /var/lib/gts9wifi/earlyoom-dropin.sha256
 fi
 glib-compile-schemas %{_datadir}/glib-2.0/schemas >/dev/null 2>&1 || :
 if command -v dconf >/dev/null 2>&1; then
@@ -407,6 +417,8 @@ fi
 %{_userunitdir}/session.slice.d/90-gts9wifi-responsiveness.conf
 %dir %{_unitdir}/irqbalance.service.d
 %{_unitdir}/irqbalance.service.d/90-gts9wifi-efficiency.conf
+%dir %{_unitdir}/earlyoom.service.d
+%{_unitdir}/earlyoom.service.d/90-gts9wifi.conf
 %dir %{_unitdir}/system.slice.d
 %{_unitdir}/system.slice.d/90-gts9wifi-efficiency.conf
 %{_udevrulesdir}/72-gts9wifi-power-key.rules
@@ -498,6 +510,17 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Fri Jan 01 2027 Lymeeee <mr_xunyu@163.com> - 0.18.39-1
+- zram-generator: raise zram0 from 3686 MiB (lzo-rle) to 7372 MiB (zstd,
+  100% usable RAM) for extra cold-page headroom on 7.2 GiB RAM; keep
+  mem_limit unset to avoid -ENOMEM swap write errors.
+- earlyoom: require and enable earlyoom with a systemd drop-in
+  (90-gts9wifi.conf) tuned for 7.2 GiB RAM + 7372 MiB zram (-m 8,4
+  -s 20,10 -r 3600), anchored --prefer/--avoid comm regexes targeting
+  leaf browser/compiler processes while protecting session/desktop/dnf.
+  Leave systemd-oomd running on its default 80%/20s PSI monitor (no
+  ManagedOOMSwap) as the backstop for unswappable/GPU spikes.
+
 * Wed Dec 30 2026 Lymeeee <mr_xunyu@163.com> - 0.18.38-1
 - Default GNOME locale region (org.gnome.system.locale) to zh_CN.UTF-8 to match
   the rootfs Simplified Chinese default.

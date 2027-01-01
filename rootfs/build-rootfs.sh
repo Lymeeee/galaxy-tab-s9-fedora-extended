@@ -80,7 +80,7 @@ dnf -y --installroot="$rootfs" --releasever="$fedora_release" \
     @core \
     NetworkManager NetworkManager-wifi wpa_supplicant \
     openssh-server openssh-clients \
-    sudo chrony zram-generator python3 \
+    sudo chrony zram-generator earlyoom python3 \
     glibc-langpack-zh \
     bluez bluez-tools \
     qrtr \
