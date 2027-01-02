@@ -1,0 +1,608 @@
+From: Lymeeee <mr_xunyu@163.com>
+Subject: [PATCH] libcamera: soft_simple: motion-gated AF and smooth Planckian AWB
+
+Eliminate autofocus hunting and white-balance colour flashes during
+continuous tablet movement on both front and rear HI1337 cameras:
+
+1. Exposure-invariant 16x12 spatial-grid motion estimator
+   (ipa_context.h, soft_simple.cpp):
+   - Normalize each valid 16x12 awbGrid tile's luminance by the frame
+     mean so global AE changes do not masquerade as camera motion, then
+     compute frame-to-frame tile SAD with fast-attack/smooth-release EMA
+     and dual-threshold hysteresis (isMoving).
+   - Publish motion.score and motion.moving in IPAActiveState before
+     running algorithms so both AWB (front & rear) and AF (rear) share it.
+
+2. Motion-gated, zero-hunting continuous AF (soft_simple.cpp):
+   - Freeze AF while moving and abort any in-flight CAF scan if motion
+     resumes, returning smoothly to the pre-scan position and triggering
+     a single clean local hill-climb once the tablet comes to rest.
+   - Lower VCM slew cap (80 -> 40 steps/frame) and hill/fine steps
+     (48/32 -> 40/24) for smoother transitions; bound flat-curve full
+     coarse fallbacks so blank walls do not trigger repeated sweeps.
+
+3. Smooth, anti-flash Planckian AWB & CCT transitions
+   (awb.{h,cpp}, ccm.cpp, hi1337-gts9u*.yaml):
+   - Never fall back to global grey-world once initialized when neutral
+     Planckian tiles vanish mid-pan; hold the current illuminant instead.
+   - Add dual-threshold AWB lock hysteresis, confidence- and motion-damped
+     convergence (awbEmaAlpha 0.22 -> 0.06, awbMaxStep 0.04 -> 0.015),
+     EMA-smoothed colour temperature, and finer CCM (25 K) / 2D LSC
+     (35 K) update thresholds to remove stepped colour shifts.
+
+---
+diff --git a/src/ipa/simple/algorithms/awb.cpp b/src/ipa/simple/algorithms/awb.cpp
+index 55ce06c..c22f180 100644
+--- a/src/ipa/simple/algorithms/awb.cpp
++++ b/src/ipa/simple/algorithms/awb.cpp
+@@ -34,7 +34,7 @@ int Awb::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
+ 	maxBlueGain_ = static_cast<float>(
+ 		tuningData["maxBlueGain"].get<double>().value_or(4.0));
+ 	emaAlpha_ = std::clamp(static_cast<float>(
+-		tuningData["awbEmaAlpha"].get<double>().value_or(0.22)), 0.05f, 1.0f);
++		tuningData["awbEmaAlpha"].get<double>().value_or(0.06)), 0.01f, 1.0f);
+ 	lscK1_ = static_cast<float>(
+ 		tuningData["lscK1"].get<double>().value_or(0.0));
+ 	lscK2_ = static_cast<float>(
+@@ -48,9 +48,9 @@ int Awb::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
+ 	minRedGain_ = static_cast<float>(
+ 		tuningData["minRedGain"].get<double>().value_or(1.15));
+ 	deadband_ = std::clamp(static_cast<float>(
+-		tuningData["awbDeadband"].get<double>().value_or(0.012)), 0.0f, 0.05f);
++		tuningData["awbDeadband"].get<double>().value_or(0.010)), 0.0f, 0.05f);
+ 	maxStep_ = std::clamp(static_cast<float>(
+-		tuningData["awbMaxStep"].get<double>().value_or(0.04)), 0.005f, 0.25f);
++		tuningData["awbMaxStep"].get<double>().value_or(0.015)), 0.002f, 0.25f);
+ 	ldcEnabled_ = tuningData["ldcEnabled"].get<uint32_t>().value_or(0) != 0;
+ 	ldcFx_ = static_cast<float>(
+ 		tuningData["ldcFx"].get<double>().value_or(0.0));
+@@ -259,6 +259,10 @@ int Awb::configure(IPAContext &context,
+ 	auto &gains = context.activeState.awb.gains;
+ 	gains = { { 1.0, 1.0, 1.0 } };
+ 	initialized_ = false;
++	awbLocked_ = false;
++	awbUnlockCount_ = 0;
++	smoothedCt_ = 5000.0f;
++	ctInitialized_ = false;
+ 	lscCacheValid_ = false;
+ 	lastRawRg_ = 0.55f;
+ 	lastRawBg_ = 0.55f;
+@@ -283,8 +287,8 @@ void Awb::prepare(IPAContext &context,
+ 		const float ct = static_cast<float>(context.activeState.awb.temperatureK);
+ 		const float again = static_cast<float>(std::max(context.activeState.agc.again, 1.0));
+ 		if (!lscCacheValid_ ||
+-		    std::abs(ct - lscCachedCt_) >= 100.0f ||
+-		    std::abs(again - lscCachedGain_) >= 0.25f * std::max(lscCachedGain_, 1.0f))
++		    std::abs(ct - lscCachedCt_) >= 35.0f ||
++		    std::abs(again - lscCachedGain_) >= 0.12f * std::max(lscCachedGain_, 1.0f))
+ 			buildLscMesh(ct, again);
+ 
+ 		params->lscMeshValid = lscCacheValid_;
+@@ -334,6 +338,8 @@ void Awb::process(IPAContext &context,
+ 
+ 	float rawR = gwR;
+ 	float rawB = gwB;
++	float planckConf = 1.0f;
++	bool hasValidTarget = true;
+ 
+ 	/*
+ 	 * 16x12 spatial grid Planckian-locus AWB: evaluate each tile's raw (R/G, B/G)
+@@ -341,6 +347,10 @@ void Awb::process(IPAContext &context,
+ 	 * Neutral surfaces (white/grey walls, paper, clouds, neutral highlights) lie
+ 	 * near the locus and dominate, while strongly coloured objects (wood desks,
+ 	 * foliage, skin) are smoothly suppressed.
++	 *
++	 * Once initialized, never fall back to global grey-world when neutral tiles
++	 * temporarily vanish (e.g. panning across a coloured desk or monitor): hold
++	 * the current illuminant instead of yanking white balance.
+ 	 */
+ 	if (refPoints_.size() >= 2) {
+ 		constexpr float kSigma = 0.085f;
+@@ -390,13 +400,24 @@ void Awb::process(IPAContext &context,
+ 		if (wSum > 1.0) {
+ 			float pRg = static_cast<float>(wRg / wSum);
+ 			float pBg = static_cast<float>(wBg / wSum);
+-			lastRawRg_ = initialized_ ? (lastRawRg_ * 0.8f + pRg * 0.2f) : pRg;
+-			lastRawBg_ = initialized_ ? (lastRawBg_ * 0.8f + pBg * 0.2f) : pBg;
++			planckConf = std::clamp(static_cast<float>(wSum / (wSum + 45.0)), 0.0f, 1.0f);
++			float priorAlpha = initialized_ ? (0.06f * planckConf) : 1.0f;
++			lastRawRg_ += priorAlpha * (pRg - lastRawRg_);
++			lastRawBg_ += priorAlpha * (pBg - lastRawBg_);
+ 			float planckR = std::clamp(1.0f / std::max(pRg, 0.15f), 0.6f, 4.0f);
+ 			float planckB = std::clamp(1.0f / std::max(pBg, 0.15f), 0.6f, 4.0f);
+-			float conf = std::clamp(static_cast<float>(wSum / (wSum + 40.0)), 0.0f, 0.90f);
+-			rawR = gwR * (1.0f - conf) + planckR * conf;
+-			rawB = gwB * (1.0f - conf) + planckB * conf;
++			if (!initialized_) {
++				rawR = gwR * (1.0f - planckConf) + planckR * planckConf;
++				rawB = gwB * (1.0f - planckConf) + planckB * planckConf;
++			} else if (wSum < 8.0) {
++				hasValidTarget = false;
++			} else {
++				rawR = planckR;
++				rawB = planckB;
++			}
++		} else if (initialized_) {
++			planckConf = 0.0f;
++			hasValidTarget = false;
+ 		}
+ 	}
+ 
+@@ -414,35 +435,74 @@ void Awb::process(IPAContext &context,
+ 	if (!initialized_) {
+ 		gains = { { targetR, 1.0f, targetB } };
+ 		initialized_ = true;
+-	} else {
++	} else if (hasValidTarget) {
+ 		float curR = gains.r();
+ 		float curB = gains.b();
+ 		float relR = std::abs(targetR - curR) / std::max(curR, 0.1f);
+ 		float relB = std::abs(targetB - curB) / std::max(curB, 0.1f);
++		float relMax = std::max(relR, relB);
++
++		/*
++		 * Dual-threshold hysteresis lock eliminates boundary chatter in steady
++		 * scenes while remaining responsive to genuine lighting transitions.
++		 */
++		const float lockIn = deadband_;
++		const float lockOut = std::max(deadband_ * 2.2f, 0.018f);
++		constexpr float kFastUnlock = 0.08f;
++
++		if (awbLocked_) {
++			if (relMax <= lockOut) {
++				awbUnlockCount_ = 0;
++			} else if (relMax < kFastUnlock && ++awbUnlockCount_ < 3) {
++				/* Wait for sustained deviation before unlocking. */
++			} else {
++				awbLocked_ = false;
++				awbUnlockCount_ = 0;
++			}
++		} else if (relMax <= lockIn) {
++			awbLocked_ = true;
++			awbUnlockCount_ = 0;
++		}
+ 
+-		/* Hysteresis deadband kills subtle breathing/flicker in steady lighting. */
+-		if (relR > deadband_ || relB > deadband_) {
+-			float nextR = curR + (targetR - curR) * emaAlpha_;
+-			float nextB = curB + (targetB - curB) * emaAlpha_;
++		if (!awbLocked_) {
++			const bool moving = context.activeState.motion.moving;
++			const float motionScore = context.activeState.motion.score;
++			const float motionDamp = moving
++				? 0.30f
++				: std::clamp(1.0f - motionScore * 6.0f, 0.45f, 1.0f);
++			const float confScale = (refPoints_.size() >= 2)
++				? std::clamp(planckConf, 0.20f, 1.0f)
++				: 1.0f;
++			const float effAlpha = emaAlpha_ * motionDamp * confScale;
++			const float effMaxStep = maxStep_ * (moving ? 0.50f : 1.0f);
++
++			float nextR = curR + (targetR - curR) * effAlpha;
++			float nextB = curB + (targetB - curB) * effAlpha;
+ 			/* Per-frame relative slew cap prevents sudden colour flashes. */
+-			float maxDR = curR * maxStep_;
+-			float maxDB = curB * maxStep_;
++			float maxDR = curR * effMaxStep;
++			float maxDB = curB * effMaxStep;
+ 			nextR = std::clamp(nextR, curR - maxDR, curR + maxDR);
+ 			nextB = std::clamp(nextB, curB - maxDB, curB + maxDB);
+ 			gains = { { nextR, 1.0f, nextB } };
+ 		}
+ 	}
+ 
++	float estCt = 5000.0f;
+ 	if (refPoints_.size() >= 2) {
+-		float estCt = 5000.0f;
+ 		planckianDistanceSq(1.0f / std::max(gains.r(), 0.25f),
+ 				    1.0f / std::max(gains.b(), 0.25f),
+ 				    &estCt);
+-		context.activeState.awb.temperatureK = static_cast<unsigned int>(std::lround(estCt));
+ 	} else {
+ 		RGB<double> rgbGains{ { 1 / gains.r(), 1 / gains.g(), 1 / gains.b() } };
+-		context.activeState.awb.temperatureK = estimateCCT(rgbGains);
++		estCt = static_cast<float>(estimateCCT(rgbGains));
++	}
++	if (!ctInitialized_) {
++		smoothedCt_ = estCt;
++		ctInitialized_ = true;
++	} else {
++		smoothedCt_ += 0.12f * (estCt - smoothedCt_);
+ 	}
++	context.activeState.awb.temperatureK = static_cast<unsigned int>(std::lround(smoothedCt_));
+ 	metadata.set(controls::ColourTemperature, context.activeState.awb.temperatureK);
+ 
+ 	LOG(IPASoftAwb, Debug)
+diff --git a/src/ipa/simple/algorithms/awb.h b/src/ipa/simple/algorithms/awb.h
+index b038a53..08b10da 100644
+--- a/src/ipa/simple/algorithms/awb.h
++++ b/src/ipa/simple/algorithms/awb.h
+@@ -56,16 +56,20 @@ private:
+ 	float rGainScale_ = 1.0f;
+ 	float bGainScale_ = 1.0f;
+ 	float maxBlueGain_ = 4.0f;
+-	float emaAlpha_ = 0.22f;
++	float emaAlpha_ = 0.06f;
+ 	bool initialized_ = false;
++	bool awbLocked_ = false;
++	unsigned int awbUnlockCount_ = 0;
++	float smoothedCt_ = 5000.0f;
++	bool ctInitialized_ = false;
+ 	float lscK1_ = 0.0f;
+ 	float lscK2_ = 0.0f;
+ 	float lscMaxGain_ = 1.0f;
+ 	float lscMaxLumaGain_ = 1.85f;
+ 	float minRbProduct_ = 2.75f;
+ 	float minRedGain_ = 1.15f;
+-	float deadband_ = 0.012f;
+-	float maxStep_ = 0.04f;
++	float deadband_ = 0.010f;
++	float maxStep_ = 0.015f;
+ 	float lastRawRg_ = 0.55f;
+ 	float lastRawBg_ = 0.55f;
+ 	bool ldcEnabled_ = false;
+diff --git a/src/ipa/simple/algorithms/ccm.cpp b/src/ipa/simple/algorithms/ccm.cpp
+index a8cee2d..348a608 100644
+--- a/src/ipa/simple/algorithms/ccm.cpp
++++ b/src/ipa/simple/algorithms/ccm.cpp
+@@ -20,7 +20,7 @@
+ 
+ namespace {
+ 
+-constexpr unsigned int kTemperatureThreshold = 100;
++constexpr unsigned int kTemperatureThreshold = 25;
+ 
+ }
+ 
+diff --git a/src/ipa/simple/data/hi1337-gts9u-front.yaml b/src/ipa/simple/data/hi1337-gts9u-front.yaml
+index 54bf646..63da17d 100644
+--- a/src/ipa/simple/data/hi1337-gts9u-front.yaml
++++ b/src/ipa/simple/data/hi1337-gts9u-front.yaml
+@@ -6,7 +6,9 @@ algorithms:
+   - BlackLevel:
+   - Awb:
+       algorithm: grey
+-      awbEmaAlpha: 0.22
++      awbEmaAlpha: 0.06
++      awbDeadband: 0.010
++      awbMaxStep: 0.015
+       rGainScale: 1.02
+       bGainScale: 0.95
+       maxBlueGain: 2.4
+diff --git a/src/ipa/simple/data/hi1337-gts9u-rear.yaml b/src/ipa/simple/data/hi1337-gts9u-rear.yaml
+index 4e063c7..bd9effd 100644
+--- a/src/ipa/simple/data/hi1337-gts9u-rear.yaml
++++ b/src/ipa/simple/data/hi1337-gts9u-rear.yaml
+@@ -6,7 +6,9 @@ algorithms:
+   - BlackLevel:
+   - Awb:
+       algorithm: grey
+-      awbEmaAlpha: 0.22
++      awbEmaAlpha: 0.06
++      awbDeadband: 0.010
++      awbMaxStep: 0.015
+       rGainScale: 1.02
+       bGainScale: 0.96
+       maxBlueGain: 2.4
+diff --git a/src/ipa/simple/data/hi1337-gts9u.yaml b/src/ipa/simple/data/hi1337-gts9u.yaml
+index 4e063c7..bd9effd 100644
+--- a/src/ipa/simple/data/hi1337-gts9u.yaml
++++ b/src/ipa/simple/data/hi1337-gts9u.yaml
+@@ -6,7 +6,9 @@ algorithms:
+   - BlackLevel:
+   - Awb:
+       algorithm: grey
+-      awbEmaAlpha: 0.22
++      awbEmaAlpha: 0.06
++      awbDeadband: 0.010
++      awbMaxStep: 0.015
+       rGainScale: 1.02
+       bGainScale: 0.96
+       maxBlueGain: 2.4
+diff --git a/src/ipa/simple/ipa_context.h b/src/ipa/simple/ipa_context.h
+index f2d5d62..dcbf8e4 100644
+--- a/src/ipa/simple/ipa_context.h
++++ b/src/ipa/simple/ipa_context.h
+@@ -54,6 +54,11 @@ struct IPAActiveState {
+ 		unsigned int temperatureK;
+ 	} awb;
+ 
++	struct {
++		float score;
++		bool moving;
++	} motion;
++
+ 	Matrix<float, 3, 3> combinedMatrix;
+ 
+ 	struct {
+diff --git a/src/ipa/simple/soft_simple.cpp b/src/ipa/simple/soft_simple.cpp
+index a84ae9a..8451a64 100644
+--- a/src/ipa/simple/soft_simple.cpp
++++ b/src/ipa/simple/soft_simple.cpp
+@@ -79,6 +79,7 @@ protected:
+ 
+ private:
+ 	void updateExposure(double exposureMSV);
++	void updateMotionState();
+ 	void startFocusScan(bool retry = false, bool fullSweep = false);
+ 	std::optional<int32_t> processFocusStats(uint64_t score);
+ 
+@@ -141,22 +142,33 @@ private:
+ 	uint64_t afHillPrevScore_ = 0;
+ 	std::array<uint64_t, 5> afFineScores_{};
+ 
++	std::array<float, SwIspStats::kGridCells> prevGridLuma_{};
++	std::array<bool, SwIspStats::kGridCells> prevGridValid_{};
++	bool motionPrevValid_ = false;
++	float motionScore_ = 0.0f;
++	bool isMoving_ = false;
++	unsigned int motionStillFrames_ = 0;
++
++	bool afMovedWhileLocked_ = false;
++	unsigned int afStillAfterMoveFrames_ = 0;
++	int32_t afPreScanPos_ = 300;
++
+ 	/*
+-	 * Quiet, stable 2D contrast CAF for DW9808 VCM:
++	 * Quiet, motion-gated 2D contrast CAF for DW9808 VCM:
+ 	 * - Safe non-slam mechanical range [180..820] around Samsung park 300
+-	 * - Per-frame slew-rate ramp (<= 80 steps/frame) eliminates VCM clicks
+-	 * - 3-frame settle matches real pipeline+VCM latency (~100 ms)
+-	 * - EMA-smoothed FoM & scene-change triggers + 1.5 s post-lock cooldown
++	 * - Per-frame slew-rate ramp (<= 40 steps/frame) for smooth focus transitions
++	 * - 16x12 spatial-grid motion gating freezes lens while panning and
++	 *   aborts in-flight CAF scans if motion resumes, refocusing cleanly on stop
+ 	 */
+ 	static constexpr int32_t kAfMinPos = 180;
+ 	static constexpr int32_t kAfMaxPos = 820;
+ 	static constexpr int32_t kAfRestPos = 300;
+-	static constexpr int32_t kAfMaxSlewPerFrame = 80;
++	static constexpr int32_t kAfMaxSlewPerFrame = 40;
+ 	static constexpr unsigned int kAfSettleFrames = 3;
+ 	static constexpr unsigned int kAfLockCooldownFrames = 45;
+ 	static constexpr unsigned int kAfProbeInterval = 900;
+-	static constexpr int32_t kAfHillStep = 48;
+-	static constexpr int32_t kAfFineStep = 32;
++	static constexpr int32_t kAfHillStep = 40;
++	static constexpr int32_t kAfFineStep = 24;
+ 	static constexpr unsigned int kAfMaxHillSteps = 10;
+ 
+ 	/* Local parameter storage */
+@@ -347,6 +359,13 @@ int IPASoftSimple::configure(const IPAConfigInfo &configInfo)
+ 			return ret;
+ 	}
+ 
++	prevGridLuma_.fill(0.0f);
++	prevGridValid_.fill(false);
++	motionPrevValid_ = false;
++	motionScore_ = 0.0f;
++	isMoving_ = false;
++	motionStillFrames_ = 0;
++
+ 	if (hasFocus_) {
+ 		afWarmupFrames_ = 10;
+ 		afDeferredStart_ = true;
+@@ -355,9 +374,12 @@ int IPASoftSimple::configure(const IPAConfigInfo &configInfo)
+ 		afCmdPosition_ = kAfRestPos;
+ 		afTargetPosition_ = kAfRestPos;
+ 		afBestPosition_ = kAfRestPos;
++		afPreScanPos_ = kAfRestPos;
+ 		afSceneChanged_ = false;
+ 		afSceneDiffFrames_ = 0;
+ 		afSceneStableFrames_ = 0;
++		afMovedWhileLocked_ = false;
++		afStillAfterMoveFrames_ = 0;
+ 		afLockCooldown_ = 0;
+ 		afScoreEma_ = 0.0;
+ 		afSceneLumaEma_ = 0.0;
+@@ -448,6 +470,89 @@ void IPASoftSimple::computeParams(const uint32_t frame)
+ 	setIspParams.emit();
+ }
+ 
++void IPASoftSimple::updateMotionState()
++{
++	if (!stats_ || !stats_->valid) {
++		context_.activeState.motion.score = motionScore_;
++		context_.activeState.motion.moving = isMoving_;
++		return;
++	}
++
++	const double bl = static_cast<double>(context_.activeState.blc.level);
++	std::array<float, SwIspStats::kGridCells> curLuma{};
++	std::array<bool, SwIspStats::kGridCells> curValid{};
++	double sumG = 0.0;
++	unsigned int validCount = 0;
++
++	for (unsigned int i = 0; i < SwIspStats::kGridCells; i++) {
++		const auto &cell = stats_->awbGrid[i];
++		if (cell.samples < 8)
++			continue;
++		double g = static_cast<double>(cell.sumG) / static_cast<double>(cell.samples) - bl;
++		if (g < 6.0)
++			continue;
++		curLuma[i] = static_cast<float>(g);
++		curValid[i] = true;
++		sumG += g;
++		validCount++;
++	}
++
++	if (validCount < 16) {
++		context_.activeState.motion.score = motionScore_;
++		context_.activeState.motion.moving = isMoving_;
++		return;
++	}
++
++	/*
++	 * Normalize each tile's luminance by the frame mean so global AE
++	 * exposure/gain adjustments do not masquerade as camera motion.
++	 */
++	const float invMean = 1.0f / static_cast<float>(std::max(sumG / validCount, 12.0));
++	for (unsigned int i = 0; i < SwIspStats::kGridCells; i++) {
++		if (curValid[i])
++			curLuma[i] *= invMean;
++	}
++
++	if (motionPrevValid_) {
++		float sad = 0.0f;
++		unsigned int pairs = 0;
++		for (unsigned int i = 0; i < SwIspStats::kGridCells; i++) {
++			if (curValid[i] && prevGridValid_[i]) {
++				sad += std::abs(curLuma[i] - prevGridLuma_[i]);
++				pairs++;
++			}
++		}
++		if (pairs >= 16) {
++			float rawMotion = sad / static_cast<float>(pairs);
++			/* Fast attack on motion onset, smooth decay when settling. */
++			float alpha = (rawMotion > motionScore_) ? 0.55f : 0.25f;
++			motionScore_ += alpha * (rawMotion - motionScore_);
++
++			if (!isMoving_) {
++				if (motionScore_ > 0.055f) {
++					isMoving_ = true;
++					motionStillFrames_ = 0;
++				}
++			} else {
++				if (motionScore_ < 0.030f) {
++					if (++motionStillFrames_ >= 6) {
++						isMoving_ = false;
++						motionStillFrames_ = 0;
++					}
++				} else {
++					motionStillFrames_ = 0;
++				}
++			}
++		}
++	}
++
++	prevGridLuma_ = curLuma;
++	prevGridValid_ = curValid;
++	motionPrevValid_ = true;
++	context_.activeState.motion.score = motionScore_;
++	context_.activeState.motion.moving = isMoving_;
++}
++
+ void IPASoftSimple::processStats(const uint32_t frame,
+ 				 [[maybe_unused]] const uint32_t bufferId,
+ 				 const ControlList &sensorControls)
+@@ -459,6 +564,8 @@ void IPASoftSimple::processStats(const uint32_t frame,
+ 	int32_t again = sensorControls.get(V4L2_CID_ANALOGUE_GAIN).get<int32_t>();
+ 	frameContext.sensor.gain = camHelper_ ? camHelper_->gain(again) : again;
+ 
++	updateMotionState();
++
+ 	ControlList metadata(controls::controls);
+ 	for (const auto &algo : algorithms())
+ 		algo->process(context_, frame, frameContext, stats_, metadata);
+@@ -498,12 +605,30 @@ void IPASoftSimple::processStats(const uint32_t frame,
+ 		if (afManualPending_) {
+ 			afTargetPosition_ = *afManualPending_;
+ 			afManualPending_.reset();
++		} else if (afMode_ == controls::AfModeContinuous && isMoving_ &&
++			   afPhase_ != AfPhase::Idle && afPhase_ != AfPhase::Locked) {
++			/*
++			 * Abort in-flight CAF scan if the tablet starts moving again:
++			 * contrast AF across moving scenes compares different subjects
++			 * and causes focus hunting. Hold prior focus until still.
++			 */
++			afPhase_ = AfPhase::Locked;
++			afPosition_ = afPreScanPos_;
++			afTargetPosition_ = afPreScanPos_;
++			afMovedWhileLocked_ = true;
++			afStillAfterMoveFrames_ = 0;
++			afLockCooldown_ = 15;
++			afDropStats_ = 0;
++			afSceneDiffFrames_ = 0;
++			afSceneChanged_ = false;
++			afSceneStableFrames_ = 0;
++			afSettleStats_ = kAfSettleFrames;
+ 		} else if (afCmdPosition_ != afTargetPosition_) {
+ 			/* Soft-ramp in progress: hold AF state machine until lens arrives. */
+ 			afSettleStats_ = kAfSettleFrames;
+ 		} else if (stats_->valid) {
+ 			if (afDeferredStart_) {
+-				if (context_.activeState.agc.converged || afWarmupFrames_ == 0) {
++				if ((!isMoving_ && context_.activeState.agc.converged) || afWarmupFrames_ == 0) {
+ 					afDeferredStart_ = false;
+ 					/* Start quietly with local hill-climb from Samsung rest pos 300. */
+ 					startFocusScan(false, false);
+@@ -522,6 +647,25 @@ void IPASoftSimple::processStats(const uint32_t frame,
+ 					afSceneBGEma_ = sceneBG;
+ 					afPrevSceneLuma_ = sceneLuma;
+ 					afSceneDiffFrames_ = 0;
++				} else if (isMoving_) {
++					/* Freeze AF while panning; mark for a single clean refocus once still. */
++					afMovedWhileLocked_ = true;
++					afStillAfterMoveFrames_ = 0;
++					afDropStats_ = 0;
++					afSceneDiffFrames_ = 0;
++					afSceneChanged_ = false;
++					afSceneStableFrames_ = 0;
++					afPrevSceneLuma_ = sceneLuma;
++				} else if (afMovedWhileLocked_) {
++					afStillAfterMoveFrames_++;
++					afPrevSceneLuma_ = sceneLuma;
++					if (afStillAfterMoveFrames_ >= 6 &&
++					    (expStable || afStillAfterMoveFrames_ >= 18)) {
++						afMovedWhileLocked_ = false;
++						afStillAfterMoveFrames_ = 0;
++						afLockCooldown_ = 0;
++						startFocusScan(false, false);
++					}
+ 				} else if (expStable && afLockCooldown_ == 0) {
+ 					afSceneLumaEma_ += 0.25 * (sceneLuma - afSceneLumaEma_);
+ 					afSceneRGEma_ += 0.25 * (sceneRG - afSceneRGEma_);
+@@ -568,7 +712,7 @@ void IPASoftSimple::processStats(const uint32_t frame,
+ 					afDropStats_ = 0;
+ 				}
+ 			}
+-			if (afPhase_ != AfPhase::Locked || expStable) {
++			if (afPhase_ != AfPhase::Locked || (expStable && !isMoving_ && !afMovedWhileLocked_)) {
+ 				if (std::optional<int32_t> nextTarget = processFocusStats(score))
+ 					afTargetPosition_ = *nextTarget;
+ 			}
+@@ -615,12 +759,15 @@ void IPASoftSimple::startFocusScan(bool retry, bool fullSweep)
+ {
+ 	if (!retry)
+ 		afFailedScans_ = 0;
++	afPreScanPos_ = std::clamp(afCmdPosition_, kAfMinPos, kAfMaxPos);
+ 	afState_ = controls::AfStateScanning;
+ 	afLockedStats_ = 0;
+ 	afDropStats_ = 0;
+ 	afSceneDiffFrames_ = 0;
+ 	afSceneChanged_ = false;
+ 	afSceneStableFrames_ = 0;
++	afMovedWhileLocked_ = false;
++	afStillAfterMoveFrames_ = 0;
+ 	afCoarseDeclines_ = 0;
+ 	afBestScore_ = 0;
+ 	afMinScore_ = std::numeric_limits<uint64_t>::max();
+@@ -749,10 +896,25 @@ std::optional<int32_t> IPASoftSimple::processFocusStats(uint64_t score)
+ 			return afPosition_;
+ 		}
+ 
+-		/* If local hill-climbing saw a flat or weak curve, run a safe coarse sweep. */
++		/* If local hill-climbing saw a flat or weak curve, run at most one safe coarse sweep. */
+ 		if (afBestScore_ <= afMinScore_ + afMinScore_ / 8) {
+-			startFocusScan(true, true);
+-			return std::nullopt;
++			if (afFailedScans_ < 1) {
++				startFocusScan(true, true);
++				return std::nullopt;
++			}
++			afFailedScans_++;
++			afPhase_ = AfPhase::Locked;
++			afState_ = controls::AfStateFailed;
++			afLockedScore_ = afBestScore_;
++			afScoreEma_ = 0.0;
++			afLockedLuma_ = 0.0;
++			afSceneDiffFrames_ = 0;
++			afLockCooldown_ = kAfLockCooldownFrames;
++			afLockedStats_ = 0;
++			afDropStats_ = 0;
++			afPosition_ = afPreScanPos_;
++			afSettleStats_ = kAfSettleFrames;
++			return afPosition_;
+ 		}
+ 
+ 		afPhase_ = AfPhase::Fine;
