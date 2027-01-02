@@ -13,6 +13,7 @@ use std::time::Duration;
 pub const STATE_DIR: &str = "/var/lib/gts9wifi";
 pub const CHARGE_LIMIT_FILE: &str = "/var/lib/gts9wifi/charge-limit";
 pub const CHARGE_BYPASS_LATCH: &str = "/var/lib/gts9wifi/charge-full-bypass.latched";
+pub const THERMAL_BYPASS_LATCH: &str = "/var/lib/gts9wifi/thermal-bypass.latched";
 pub const END_THR_NODE: &str = "/sys/class/power_supply/sm5714-battery/charge_control_end_threshold";
 pub const START_THR_NODE: &str =
     "/sys/class/power_supply/sm5714-battery/charge_control_start_threshold";
@@ -98,8 +99,10 @@ pub fn write_charge_limit_nodes(root: &SysRoot, raw: &str) -> io::Result<&'stati
     root.write_line(START_THR_NODE, &start_pct.to_string())?;
 
     if canon != "off" {
-        if let Some(node) = charge_bypass_node(root) {
-            let _ = root.write_line(&node, "0");
+        if !root.exists(THERMAL_BYPASS_LATCH) {
+            if let Some(node) = charge_bypass_node(root) {
+                let _ = root.write_line(&node, "0");
+            }
         }
         let _ = root.remove_file(CHARGE_BYPASS_LATCH);
     }

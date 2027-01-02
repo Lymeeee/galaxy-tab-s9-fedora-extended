@@ -1,5 +1,7 @@
 use crate::sys::fs::SysRoot;
-use crate::system::controls::{charge_bypass_node, CHARGE_BYPASS_LATCH, END_THR_NODE, STATE_DIR};
+use crate::system::controls::{
+    charge_bypass_node, CHARGE_BYPASS_LATCH, END_THR_NODE, STATE_DIR, THERMAL_BYPASS_LATCH,
+};
 use std::fs;
 
 pub const BOOT_ID_NODE: &str = "/proc/sys/kernel/random/boot_id";
@@ -32,10 +34,15 @@ pub fn evaluate_charge_guard(root: &SysRoot) {
 
     let boot_id = root.read_trimmed(BOOT_ID_NODE).unwrap_or_default();
 
-    // Clear stale latch from a previous boot.
+    // Clear stale latches from a previous boot.
     if let Some(latched_id) = root.read_trimmed(CHARGE_BYPASS_LATCH) {
         if !boot_id.is_empty() && latched_id != boot_id {
             let _ = root.remove_file(CHARGE_BYPASS_LATCH);
+        }
+    }
+    if let Some(latched_id) = root.read_trimmed(THERMAL_BYPASS_LATCH) {
+        if !boot_id.is_empty() && latched_id != boot_id {
+            let _ = root.remove_file(THERMAL_BYPASS_LATCH);
         }
     }
 
@@ -46,13 +53,19 @@ pub fn evaluate_charge_guard(root: &SysRoot) {
         .and_then(|n| root.read_i64(n))
         .unwrap_or(0);
     let has_latch = root.exists(CHARGE_BYPASS_LATCH);
+    let thermal_bypass = root.exists(THERMAL_BYPASS_LATCH);
 
     if end_thr < 100 {
-        if has_latch || bypass == 1 {
-            if let Some(ref node) = bypass_node {
-                let _ = root.write_line(node, "0");
+        if has_latch || (bypass == 1 && !(thermal_bypass && online == 1)) {
+            if !(thermal_bypass && online == 1) {
+                if let Some(ref node) = bypass_node {
+                    let _ = root.write_line(node, "0");
+                }
             }
             let _ = root.remove_file(CHARGE_BYPASS_LATCH);
+        }
+        if online != 1 && thermal_bypass {
+            let _ = root.remove_file(THERMAL_BYPASS_LATCH);
         }
         return;
     }
@@ -61,6 +74,14 @@ pub fn evaluate_charge_guard(root: &SysRoot) {
     let status = root.read_trimmed(BAT_STATUS_NODE).unwrap_or_default();
 
     if online != 1 {
+        if thermal_bypass {
+            let _ = root.remove_file(THERMAL_BYPASS_LATCH);
+            if !has_latch {
+                if let Some(ref node) = bypass_node {
+                    let _ = root.write_line(node, "0");
+                }
+            }
+        }
         if has_latch && cap <= 95 {
             if let Some(ref node) = bypass_node {
                 let _ = root.write_line(node, "0");
@@ -79,8 +100,10 @@ pub fn evaluate_charge_guard(root: &SysRoot) {
         let _ = root.ensure_dir(STATE_DIR, 0o775, Some("video"));
         let _ = root.atomic_write(CHARGE_BYPASS_LATCH, &format!("{boot_id}\n"), 0o664, Some("video"));
     } else if cap <= 95 && has_latch {
-        if let Some(ref node) = bypass_node {
-            let _ = root.write_line(node, "0");
+        if !thermal_bypass {
+            if let Some(ref node) = bypass_node {
+                let _ = root.write_line(node, "0");
+            }
         }
         let _ = root.remove_file(CHARGE_BYPASS_LATCH);
     }

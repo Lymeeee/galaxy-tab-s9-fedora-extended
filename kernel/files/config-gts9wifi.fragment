@@ -367,3 +367,11 @@ CONFIG_INPUT_GPIO_VIBRA=m
 
 # Expose PM8550 rear LED flash to V4L2/libcamera as well as sysfs LED class.
 CONFIG_V4L2_FLASH_LED_CLASS=m
+
+# TCP BBR congestion control + Fair Queue (fq) pacing for lower latency and
+# steadier throughput over Wi-Fi 6E (paired with /etc/sysctl.d/99-gts9wifi-net.conf).
+CONFIG_TCP_CONG_ADVANCED=y
+CONFIG_TCP_CONG_CUBIC=y
+CONFIG_TCP_CONG_BBR=y
+CONFIG_NET_SCH_FQ=y
+CONFIG_NET_SCH_FQ_CODEL=y

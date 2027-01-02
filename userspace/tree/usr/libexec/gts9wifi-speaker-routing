@@ -7,20 +7,24 @@ set -eu
 ORIENT="${1:-normal}"
 case "$ORIENT" in
     normal|0)
-        # Landscape, camera top: FL+RL on Left, FR+RR on Right.
+        # Landscape, camera top: FL+RL on Left, FR+RR on Right; Mic DMIC1(L)/DMIC5(R).
         FL_SLOT=ASP_RX1; RL_SLOT=ASP_RX1; FR_SLOT=ASP_RX2; RR_SLOT=ASP_RX2
+        MIC_L=DMIC1; MIC_R=DMIC5
         ;;
     bottom-up|180)
-        # Inverted landscape, camera bottom: FR+RR on Left, FL+RL on Right.
+        # Inverted landscape, camera bottom: FR+RR on Left, FL+RL on Right; swap Mic L/R.
         FL_SLOT=ASP_RX2; RL_SLOT=ASP_RX2; FR_SLOT=ASP_RX1; RR_SLOT=ASP_RX1
+        MIC_L=DMIC5; MIC_R=DMIC1
         ;;
     left-up|90)
         # Portrait CCW (camera on left edge): FL+FR on Left, RL+RR on Right.
         FL_SLOT=ASP_RX1; FR_SLOT=ASP_RX1; RL_SLOT=ASP_RX2; RR_SLOT=ASP_RX2
+        MIC_L=DMIC5; MIC_R=DMIC1
         ;;
     right-up|270)
         # Portrait CW (camera on right edge): RL+RR on Left, FL+FR on Right.
         FL_SLOT=ASP_RX2; FR_SLOT=ASP_RX2; RL_SLOT=ASP_RX1; RR_SLOT=ASP_RX1
+        MIC_L=DMIC1; MIC_R=DMIC5
         ;;
     *)
         echo "usage: gts9wifi-speaker-routing [normal|bottom-up|left-up|right-up]" >&2
@@ -43,6 +47,11 @@ if [ -z "$CARD" ]; then
     CARD="$(aplay -l 2>/dev/null | sed -n 's/^card \([0-9][0-9]*\): .*\[Samsung-Galaxy-Tab-S9\].*/\1/p' | head -n 1)"
 fi
 [ -n "$CARD" ] || exit 0
+
+# Keep built-in stereo DMIC routing aligned with screen orientation even when
+# built-in speakers are disabled.
+amixer -c "$CARD" cset name='VA DMIC MUX0' "$MIC_L" >/dev/null 2>&1 || true
+amixer -c "$CARD" cset name='VA DMIC MUX1' "$MIC_R" >/dev/null 2>&1 || true
 
 # Respect user-configured built-in speaker lockout: keep hardware amps and
 # MI2S mixer off without re-enabling speaker routing on boot/alsa-restore/rotation.

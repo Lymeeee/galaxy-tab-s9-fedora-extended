@@ -5,10 +5,12 @@ use crate::system::charge_guard::evaluate_charge_guard;
 use crate::system::controls::STATE_DIR;
 use crate::system::dbus_api::{Gts9wifiService, BUS_NAME, OBJECT_PATH};
 use crate::system::hbm_guard::{is_screen_dark, HbmGuardState, HBM_NITS_NODE};
-use crate::system::power::{apply_cgroup_uclamp, get_saved_profile, PowerProfile};
+use crate::system::power::{
+    apply_cgroup_uclamp, get_saved_profile, sync_wifi_powersave, PowerProfile,
+};
 use crate::system::rtc;
 use crate::system::spen_remote::run_spen_remote;
-use crate::system::thermal_guard::ThermalGuardState;
+use crate::system::thermal_guard::{apply_thermal_ipa_policy, ThermalGuardState};
 use crate::system::wifi_regdom::run_wifi_regdom_guard;
 use std::time::Duration;
 use tokio::signal::unix::{signal, SignalKind};
@@ -22,6 +24,8 @@ pub async fn run_daemon(root: SysRoot) -> i32 {
     let saved_prof =
         PowerProfile::parse(&get_saved_profile(&root)).unwrap_or(PowerProfile::Balanced);
     apply_cgroup_uclamp(&root, saved_prof);
+    apply_thermal_ipa_policy(&root);
+    sync_wifi_powersave(&root);
 
     let (uevent_tx, _) = broadcast::channel::<String>(32);
     let (wifi_tx, _) = broadcast::channel::<()>(16);
@@ -62,6 +66,7 @@ pub async fn run_daemon(root: SysRoot) -> i32 {
             tokio::select! {
                 Ok(_) = cg_rx.recv() => {
                     evaluate_charge_guard(&cg_root);
+                    sync_wifi_powersave(&cg_root);
                 }
                 Ok(names) = async {
                     match watcher.as_ref() {

@@ -1,3 +1,3 @@
-# Use mq-deadline and 256 KiB read-ahead on internal UFS LUNs (lower latency
-# and CPU overhead than bfq + 1024 KiB on UFS 3.1/4.0 flash).
-ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="sd[a-z]", KERNELS=="1d84000.ufshc", ATTR{queue/scheduler}="mq-deadline", ATTR{queue/read_ahead_kb}="256"
+# Use the lock-free `none` I/O scheduler and 256 KiB read-ahead on internal
+# UFS LUNs (UFS 3.1/4.0 flash manages its own command queue internally).
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="sd[a-z]", KERNELS=="1d84000.ufshc", ATTR{queue/scheduler}="none", ATTR{queue/read_ahead_kb}="256"

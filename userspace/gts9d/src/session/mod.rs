@@ -160,10 +160,6 @@ async fn query_dsi_orientation(sess_conn: &Connection) -> Option<&'static str> {
 }
 
 fn apply_speaker_orientation(orient: &'static str, last: &mut Option<&'static str>) {
-    if std::path::Path::new("/etc/gts9wifi/speaker-disabled").exists() {
-        *last = None;
-        return;
-    }
     if *last == Some(orient) {
         return;
     }

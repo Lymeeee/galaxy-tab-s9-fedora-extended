@@ -50,6 +50,8 @@ CAMERA_AUTO_FLASH_CONF = '/var/lib/gts9wifi/camera-auto-flash'
 CAMERA_FRONT_YAML = '/usr/share/libcamera/ipa/simple/hi1337-gts9u-front.yaml'
 SPEAKER_PROTECTION_CONF = '/var/lib/gts9wifi/speaker-protection'
 SPEAKER_DISABLED_FLAG = '/etc/gts9wifi/speaker-disabled'
+MIC_AEC_CONF = '/var/lib/gts9wifi/mic-aec'
+MIC_AEC_FLAG = '/etc/pipewire/pipewire.conf.d/91-gts9wifi-mic-aec-on.conf'
 WIFI_REGDOM_CONF = '/var/lib/gts9wifi/wifi-regdom'
 WIFI_REGDOM_PRESETS = [
     ('auto', '自动（跟随路由器 802.11d）'),
@@ -1083,6 +1085,55 @@ class Settings(Adw.Application):
 
         spk_off_row.connect('notify::active', on_spk_off_toggled)
         page.add(group)
+
+        mic_group = Adw.PreferencesGroup(title='麦克风')
+        mic_aec_on = os.path.exists(MIC_AEC_FLAG) or (
+            (read(MIC_AEC_CONF) or '0').strip().lower() in ('1', 'true', 'on')
+        )
+        mic_aec_row = Adw.SwitchRow(
+            title='通话降噪与回声消除（虚拟麦克风）',
+            subtitle='通过 PipeWire WebRTC 滤除四扬声器外放回声与环境底噪（默认关闭；开启后播放音频时顶部麦克风图标可能亮起，建议仅通话/会议时开启）。',
+            active=mic_aec_on)
+        mic_aec_guard = {'busy': False}
+
+        def on_mic_aec_toggled(row, _pspec):
+            if mic_aec_guard['busy']:
+                return
+            want = row.get_active()
+            mic_aec_guard['busy'] = True
+            row.set_sensitive(False)
+
+            def worker():
+                r = run(
+                    ['pkexec', HW_TOGGLE, 'mic-aec', '1' if want else '0'],
+                    timeout=30)
+                ok = r is not None and r.returncode == 0
+                restart_ok = True
+                if ok:
+                    pw = run(
+                        ['systemctl', '--user', 'restart', 'pipewire', 'wireplumber'],
+                        timeout=15)
+                    restart_ok = pw is not None and pw.returncode == 0
+                GLib.idle_add(finish, ok, restart_ok)
+
+            def finish(ok, restart_ok):
+                actual = os.path.exists(MIC_AEC_FLAG)
+                mic_aec_guard['busy'] = True
+                row.set_active(actual)
+                mic_aec_guard['busy'] = False
+                row.set_sensitive(True)
+                if not ok:
+                    self.alert('无法切换麦克风降噪与回声消除', '需要 root 授权，请重试。')
+                elif not restart_ok:
+                    self.alert('状态已保存，但音频服务重载失败',
+                               '请尝试在终端运行 systemctl --user restart pipewire wireplumber。')
+                return False
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        mic_aec_row.connect('notify::active', on_mic_aec_toggled)
+        mic_group.add(mic_aec_row)
+        page.add(mic_group)
 
     def add_camera_group(self, page):
         group = Adw.PreferencesGroup(

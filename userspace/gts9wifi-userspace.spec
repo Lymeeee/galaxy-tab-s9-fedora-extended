@@ -1,7 +1,7 @@
 %define debug_package %{nil}
 
 Name:           gts9wifi-userspace
-Version:        0.18.45
+Version:        0.18.46
 Release:        1%{?dist}
 Summary:        Galaxy Tab S9 Wi-Fi device controls, updates and GNOME integration
 License:        MIT and GPL-3.0-only
@@ -285,6 +285,9 @@ fi
 if [ -x %{_libexecdir}/gts9wifi-speaker-routing ]; then
     %{_libexecdir}/gts9wifi-speaker-routing >/dev/null 2>&1 || :
 fi
+if command -v sysctl >/dev/null 2>&1 && [ -f /etc/sysctl.d/99-gts9wifi-net.conf ]; then
+    sysctl -p /etc/sysctl.d/99-gts9wifi-net.conf >/dev/null 2>&1 || :
+fi
 if command -v alsactl >/dev/null 2>&1; then
     alsactl store >/dev/null 2>&1 || :
 fi
@@ -465,6 +468,7 @@ fi
 %config(noreplace) %{_sysconfdir}/NetworkManager/conf.d/90-gts9wifi-powersave.conf
 %config(noreplace) %{_sysconfdir}/systemd/zram-generator.conf.d/10-gts9wifi-zstd.conf
 %config(noreplace) %{_sysconfdir}/sysctl.d/99-gts9wifi-zram.conf
+%config(noreplace) %{_sysconfdir}/sysctl.d/99-gts9wifi-net.conf
 %config(noreplace) %{_sysconfdir}/systemd/logind.conf.d/11-gts9wifi-lid-holdoff.conf
 %dir %{_sysconfdir}/systemd/system/gts9wifi-android-parts.service.d
 %config(noreplace) %{_sysconfdir}/systemd/system/gts9wifi-wait-sensor-proxy.service
@@ -493,6 +497,7 @@ fi
 %{_datadir}/pipewire/pipewire-pulse.conf.d/90-gts9wifi-upmix.conf
 %dir %{_datadir}/pipewire/pipewire.conf.d
 %{_datadir}/pipewire/pipewire.conf.d/90-gts9wifi-speaker-eq.conf
+%{_datadir}/pipewire/pipewire.conf.d/91-gts9wifi-mic-aec.conf
 %dir %{_datadir}/wireplumber
 %dir %{_datadir}/wireplumber/scripts
 %{_datadir}/wireplumber/scripts/gts9wifi-speaker-volume-guard.lua
@@ -510,6 +515,23 @@ fi
 %attr(0755, root, root) %{_prefix}/lib/tuned/profiles/gts9wifi-performance/script.sh
 
 %changelog
+* Sat Jan 02 2027 Lymeeee <mr_xunyu@163.com> - 0.18.46-1
+- PipeWire: add optional WebRTC echo-cancellation/NS/AGC virtual mic
+  (91-gts9wifi-mic-aec.conf, disabled by default so playback-only sessions
+  never trigger the mic-in-use indicator) with toggle in Tab9 Settings and
+  gts9wifi-hardware-toggle.
+- Audio routing: rotate stereo DMIC MUX0/MUX1 with screen orientation in
+  gts9wifi-speaker-routing (even when built-in speakers are locked out).
+- gts9d (power/wifi_regdom/daemon): sync Wi-Fi power_save dynamically on
+  boot, AC plug/unplug, wlan hot-add, and deep-suspend resume (on for
+  battery balanced/powersave, off on AC or performance).
+- gts9d (thermal_guard/charge_guard/power): coordinate charging heat with
+  skin temperature (Tier 1 drops fast_charge, Tier 2+ engages charge_bypass
+  with thermal latch + GPU ceiling cap) and enable kernel power_allocator
+  (IPA) on CPU/GPU thermal zones with cooling devices.
+- Network & Storage: add 99-gts9wifi-net.conf (TCP BBR + fq pacing) and
+  switch internal UFS LUN scheduler from mq-deadline to none.
+
 * Fri Jan 01 2027 Lymeeee <mr_xunyu@163.com> - 0.18.45-1
 - galaxy-tab-extension (systemMonitor): restore left inter-button breathing
   room (margin-left: 14px outside the capsule) so neighboring indicators on

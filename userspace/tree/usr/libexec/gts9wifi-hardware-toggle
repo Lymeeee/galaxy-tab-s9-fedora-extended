@@ -12,6 +12,7 @@
 #   camera-front-ldc <0|1>
 #   speaker-protection <0|1>
 #   speaker-disabled <0|1>
+#   mic-aec <0|1>
 
 set -eu
 
@@ -383,8 +384,32 @@ except BaseException:
 PY
 		;;
 
+	mic-aec)
+		val="${1:-}"
+		case "$val" in
+			0|1) ;;
+			*) echo "mic-aec: value must be 0 or 1" >&2; exit 2 ;;
+		esac
+		install -d -m 0775 -g video /var/lib/gts9wifi 2>/dev/null || mkdir -p /var/lib/gts9wifi
+		printf '%s\n' "$val" > /var/lib/gts9wifi/mic-aec
+		chgrp video /var/lib/gts9wifi/mic-aec 2>/dev/null || true
+		chmod 0664 /var/lib/gts9wifi/mic-aec 2>/dev/null || true
+		if [ "$val" = "1" ]; then
+			install -d -m 0755 /etc/pipewire/pipewire.conf.d
+			cat > /etc/pipewire/pipewire.conf.d/91-gts9wifi-mic-aec-on.conf <<'EOF'
+# Managed by gts9wifi-hardware-toggle: enable WebRTC AEC/NS virtual microphone
+context.properties = {
+    gts9wifi.mic-aec.enabled = true
+}
+EOF
+			chmod 0644 /etc/pipewire/pipewire.conf.d/91-gts9wifi-mic-aec-on.conf
+		else
+			rm -f /etc/pipewire/pipewire.conf.d/91-gts9wifi-mic-aec-on.conf
+		fi
+		;;
+
 	*)
-		echo "usage: gts9wifi-hardware-toggle <flashlight|vibrator|spen-palm|spen-parallax|display-vrr|display-acl|camera-auto-flash|camera-awb|camera-front-ldc|speaker-protection|speaker-disabled> ..." >&2
+		echo "usage: gts9wifi-hardware-toggle <flashlight|vibrator|spen-palm|spen-parallax|display-vrr|display-acl|camera-auto-flash|camera-awb|camera-front-ldc|speaker-protection|speaker-disabled|mic-aec> ..." >&2
 		exit 2
 		;;
 esac

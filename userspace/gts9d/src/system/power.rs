@@ -1,4 +1,5 @@
 use crate::sys::fs::{is_root, SysRoot};
+use crate::system::charge_guard::USB_ONLINE_NODE;
 use std::fs;
 use std::io;
 use std::process::Command;
@@ -177,9 +178,9 @@ pub fn apply_profile(root: &SysRoot, profile: PowerProfile) -> io::Result<()> {
         }
     }
 
-    // 6. Wi-Fi power_save via `iw` (only when operating on real root)
+    // 6. Wi-Fi power_save via `iw` (battery-only for balanced/powersave, off on AC or performance)
     if root.root() == std::path::Path::new("/") {
-        set_wifi_powersave(params.wifi_powersave);
+        set_wifi_powersave(desired_wifi_powersave(root, profile));
     }
 
     // 7. Persist profile
@@ -191,6 +192,23 @@ pub fn apply_profile(root: &SysRoot, profile: PowerProfile) -> io::Result<()> {
         None,
     )?;
     Ok(())
+}
+
+/// Enable Wi-Fi power save only on battery in balanced/powersave profiles.
+/// On AC power or in performance profile, disable PS for zero-jitter streaming.
+pub fn desired_wifi_powersave(root: &SysRoot, profile: PowerProfile) -> bool {
+    let on_ac = root.read_i64(USB_ONLINE_NODE) == Some(1);
+    params_for(profile).wifi_powersave && !on_ac
+}
+
+/// Synchronize live Wi-Fi `power_save` state with the active power profile and
+/// AC attachment (called on boot, charger uevents, wlan hot-add, and resume).
+pub fn sync_wifi_powersave(root: &SysRoot) {
+    if root.root() != std::path::Path::new("/") {
+        return;
+    }
+    let profile = PowerProfile::parse(&get_saved_profile(root)).unwrap_or(PowerProfile::Balanced);
+    set_wifi_powersave(desired_wifi_powersave(root, profile));
 }
 
 fn set_wifi_powersave(on: bool) {
@@ -251,9 +269,9 @@ pub fn apply_cgroup_uclamp(root: &SysRoot, profile: PowerProfile) {
     }
 }
 
-/// Apply CPU frequency caps and boost for a skin thermal tier without altering
-/// GPU devfreq or persisting profile changes.
-/// Tier 0 restores the active profile's normal CPU caps and boost.
+/// Apply CPU/GPU frequency caps and boost for a skin thermal tier without
+/// persisting profile changes.
+/// Tier 0 restores the active profile's normal CPU/GPU caps and boost.
 pub fn apply_cpu_thermal_cap(root: &SysRoot, profile: PowerProfile, tier: u8) {
     let params = params_for(profile);
     let tier_caps: [Option<u64>; 3] = match tier {
@@ -294,6 +312,29 @@ pub fn apply_cpu_thermal_cap(root: &SysRoot, profile: PowerProfile, tier: u8) {
     if root.exists(boost_node) {
         let _ = root.write_line(boost_node, &boost.to_string());
     }
+
+    // Also cap GPU devfreq ceiling at Tier 2/3 and restore cleanly at Tier 0/1.
+    let gpu_cap = match tier {
+        0 | 1 => params.gpu_max,
+        2 => params.gpu_max.min(401_000_000),
+        _ => params.gpu_max.min(295_000_000),
+    };
+    let devfreq_dir = root.path("/sys/class/devfreq");
+    if let Ok(entries) = fs::read_dir(devfreq_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if !(name.contains("gpu") || name.contains("gfx") || name.contains("3d")) {
+                continue;
+            }
+            let node = format!(
+                "/sys/class/devfreq/{}/max_freq",
+                entry.file_name().to_string_lossy()
+            );
+            if root.exists(&node) {
+                let _ = root.write_line(&node, &gpu_cap.to_string());
+            }
+        }
+    }
 }
 
 pub fn run_cli(root: &SysRoot, args: &[String]) -> i32 {
@@ -320,5 +361,32 @@ pub fn run_cli(root: &SysRoot, args: &[String]) -> i32 {
             eprintln!("gts9wifi-power: failed to apply {}: {e}", profile.as_str());
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wifi_powersave_respects_ac_and_profile() {
+        let dir = std::env::temp_dir().join(format!("gts9d-pwr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sys/class/power_supply/sm5714-usb")).unwrap();
+        let root = SysRoot::new(dir);
+
+        // On battery: balanced & powersave enable Wi-Fi PS; performance disables it.
+        root.write_str(USB_ONLINE_NODE, "0\n").unwrap();
+        assert!(desired_wifi_powersave(&root, PowerProfile::Powersave));
+        assert!(desired_wifi_powersave(&root, PowerProfile::Balanced));
+        assert!(!desired_wifi_powersave(&root, PowerProfile::Performance));
+
+        // On AC: always disable Wi-Fi PS for zero-jitter streaming.
+        root.write_str(USB_ONLINE_NODE, "1\n").unwrap();
+        assert!(!desired_wifi_powersave(&root, PowerProfile::Powersave));
+        assert!(!desired_wifi_powersave(&root, PowerProfile::Balanced));
+        assert!(!desired_wifi_powersave(&root, PowerProfile::Performance));
+
+        let _ = fs::remove_dir_all(root.root());
     }
 }

@@ -1,6 +1,7 @@
 use crate::sys::fs::SysRoot;
 use crate::sys::inotify::DirWatcher;
 use crate::system::controls::STATE_DIR;
+use crate::system::power::sync_wifi_powersave;
 use futures_util::StreamExt;
 use std::io;
 use std::process::Command;
@@ -163,6 +164,7 @@ pub async fn run_wifi_regdom_guard(
     }
 
     // Initial boot/start apply (handle ath11k_pci probing slightly after gts9d starts).
+    sync_wifi_powersave(&root);
     if get_saved_regdom(&root) != "auto" {
         for _ in 0..8 {
             if apply_regdom_if_needed(&root, false) {
@@ -172,6 +174,7 @@ pub async fn run_wifi_regdom_guard(
             }
             tokio::time::sleep(Duration::from_millis(750)).await;
         }
+        sync_wifi_powersave(&root);
     }
 
     let watcher = DirWatcher::watch(&[STATE_DIR]).ok();
@@ -181,10 +184,11 @@ pub async fn run_wifi_regdom_guard(
             res = wifi_rx.recv() => {
                 match res {
                     Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
                         if get_saved_regdom(&root) != "auto" {
-                            tokio::time::sleep(Duration::from_millis(500)).await;
                             let _ = apply_regdom_if_needed(&root, false);
                         }
+                        sync_wifi_powersave(&root);
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -192,16 +196,17 @@ pub async fn run_wifi_regdom_guard(
             res = resume_rx.recv() => {
                 match res {
                     Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Wait for WCN6855 cold-boot firmware reload after deep suspend.
+                        tokio::time::sleep(Duration::from_millis(1500)).await;
                         let target = get_saved_regdom(&root);
                         if target != "auto" {
-                            // Wait for WCN6855 cold-boot firmware reload after deep suspend.
-                            tokio::time::sleep(Duration::from_millis(1500)).await;
                             let _ = apply_regdom_if_needed(&root, false);
                             if live_phy0_country().as_deref() != Some(target.as_str()) {
                                 tokio::time::sleep(Duration::from_millis(2500)).await;
                                 let _ = apply_regdom_if_needed(&root, true);
                             }
                         }
+                        sync_wifi_powersave(&root);
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }

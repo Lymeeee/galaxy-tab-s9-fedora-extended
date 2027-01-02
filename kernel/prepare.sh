@@ -318,6 +318,14 @@ grep -q '^CONFIG_BT_AOSPEXT=y$' .config || {
     echo "ERROR: CONFIG_BT_AOSPEXT=y missing from .config after olddefconfig" >&2
     exit 1
 }
+grep -q '^CONFIG_TCP_CONG_BBR=y$' .config || {
+    echo "ERROR: CONFIG_TCP_CONG_BBR=y missing from .config after olddefconfig" >&2
+    exit 1
+}
+grep -q '^CONFIG_NET_SCH_FQ=y$' .config || {
+    echo "ERROR: CONFIG_NET_SCH_FQ=y missing from .config after olddefconfig" >&2
+    exit 1
+}
 
 for sym in CONFIG_QCOM_SPSS CONFIG_QCOM_GLINK_SPSS CONFIG_QCOM_SPCOM \
            CONFIG_QCOM_SPSS_UTILS CONFIG_QCOM_SPSS_IRQ CONFIG_DMABUF_HEAPS_SP_HLOS; do
